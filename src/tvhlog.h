@@ -204,6 +204,7 @@ enum {
   LS_UDP,
   LS_RATINGLABELS,
   LS_WEBRTC,
+  LS_TLS,
   LS_LAST     /* keep this last */
 };
 
