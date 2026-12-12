@@ -73,6 +73,7 @@
 #define REC_PROBE_BYTES     (2 * 1024 * 1024)
 #define REC_COARSE_STEP     (16LL * 1024 * 1024) /* byte distance of the coarse time probes */
 #define REC_COARSE_WIN      (192 * 1024)
+#define REC_PREFETCH        (4 * 1024 * 1024)   /* bytes the disk reads ahead of the reader */
 #define REC_SCAN_BLOCK      (4 * 1024 * 1024)
 #define REC_WAIT_SCAN_MAX   2600000             /* us a seek waits for the index scan */
 #define REC_SEEK_DEADLINE   4500000             /* us a seek may take to move the reader (the session
@@ -384,8 +385,18 @@ rec_fadvise(const whep_rec_t *r, const int *fd, int64_t off, int64_t len)
     for (i = 0; i < r->r_nfiles; i++)
       posix_fadvise(fd[i], 0, 0, POSIX_FADV_SEQUENTIAL);
   } else {
-    i = rec_file_at(r, off);
-    posix_fadvise(fd[i], off - r->r_files[i].base, len, POSIX_FADV_WILLNEED);
+    /* the range may go on into the next file */
+    for (i = rec_file_at(r, off); len > 0 && i < r->r_nfiles; i++) {
+      int64_t lo = off - r->r_files[i].base, n = len;
+
+      if (r->r_files[i].size >= 0 && n > r->r_files[i].size - lo)
+        n = r->r_files[i].size - lo;
+      if (n <= 0)
+        continue;
+      posix_fadvise(fd[i], lo, n, POSIX_FADV_WILLNEED);
+      off += n;
+      len -= n;
+    }
   }
 #endif
 }
@@ -1013,7 +1024,10 @@ rec_background(int nice)
   setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice);
 #endif
 #ifdef SYS_ioprio_set
-  syscall(SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+  /* idle class: the scheduler (mq-deadline, bfq) serves it only when the reader of the playback
+     has nothing pending; best effort level 7 got the same share as the reader there, its 4 MB reads
+     held the reader's back by hundreds of ms on a busy disk (below real time, the release stalled) */
+  syscall(SYS_ioprio_set, 1, 0, 3 << 13);
 #endif
 }
 
@@ -1029,7 +1043,7 @@ rec_scan_thread(void *aux)
   ssize_t n;
   int64_t t0 = getmonoclock();
 
-  /* background work: low CPU and I/O priority (best effort, lowest level), so it does not
+  /* background work: low CPU and idle I/O priority, so it does not
      disturb recordings and live streams */
   rec_background(15);
   if (fd)
@@ -1109,8 +1123,8 @@ rec_scan_thread(void *aux)
   r->r_scanned = pos;
   tvh_cond_signal(&r->r_cond, 1);
   tvh_mutex_unlock(&r->r_mutex);
-  tvhinfo(LS_WEBRTC, "whep: recording %s: index complete: %d keyframes, %"PRId64" ms, %d discontinuities, "
-          "scan %"PRId64" ms", r->r_uuid, r->r_nidx, r->r_end_ms, s.ndisc,
+  tvhinfo(LS_WEBRTC, "whep: recording %s: index %s: %d keyframes, %"PRId64" ms, %d discontinuities, "
+          "scan %"PRId64" ms", r->r_uuid, full ? "complete" : "scan stopped", r->r_nidx, r->r_end_ms, s.ndisc,
           (getmonoclock() - t0) / 1000);
   rec_close(r, fd);
   free(buf);
@@ -2139,7 +2153,7 @@ rec_reader_thread(void *aux)
   whep_rec_t *r = aux;
   uint8_t *buf = malloc(REC_READ_CHUNK);
   int *fd = rec_open(r);
-  int64_t fpos = 0, last_status = 0, last_busy = 0, next_trick = 0, now, due;
+  int64_t fpos = 0, last_status = 0, last_busy = 0, next_trick = 0, now, due, ra_end = 0;
   int64_t tpos = 0, trick_last = -1;
   int at_eof = 0, eof_sent = 0, busy = 1, read_err = 0, seeked = 0, i;
   int64_t drain_until = 0;
@@ -2432,6 +2446,14 @@ trick_wait:
           continue;
         }
         tvh_mutex_unlock(&r->r_mutex);
+        /* the disk reads ahead asynchronously: this thread also releases the packets, a read
+           waiting for the disk would hold them back (bursts, below real time on a busy disk) */
+        if (ra_end < fpos || ra_end - fpos > REC_PREFETCH)
+          ra_end = fpos;                      /* moved (seek) */
+        if (ra_end - fpos < REC_PREFETCH / 2) {
+          rec_fadvise(r, fd, ra_end, fpos + REC_PREFETCH - ra_end);
+          ra_end = fpos + REC_PREFETCH;
+        }
         more = rec_read_chunk(r, fd, &fpos, buf);
         tvh_mutex_lock(&r->r_mutex);
         if (more > 0) {
