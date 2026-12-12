@@ -33,6 +33,7 @@ typedef struct globalheaders {
   int gh_passthru;
 
   int gh_early;      /* start with the first video and the first audio stream only */
+  int gh_vpref;      /* early: the video type taken before others (SCT_H264 by default) */
   int (*gh_asel)(void *opaque, const streaming_start_t *ss);  /* early: es_index of the audio stream to take */
   void *gh_asel_opaque;
 
@@ -298,7 +299,7 @@ headers_complete_early(globalheaders_t *gh)
       continue;
     }
     if (SCT_ISVIDEO(ssc->es_type)) {
-      if (w[0] == NULL || (w[0]->es_type != SCT_H264 && ssc->es_type == SCT_H264)) {
+      if (w[0] == NULL || (w[0]->es_type != gh->gh_vpref && ssc->es_type == gh->gh_vpref)) {
         if (w[0]) w[0]->ssc_disabled = 1;
         w[0] = ssc;
         continue;
@@ -525,6 +526,7 @@ globalheaders_create(streaming_target_t *output)
   TAILQ_INIT(&gh->gh_holdq);
 
   gh->gh_output = output;
+  gh->gh_vpref = SCT_H264;
   streaming_target_init(&gh->gh_input, &globalheaders_input_ops, gh, 0);
   return &gh->gh_input;
 }
@@ -538,6 +540,16 @@ void
 globalheaders_set_early(streaming_target_t *pad, int early)
 {
   ((globalheaders_t *)pad)->gh_early = early;
+}
+
+/**
+ * Early mode: the video stream of this type is preferred (the owner can
+ * send it), otherwise the first video stream is taken.
+ */
+void
+globalheaders_set_early_video(streaming_target_t *pad, int type)
+{
+  ((globalheaders_t *)pad)->gh_vpref = type;
 }
 
 

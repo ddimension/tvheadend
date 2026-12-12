@@ -84,6 +84,7 @@ typedef struct rec_item {
   streaming_message_t  *ri_sm;
   int64_t               ri_dts;       /* tsfix output (90 kHz) */
   int                   ri_video;
+  int                   ri_anc;       /* subtitles, teletext, AIT: not part of the A/V clock */
 } rec_item_t;
 
 struct whep_rec {
@@ -1123,7 +1124,7 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
   whep_rec_t *r = opaque;
   th_pkt_t *pkt;
   rec_item_t *ri, *it;
-  int video;
+  int video, anc;
 
   switch (sm->sm_type) {
   case SMT_START: {
@@ -1146,13 +1147,23 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
     return;
   }
   pkt = sm->sm_data;
-  if (pkt->pkt_payload == NULL || pkt->pkt_err || pkt->pkt_dts == PTS_UNSET ||
-      !(SCT_ISVIDEO(pkt->pkt_type) || SCT_ISAUDIO(pkt->pkt_type))) {
+  anc = pkt->pkt_type == SCT_DVBSUB || pkt->pkt_type == SCT_TELETEXT || pkt->pkt_type == SCT_HBBTV;
+  if (pkt->pkt_payload == NULL || pkt->pkt_err ||
+      !(SCT_ISVIDEO(pkt->pkt_type) || SCT_ISAUDIO(pkt->pkt_type) || anc) ||
+      (pkt->pkt_dts == PTS_UNSET && (!anc || pkt->pkt_pts == PTS_UNSET))) {
     streaming_msg_free(sm);
     return;
   }
   video = SCT_ISVIDEO(pkt->pkt_type);
   tvh_mutex_lock(&r->r_mutex);
+  if (anc) {
+    /* only at normal speed, after the clock was started by the picture and sound */
+    if (!r->r_have_key || r->r_trick || r->r_speed != 100) {
+      tvh_mutex_unlock(&r->r_mutex);
+      streaming_msg_free(sm);
+      return;
+    }
+  }
   if (r->r_trick && video && pkt->v.pkt_frametype != PKT_I_FRAME) {
     tvh_mutex_unlock(&r->r_mutex);          /* trick play: only the keyframe (the others complete the chain) */
     streaming_msg_free(sm);
@@ -1182,8 +1193,9 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
   }
   ri = tvh_malloc(sizeof(*ri));
   ri->ri_sm = sm;
-  ri->ri_dts = pkt->pkt_dts;
+  ri->ri_dts = pkt->pkt_dts != PTS_UNSET ? pkt->pkt_dts : pkt->pkt_pts;
   ri->ri_video = video;
+  ri->ri_anc = anc;
   /* sorted by DTS, nearly sorted on arrival */
   for (it = TAILQ_LAST(&r->r_q, rec_q_head); it && it->ri_dts > ri->ri_dts;
        it = TAILQ_PREV(it, rec_q_head, ri_link))
@@ -1192,7 +1204,9 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
     TAILQ_INSERT_AFTER(&r->r_q, it, ri, ri_link);
   else
     TAILQ_INSERT_HEAD(&r->r_q, ri, ri_link);
-  if (video) {
+  if (anc) {
+    /* does not move the clock reference */
+  } else if (video) {
     if (r->r_q_vmax == PTS_UNSET || pkt->pkt_dts > r->r_q_vmax)
       r->r_q_vmax = pkt->pkt_dts;
   } else if (r->r_q_amax == PTS_UNSET || pkt->pkt_dts > r->r_q_amax) {
@@ -1325,7 +1339,7 @@ rec_release(whep_rec_t *r, int64_t now)
       n->pkt_dts += off;
     sm = streaming_msg_create_pkt(n);
     pkt_ref_dec(n);
-    if (ri->ri_video || !r->r_idx_video) {
+    if (ri->ri_video || (!r->r_idx_video && !ri->ri_anc)) {
       int64_t t = (n->pkt_pts != PTS_UNSET ? n->pkt_pts : n->pkt_dts) / 90;
       tvh_mutex_lock(&r->r_mutex);
       r->r_pos_ms = t;
@@ -1354,7 +1368,7 @@ rec_clock_dts(whep_rec_t *r, int64_t now)
  * Moves the reader to the index entry i: new chain state, new segment.
  * r_mutex is not held.
  */
-static void
+static int
 rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, int fd, int64_t *fpos, int trick, int send_skip)
 {
   rec_idx_t e = *ep;
@@ -1383,6 +1397,16 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, int fd, int64_t *fpos, int
           tvh_mutex_unlock(&r->r_mutex);
         }
         tvh_mutex_unlock(&global_lock);
+        if (c == NULL) {
+          /* the old chain is closed: neither a start nor a confirmed seek */
+          if (send_skip) {
+            streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
+
+            sk->type = SMT_SKIP_ERROR;
+            rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
+          }
+          return -1;
+        }
         break;
       }
       if (++tries > 5000 || !r->r_run)
@@ -1412,6 +1436,7 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, int fd, int64_t *fpos, int
     sk->timeshift.pts_end = end * 90;
     rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
   }
+  return 0;
 }
 
 /* to the time t_ms (index, else directly from the file); returns the index entry at or before it */
@@ -1426,7 +1451,8 @@ rec_goto_t(whep_rec_t *r, int fd, int64_t t_ms, int64_t *fpos, int trick, int se
   tvh_mutex_lock(&r->r_mutex);
   i = rec_idx_floor(r, e.t_ms);
   tvh_mutex_unlock(&r->r_mutex);
-  rec_goto_e(r, &e, i, fd, fpos, trick, send_skip);
+  if (rec_goto_e(r, &e, i, fd, fpos, trick, send_skip))
+    return 0;
   return i < 0 ? 0 : i;
 }
 
@@ -1495,6 +1521,19 @@ rec_read_chunk(whep_rec_t *r, int fd, int64_t *fpos, uint8_t *buf)
   return 1;
 }
 
+/* waits (up to 15 s) until the control channel is open; no lock held */
+static void
+rec_wait_ready(whep_rec_t *r)
+{
+  if (r->r_ops && r->r_ops->ready) {
+    int64_t t0 = getmonoclock();
+
+    while (r->r_run && !r->r_ops->ready(r->r_opaque) &&
+           getmonoclock() - t0 < 15000000)
+      tvh_usleep(10000);
+  }
+}
+
 static void *
 rec_reader_thread(void *aux)
 {
@@ -1515,19 +1554,21 @@ rec_reader_thread(void *aux)
   while (r->r_run && r->r_nidx == 0 && !r->r_scan_done)
     tvh_cond_timedwait(&r->r_cond, &r->r_mutex, getmonoclock() + 100000);
   if (!r->r_run || r->r_nidx == 0) {
+    int failed = r->r_run;              /* not cancelled by the teardown */
+
     tvh_mutex_unlock(&r->r_mutex);
-    tvhwarn(LS_WEBRTC, "whep: recording %s: no keyframe found", r->r_uuid);
+    if (failed) {
+      tvhwarn(LS_WEBRTC, "whep: recording %s: no keyframe found", r->r_uuid);
+      /* nothing to play: a terminal error for the client (on the control channel) */
+      rec_wait_ready(r);
+      if (r->r_run)
+        rec_deliver_msg(r, streaming_msg_create_code(SMT_NOSTART, SM_CODE_NO_INPUT));
+    }
     goto out;
   }
   tvh_mutex_unlock(&r->r_mutex);
   /* the start event goes out on the control channel: wait until it is open */
-  if (r->r_ops && r->r_ops->ready) {
-    int64_t t0 = getmonoclock();
-
-    while (r->r_run && !r->r_ops->ready(r->r_opaque) &&
-           getmonoclock() - t0 < 15000000)
-      tvh_usleep(10000);
-  }
+  rec_wait_ready(r);
   i = rec_goto_t(r, fd, start_ms, &fpos, 0, 0);
   (void)i;
   rec_status(r);
@@ -1551,6 +1592,8 @@ rec_reader_thread(void *aux)
           ns = 400;
         trick = 0;
       }
+      if (!r->r_idx_video && ns != 0 && ns != 100)
+        ns = os;              /* the sound is only played at normal speed: pause and resume only */
       if (ns != os) {
         int was_trick = r->r_trick;
         cur = rec_clock_dts(r, now);
@@ -1693,6 +1736,7 @@ rec_reader_thread(void *aux)
           tvh_mutex_unlock(&r->r_mutex);
           rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, 100));
           rec_goto_e(r, &e, ni, fd, &fpos, 0, 0);
+          at_eof = eof_sent = 0;
         }
         tvh_mutex_lock(&r->r_mutex);
         continue;
@@ -1811,17 +1855,46 @@ whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *chain,
   r->r_trick = 0;
   r->r_sent_start = 0;
   r->r_run = r->r_rd_run = 1;
-  r->r_started = 1;
+  /* only the threads which exist are recorded; the caller still owns r on failure */
   if (!r->r_scan_started) {
-    r->r_scan_started = r->r_scan_run = 1;
-    tvh_thread_create(&r->r_scan_tid, NULL, rec_scan_thread, r, "whep-rscan");
+    r->r_scan_run = 1;
+    if (tvh_thread_create(&r->r_scan_tid, NULL, rec_scan_thread, r, "whep-rscan")) {
+      r->r_scan_run = 0;
+      goto fail;
+    }
+    r->r_scan_started = 1;
   }
   if (!r->r_coarse_started) {
+    if (tvh_thread_create(&r->r_coarse_tid, NULL, rec_coarse_thread, r, "whep-rcoarse"))
+      goto fail;
     r->r_coarse_started = 1;
-    tvh_thread_create(&r->r_coarse_tid, NULL, rec_coarse_thread, r, "whep-rcoarse");
   }
-  tvh_thread_create(&r->r_rd_tid, NULL, rec_reader_thread, r, "whep-rread");
+  if (tvh_thread_create(&r->r_rd_tid, NULL, rec_reader_thread, r, "whep-rread"))
+    goto fail;
+  r->r_started = 1;
   return 0;
+
+fail:
+  tvherror(LS_WEBRTC, "whep: recording %s: unable to start the threads", r->r_uuid);
+  r->r_run = r->r_rd_run = 0;
+  r->r_out = NULL;
+  /* the index workers may run on until r is destroyed: their ops->busy calls (under
+     global_lock, which the caller holds) get no callback context any more */
+  r->r_opaque = NULL;
+  parser_destroy(r->r_parser);
+  r->r_parser = NULL;
+  return -1;
+}
+
+int
+whep_rec_cmd_busy(whep_rec_t *r, int seek)
+{
+  int busy;
+
+  tvh_mutex_lock(&r->r_mutex);
+  busy = seek ? r->r_cmd_seek != 0 : r->r_cmd_speed != INT_MIN;
+  tvh_mutex_unlock(&r->r_mutex);
+  return busy;
 }
 
 void

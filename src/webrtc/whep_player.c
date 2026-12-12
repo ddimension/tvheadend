@@ -18,6 +18,8 @@
 #include "tvheadend.h"
 #include "http.h"
 #include "htsbuf.h"
+#include "htsmsg_json.h"
+#include "channels.h"
 #include "webrtc/whep.h"
 
 static const char whep_player_html[] =
@@ -50,7 +52,7 @@ static const char whep_player_html[] =
   "function err(m) { $('err').textContent = m || ''; }\n"
   "\n"
   "function loadChannels() {\n"
-  "  fetch('../api/channel/grid?limit=10000&sort=number', {credentials: 'same-origin'})\n"
+  "  fetch('channels', {credentials: 'same-origin'})\n"
   "    .then(function (r) {\n"
   "      if (!r.ok) throw new Error('channel list: HTTP ' + r.status + ' ' + r.statusText);\n"
   "      return r.json();\n"
@@ -132,6 +134,32 @@ static const char whep_player_html[] =
   "}\n"
   "var zapPending = false;\n"
   "\n"
+  "/* ICE servers of the server (OPTIONS Link header), for browsers which need a relay;\n"
+  " * kept for a minute, so a zap costs no extra round trip, but a later connection\n"
+  " * gets fresh TURN credentials (those made from the shared secret expire) */\n"
+  "var iceP = null, iceT = 0;\n"
+  "function iceServers() {\n"
+  "  var now = Date.now(), p;\n"
+  "  if (iceP && now - iceT < 60000) return iceP;\n"
+  "  iceT = now;\n"
+  "  return iceP = p = fetch('session', {method: 'OPTIONS', credentials: 'same-origin'}).then(function (r) {\n"
+  "    var l = r.headers.get('Link') || '', out = [], m;\n"
+  "    var re = /<([^>]+)>((?:[^<\"]|\"(?:[^\"\\\\]|\\\\.)*\")*)/g;\n"
+  "    var par = function (s, n) {\n"
+  "      var q = new RegExp(';\\\\s*' + n + '=\"((?:[^\"\\\\\\\\]|\\\\\\\\.)*)\"').exec(s);\n"
+  "      return q ? q[1].replace(/\\\\(.)/g, '$1') : null;\n"
+  "    };\n"
+  "    while ((m = re.exec(l)) !== null) {\n"
+  "      if (!/;\\s*rel=\"?ice-server\"?/.test(m[2])) continue;\n"
+  "      var s = {urls: m[1]}, u = par(m[2], 'username'), c = par(m[2], 'credential');\n"
+  "      if (u !== null) s.username = u;\n"
+  "      if (c !== null) s.credential = c;\n"
+  "      out.push(s);\n"
+  "    }\n"
+  "    return out;\n"
+  "  }).catch(function () { if (iceP === p) iceP = null; return []; });\n"
+  "}\n"
+  "\n"
   "function connect() {\n"
   "  var my = ++gen, p = new RTCPeerConnection({iceServers: []});\n"
   "  pc = p;\n"
@@ -149,7 +177,11 @@ static const char whep_player_html[] =
   "    $('v').srcObject = ms;\n"
   "    $('v').play().catch(function () {});\n"
   "  };\n"
-  "  ready = p.createOffer().then(function (o) { return p.setLocalDescription(o); })\n"
+  "  ready = iceServers().then(function (s) {\n"
+  "    if (my !== gen) throw 'aborted';\n"
+  "    if (s.length) { try { p.setConfiguration({iceServers: s}); } catch (e) {} }\n"
+  "    return p.createOffer();\n"
+  "  }).then(function (o) { return p.setLocalDescription(o); })\n"
   "    .then(function () { return gathered(p); })\n"
   "    .then(function () {\n"
   "      if (my !== gen) throw 'aborted';\n"
@@ -294,8 +326,49 @@ whep_player_get(http_connection_t *hc, const char *remain, void *opaque)
   return 0;
 }
 
+/* GET /whep/channels: the channels the user may stream (the /api needs web interface rights) */
+static int
+whep_player_channels(http_connection_t *hc, const char *remain, void *opaque)
+{
+  channel_t **chlist, *ch;
+  htsmsg_t *l, *e, *m;
+  char ubuf[UUID_HEX_SIZE], chnum[32];
+  const char *num;
+  char *json;
+  int i, count = 0;
+
+  if (hc->hc_cmd != HTTP_CMD_GET && hc->hc_cmd != HTTP_CMD_HEAD)
+    return HTTP_STATUS_BAD_REQUEST;
+  l = htsmsg_create_list();
+  tvh_mutex_lock(&global_lock);
+  chlist = channel_get_sorted_list("numname", 0, &count);
+  for (i = 0; i < count; i++) {
+    ch = chlist[i];
+    if (http_access_verify_channel(hc, ACCESS_STREAMING, ch))
+      continue;
+    e = htsmsg_create_map();
+    htsmsg_add_str(e, "uuid", channel_get_uuid(ch, ubuf));
+    htsmsg_add_str(e, "name", channel_get_name(ch, channel_blank_name));
+    num = channel_get_number_as_str(ch, chnum, sizeof(chnum));
+    if (num)
+      htsmsg_add_str(e, "number", num);
+    htsmsg_add_msg(l, NULL, e);
+  }
+  tvh_mutex_unlock(&global_lock);
+  free(chlist);
+  m = htsmsg_create_map();
+  htsmsg_add_msg(m, "entries", l);
+  json = htsmsg_json_serialize_to_str(m, 0);
+  htsmsg_destroy(m);
+  htsbuf_append_str(&hc->hc_reply, json);
+  free(json);
+  http_output_content(hc, "application/json; charset=utf-8");
+  return 0;
+}
+
 void
 whep_player_init(void)
 {
   http_path_add("/whep/player", NULL, whep_player_get, ACCESS_STREAMING);
+  http_path_add("/whep/channels", NULL, whep_player_channels, ACCESS_STREAMING);
 }

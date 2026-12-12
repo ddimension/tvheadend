@@ -31,7 +31,10 @@ typedef struct whep_rec_ops {
    * the new chain input or NULL. Used after a seek when the chain is asynchronous.
    */
   streaming_target_t *(*rebuild)(void *opaque);
-  /* the recording is still being written (global_lock is held by the caller) */
+  /*
+   * the recording is still being written (global_lock is held by the caller);
+   * opaque is NULL after a failed whep_rec_run()
+   */
   int (*busy)(void *opaque);
   /* the control channel is open: nothing is sent before (called without locks) */
   int (*ready)(void *opaque);
@@ -58,6 +61,7 @@ streaming_target_t *whep_rec_sink(whep_rec_t *r);
  * messages (start, packets, skip, speed, timeshift status), "chain" is the
  * input of the profile chain, *trick_ok: video-only keyframe stepping is
  * possible (the chain is synchronous). start_ms: first position.
+ * Returns 0, or -1 if a thread could not be started (r stays with the caller).
  */
 int whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *chain,
                  int sync_chain, int64_t start_ms,
@@ -66,6 +70,9 @@ int whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *cha
 /* commands (any thread); the answers are stream messages (SMT_SPEED, SMT_SKIP) */
 void whep_rec_set_speed(whep_rec_t *r, int speed);
 void whep_rec_seek(whep_rec_t *r, int rel, int64_t ms);
+/* a speed (seek 0) or seek (seek 1) command is waiting for the reader; there is one slot of each, so
+ * the caller must not give another one (each command is answered by one message) */
+int whep_rec_cmd_busy(whep_rec_t *r, int seek);
 
 /* position (ms) of the last frame delivered, duration (ms) known so far */
 int64_t whep_rec_pos(whep_rec_t *r);

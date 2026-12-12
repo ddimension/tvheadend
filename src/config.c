@@ -2859,7 +2859,9 @@ const idclass_t config_class = {
                    "'turn:host:3478?transport=udp' or 'turns:host:5349'. All "
                    "servers share the user name and password below (or the "
                    "credentials generated from the shared secret). Used by "
-                   "the server and sent to the clients in the 'Link' headers "
+                   "the server (UDP TURN only: TCP and TLS servers such as "
+                   "'turns:' give the server no relay) and sent to the "
+                   "clients in the 'Link' headers "
                    "of the WHEP responses together with the credentials: a "
                    "static password is visible to every user who may stream; "
                    "prefer the shared secret."),

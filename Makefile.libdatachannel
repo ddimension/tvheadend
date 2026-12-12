@@ -47,6 +47,30 @@ LIB_FILES      := \
 
 include $(DIR)/Makefile.static
 
+# CMake takes its compilers from the environment; hand over the configured
+# target compiler (configure --cc), incl. its flags, for C and C++
+# (the C++ driver is derived from the compiler name only: an optional ccache
+# launcher and the flags are passed on unchanged)
+LIBDC_CC        = $(CC)
+ifeq ($(origin CXX),default)
+LIBDC_CC_LNCH  := $(if $(filter ccache,$(notdir $(firstword $(CC)))),$(firstword $(CC)))
+LIBDC_CC_CMD   := $(if $(LIBDC_CC_LNCH),$(wordlist 2,$(words $(CC)),$(CC)),$(CC))
+LIBDC_CC_EXE   := $(firstword $(LIBDC_CC_CMD))
+LIBDC_CC_ARGS  := $(wordlist 2,$(words $(LIBDC_CC_CMD)),$(LIBDC_CC_CMD))
+LIBDC_CC_DIR   := $(if $(findstring /,$(LIBDC_CC_EXE)),$(dir $(LIBDC_CC_EXE)))
+LIBDC_CC_NAME  := $(notdir $(LIBDC_CC_EXE))
+ifneq (,$(findstring gcc,$(LIBDC_CC_NAME)))
+LIBDC_CXX_EXE  := $(LIBDC_CC_DIR)$(subst gcc,g++,$(LIBDC_CC_NAME))
+else ifneq (,$(findstring clang,$(LIBDC_CC_NAME)))
+LIBDC_CXX_EXE  := $(LIBDC_CC_DIR)$(subst clang,clang++,$(LIBDC_CC_NAME))
+else
+LIBDC_CXX_EXE  := c++
+endif
+LIBDC_CXX       = $(strip $(LIBDC_CC_LNCH) $(LIBDC_CXX_EXE) $(LIBDC_CC_ARGS))
+else
+LIBDC_CXX       = $(CXX)
+endif
+
 .PHONY: build
 build: $(LIB_ROOT)/.tvh_build
 	$(call LIBCACHEGET_TIMESTAMP)
@@ -79,7 +103,7 @@ $(LIB_ROOT)/.tvh_patched: $(LIB_ROOT)/.tvh_download $(LIBDC_PATCH) $(LIBDC_PATCH
 
 $(LIB_ROOT)/.tvh_build: $(LIB_ROOT)/.tvh_patched
 	rm -rf $(LIBDC_BLD) $(LIBDC_PREFIX)
-	cmake -S $(LIBDC_SRC) -B $(LIBDC_BLD) \
+	CC="$(LIBDC_CC)" CXX="$(LIBDC_CXX)" cmake -S $(LIBDC_SRC) -B $(LIBDC_BLD) \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 		-DNO_EXAMPLES=ON -DNO_TESTS=ON -DNO_WEBSOCKET=ON \

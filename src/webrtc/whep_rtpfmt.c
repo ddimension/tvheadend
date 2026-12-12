@@ -138,6 +138,34 @@ ts_section(uint8_t *p, int pid, uint8_t *cc, const uint8_t *sec, size_t slen)
   memcpy(p + 5, sec, slen);
 }
 
+/* the PMT section must fit one TS packet: 183 bytes with the pointer field */
+#define WHEP_TS_PMT_FIXED  16     /* header, program info, CRC */
+
+/* the bytes of a stream in the PMT: stream entry (5) and its descriptor */
+static int
+ts_pmt_size(const whep_ts_stream_t *s)
+{
+  if (s->sct == SCT_HBBTV)
+    return 5 + 2 + 3;
+  if (s->sct == SCT_DVBSUB)
+    return 5 + 2 + 8;
+  return 5 + 2 + 5 * s->ntt;
+}
+
+/* how many of the streams (in order) fit the PMT */
+int
+whep_ts_pmt_fit(const whep_tsmux_t *m)
+{
+  int i, used = WHEP_TS_PMT_FIXED;
+
+  for (i = 0; i < m->n; i++) {
+    used += ts_pmt_size(&m->s[i]);
+    if (used > 183)
+      break;
+  }
+  return i;
+}
+
 void
 whep_ts_psi(whep_tsmux_t *m, uint8_t *out)
 {
@@ -172,10 +200,8 @@ whep_ts_psi(whep_tsmux_t *m, uint8_t *out)
     const whep_ts_stream_t *s = &m->s[i];
     uint8_t *d;
 
-    /* the PMT must fit one TS packet (183 bytes with the pointer field):
-     * a stream needs up to 5 + 2 + 5 * 4 bytes (teletext), + 4 for the CRC;
-     * streams which do not fit are left out of the PMT */
-    if (q - sec + 27 + 4 > (ptrdiff_t)sizeof(sec))
+    /* streams which do not fit are left out (the list of the session is cut to the same number) */
+    if (q - sec + ts_pmt_size(s) + 4 > (ptrdiff_t)sizeof(sec))
       break;
     *q++ = s->sct == SCT_HBBTV ? 0x05 : 0x06;   /* private sections (AIT) / PES private data */
     *q++ = 0xe0 | (s->pid >> 8); *q++ = s->pid & 0xff;

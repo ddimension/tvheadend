@@ -70,6 +70,7 @@ typedef struct whep_tsmux {
 } whep_tsmux_t;
 
 /* PAT + PMT (2 TS packets) into out[376] */
+int whep_ts_pmt_fit(const whep_tsmux_t *m);   /* the streams which fit the PMT */
 void whep_ts_psi(whep_tsmux_t *m, uint8_t *out);
 /* PCR only packet (27 MHz value) into out[188] */
 void whep_ts_pcr(whep_tsmux_t *m, int64_t pcr27, uint8_t *out);

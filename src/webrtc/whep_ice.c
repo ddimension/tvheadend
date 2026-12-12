@@ -222,15 +222,25 @@ whep_ice_pct(char *dst, size_t size, const char *s)
 void
 whep_ice_rtc(const whep_ice_server_t *l, char *buf, size_t size)
 {
-  char u[400], c[490];
+  char u[400], c[490], scheme[8];
   const char *colon;
+  size_t i, sl;
 
-  if (!l->turn || l->user[0] == '\0') {
+  /* libdatachannel accepts the scheme in lower or upper case only, not mixed */
+  colon = strchr(l->url, ':');
+  sl = colon ? (size_t)(colon - l->url) : 0;
+  if (sl == 0 || sl >= sizeof(scheme)) {
     strlcpy(buf, l->url, size);
     return;
   }
-  colon = strchr(l->url, ':');
+  for (i = 0; i < sl; i++)
+    scheme[i] = tolower((unsigned char)l->url[i]);
+  scheme[sl] = '\0';
+  if (!l->turn || l->user[0] == '\0') {
+    snprintf(buf, size, "%s:%s", scheme, colon + 1);
+    return;
+  }
   whep_ice_pct(u, sizeof(u), l->user);
   whep_ice_pct(c, sizeof(c), l->cred);
-  snprintf(buf, size, "%.*s:%s:%s@%s", (int)(colon - l->url), l->url, u, c, colon + 1);
+  snprintf(buf, size, "%s:%s:%s@%s", scheme, u, c, colon + 1);
 }
