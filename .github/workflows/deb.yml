@@ -50,7 +50,7 @@ jobs:
           apt-get install -y --no-install-recommends cmake pkg-config gettext debhelper dh-exec python3 python3-requests \
             nasm yasm autoconf automake libtool patch wget bzip2 xz-utils unzip file \
             libva-dev libsystemd-dev libssl-dev libavahi-client-dev zlib1g-dev liburiparser-dev libpcre2-dev libdvbcsa-dev
-          ./Autobuild.sh -t trixie-x86_64 -o deps
+          # not "Autobuild.sh -o deps": it installs the first alternative of each Build-Depends (python, python-requests), which trixie no longer has
 
       - name: Build the package
         env:
