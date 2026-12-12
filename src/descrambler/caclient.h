@@ -24,6 +24,7 @@
 
 struct service;
 struct mpegts_mux;
+struct th_descrambler;
 
 extern const idclass_t caclient_class;
 extern const idclass_t caclient_dvbcam_class;
@@ -59,6 +60,8 @@ typedef struct caclient {
   char *cac_name;
   char *cac_comment;
   int cac_status;
+  int cac_max_services;
+  LIST_HEAD(, th_descrambler) cac_descramblers;
 
   void (*cac_free)(struct caclient *cac);
   void (*cac_start)(struct caclient *cac, struct service *t);
@@ -76,6 +79,7 @@ caclient_t *caclient_create
   (const char *uuid, htsmsg_t *conf, int save);
 
 void caclient_start( struct service *t );
+void caclient_descrambler_unlink( struct th_descrambler *td );
 void caclient_caid_update(struct mpegts_mux *mux,
                           uint16_t caid, uint32_t prov,
                           uint16_t pid, int valid);
