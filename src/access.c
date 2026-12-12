@@ -200,7 +200,23 @@ access_ticket_verify2(const char *id, const char *resource)
     return NULL;
   }
 
-  return access_copy(at->at_access);
+  {
+    access_t *a = access_copy(at->at_access);
+
+    /*
+     * A prefix ticket is valid for every path below the prefix (and for
+     * paths added later), so it only carries the rights to watch streams
+     * and play recordings, not what the HTSP user may do otherwise
+     * (administration, WHIP publishing, changing recordings). Tickets for
+     * one exact resource keep the rights as before (upstream behaviour).
+     */
+    if (at->at_prefix && a)
+      a->aa_rights &= ACCESS_STREAMING | ACCESS_ADVANCED_STREAMING |
+                      ACCESS_HTSP_STREAMING | ACCESS_RECORDER |
+                      ACCESS_HTSP_RECORDER | ACCESS_ALL_RECORDER |
+                      ACCESS_FAILED_RECORDER;
+    return a;
+  }
 }
 
 /**
@@ -1114,17 +1130,39 @@ access_get_by_auth_verify(void *aux, const char *passwd)
 /**
  *
  */
-access_t *
-access_get_by_auth(struct sockaddr_storage *src, const char *id)
+static access_t *
+access_get_by_auth_mask(struct sockaddr_storage *src, const char *id, int mask)
 {
   access_t *a;
   passwd_entry_t *pw = passwd_auth_find(id);
   if (!pw)
     return NULL;
   a = access_get(src, pw->pw_username, access_get_by_auth_verify, NULL);
-  a->aa_rights &= ACCESS_ADVANCED_STREAMING|ACCESS_STREAMING|ACCESS_WHIP_PUBLISH;
+  if (a == NULL)
+    return NULL;
+  a->aa_rights &= mask;
   tvh_str_set(&a->aa_auth, id);
   return a;
+}
+
+/*
+ * Persistent auth codes (?auth=... in playlists and stream URLs, which end
+ * up in logs and proxies) only stream.
+ */
+access_t *
+access_get_by_auth(struct sockaddr_storage *src, const char *id)
+{
+  return access_get_by_auth_mask(src, id, ACCESS_ADVANCED_STREAMING|ACCESS_STREAMING);
+}
+
+/*
+ * The same code presented as 'Authorization: Bearer' (never part of a URL).
+ * It keeps WHIP publishing when the user's access entry explicitly has it.
+ */
+access_t *
+access_get_by_bearer(struct sockaddr_storage *src, const char *id)
+{
+  return access_get_by_auth_mask(src, id, ACCESS_ADVANCED_STREAMING|ACCESS_STREAMING|ACCESS_WHIP_PUBLISH);
 }
 
 /**
@@ -2819,7 +2857,6 @@ access_init(int createdefault, int noacl)
     ae->ae_all_rw_dvr     = 1;
     ae->ae_failed_dvr     = 1;
     ae->ae_admin          = 1;
-    ae->ae_whip_publish   = 1;
     access_entry_update_rights(ae);
 
     idnode_changed(&ae->ae_id);

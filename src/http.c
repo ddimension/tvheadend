@@ -1193,7 +1193,7 @@ http_access_verify(http_connection_t *hc, int mask)
    * methods when a token was presented but is not valid */
   if (hc->hc_bearer) {
     access_destroy(hc->hc_access);
-    hc->hc_access = access_get_by_auth(hc->hc_peer, hc->hc_bearer);
+    hc->hc_access = access_get_by_bearer(hc->hc_peer, hc->hc_bearer);
     if (hc->hc_access == NULL)
       return -1;
     hc->hc_auth_type = HC_AUTH_PERM;
