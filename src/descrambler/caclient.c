@@ -245,7 +245,7 @@ caclient_services_count(caclient_t *cac, service_t *t, int server, int *found)
         *found = 1;
       if (!caclient_service_counts(td->td_service))
         continue;
-      /* a service counts only at its first descrambler */
+      /* a service counts only at its first counting descrambler */
       first = 1;
       TAILQ_FOREACH(p, &caclients, cac_link) {
         if (p != cac && !(server && caclient_same_server(cac, p)))
@@ -253,7 +253,8 @@ caclient_services_count(caclient_t *cac, service_t *t, int server, int *found)
         LIST_FOREACH(td2, &p->cac_descramblers, td_caclient_link) {
           if (td2 == td)
             break;
-          if (caclient_service_same(td2->td_service, td->td_service)) {
+          if (caclient_service_same(td2->td_service, td->td_service) &&
+              caclient_service_counts(td2->td_service)) {
             first = 0;
             break;
           }
