@@ -107,6 +107,7 @@ typedef struct cccam {
 
   uint8_t cccam_busy;
   int64_t cccam_busy_since;
+  uint8_t cccam_drain;          /* discard the reply of a request whose service is gone */
 
   struct cccam_crypt_block sendblock;
   struct cccam_crypt_block recvblock;
@@ -511,6 +512,15 @@ req:
         /* replies carry no sequence number, but only one request can be
          * outstanding at a time (busy flag), so match the pending section */
         seq = 0;
+        if (cccam->cccam_drain) {
+          /* the reply of the request outstanding when the last service
+           * stopped: it must not resolve a section of a later service */
+          cccam->cccam_drain = 0;
+          tvhtrace(cccam->cc_subsys, "%s: discarding the reply of a stopped service",
+                   cccam->cc_name);
+          cccam_unset_busy(cccam);
+          return 0;
+        }
         es = cc_find_pending_section_any((cclient_t *)cccam, &ct);
         if (es)
           seq = es->es_seq;
@@ -772,6 +782,7 @@ cccam_init_session(void *cc)
   cccam->cccam_oscam = 0;
   cccam->cccam_extended = 0;
   cccam->cccam_busy = 0;
+  cccam->cccam_drain = 0;
   cccam->cccam_sendsleep = 0;
   cccam->cccam_cansid = 0;
 
@@ -935,7 +946,13 @@ cccam_read(void *cc, sbuf_t *rbuf)
 static void
 cccam_no_services(void *cc)
 {
-  cccam_unset_busy((cccam_t *)cc);
+  cccam_t *cccam = cc;
+
+  /* a non-extended request is still outstanding: its reply carries no
+   * sequence number, so drop it instead of matching it to the next service */
+  if (cccam->cccam_busy && !cccam->cccam_extended)
+    cccam->cccam_drain = 1;
+  cccam_unset_busy(cccam);
 }
 
 /**
