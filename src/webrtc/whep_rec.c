@@ -1067,7 +1067,8 @@ rec_resolve(whep_rec_t *r, int fd, int64_t t_ms, rec_idx_t *e)
       tvh_mutex_unlock(&r->r_mutex);
       return -1;
     }
-    if (r->r_scan_done || t_ms <= r->r_idx[r->r_nidx - 1].t_ms) {
+    /* an index stopped by a read error covers its part only: beyond it the map is tried first */
+    if (r->r_scan_full || t_ms <= r->r_idx[r->r_nidx - 1].t_ms) {
       *e = r->r_idx[rec_idx_floor(r, t_ms)];
       tvh_mutex_unlock(&r->r_mutex);
       return 0;
@@ -1092,7 +1093,7 @@ rec_resolve(whep_rec_t *r, int fd, int64_t t_ms, rec_idx_t *e)
       }
     }
     /* no way around the scan: wait for it (the client waits for the reply: not for long) */
-    if (getmonoclock() - t0 > REC_WAIT_SCAN_MAX || !r->r_run) {
+    if (getmonoclock() - t0 > REC_WAIT_SCAN_MAX || !r->r_run || r->r_scan_done) {
       int64_t tmax = r->r_idx[r->r_nidx - 1].t_ms;
 
       if (r->r_coarse_use && r->r_first_set && r->r_ncp_ok > 1 && rec_cp_ms(r, r->r_ncp_ok - 2) > tmax)

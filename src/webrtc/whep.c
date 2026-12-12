@@ -216,7 +216,8 @@ typedef struct whep_codec {
 
 typedef struct whep_media {
   char         kind[16];
-  int          port;
+  int          port;         /* 9 for a bundle-only m-line of the BUNDLE group (RFC 8843: port 0, not rejected) */
+  int          bundle_only;  /* a=bundle-only */
   char         mid[64];
   int          playout_id;   /* extmap id of the playout-delay extension, 0 if none */
   int          pts_id;       /* extmap id of the PTS offset extension, 0 if none */
@@ -230,6 +231,7 @@ typedef struct whep_media {
 
 typedef struct whep_offer {
   int          nmedia;
+  char         bundle[256];  /* the mids of a=group:BUNDLE, each with a blank in front */
   whep_media_t media[WHEP_MAX_MEDIA];
 } whep_offer_t;
 
@@ -297,6 +299,21 @@ whep_codec_find(whep_media_t *m, int pt, int create)
   return &m->codecs[m->ncodecs++];
 }
 
+/* is mid in the mid list of a=group:BUNDLE (" mid1 mid2 ...")? */
+static int
+whep_bundle_has(const char *group, const char *mid)
+{
+  size_t l = strlen(mid);
+  const char *p = group;
+
+  while ((p = strstr(p, mid)) != NULL) {
+    if (p > group && p[-1] == ' ' && (p[l] == ' ' || p[l] == '\0'))
+      return 1;
+    p += l;
+  }
+  return 0;
+}
+
 /*
  * Returns 0 on success. Only the bits needed to select tracks are parsed.
  */
@@ -306,7 +323,7 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
   char *copy, *line, *save = NULL;
   whep_media_t *m = NULL;
   whep_codec_t *c;
-  int pt, clock, chans;
+  int pt, clock, chans, i;
   char name[16];
 
   memset(o, 0, sizeof(*o));
@@ -346,7 +363,11 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
         }
       }
     } else if (m == NULL) {
+      if (strncmp(line, "a=group:BUNDLE", 14) == 0 && o->bundle[0] == '\0')
+        strlcpy(o->bundle, line + 14, sizeof(o->bundle));
       continue;
+    } else if (strcmp(line, "a=bundle-only") == 0) {
+      m->bundle_only = 1;
     } else if (strncmp(line, "a=mid:", 6) == 0) {
       strlcpy(m->mid, line + 6, sizeof(m->mid));
     } else if (strcmp(line, "a=sendonly") == 0) {
@@ -389,20 +410,50 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
     }
   }
   free(copy);
+  /*
+   * RFC 8843 7.: with port 0 and a=bundle-only an m-line of the BUNDLE group shares the transport
+   * of the group, it is not rejected; without the attribute or outside of the group it is.
+   */
+  for (i = 0; i < o->nmedia; i++) {
+    m = &o->media[i];
+    if (m->port == 0 && m->bundle_only && m->mid[0] && whep_bundle_has(o->bundle, m->mid))
+      m->port = 9;
+  }
   return o->nmedia ? 0 : -1;
 }
 
+/*
+ * The H.264 format of the offer to answer with. The video sent is Main or High profile: that of the
+ * DVB / IPTV source (passthrough) or of the encoders (Main, see whep_create_profiles()). RFC 6184
+ * 8.2.2: the answer keeps the profile of the offered payload type, so the highest profile offered
+ * comes first (High covers Main and Constrained Baseline, Main covers Constrained Baseline). A
+ * client which offers Constrained Baseline only gets that one as before (the browser decoders
+ * take Main and High under it).
+ */
 static int
 whep_h264_score(const whep_codec_t *c)
 {
+  const char *p = strstr(c->fmtp, "profile-level-id=");
+  unsigned int plid = 0x420010;          /* RFC 6184 8.1: the default is Baseline level 1 */
   int score = 0;
 
   if (strstr(c->fmtp, "packetization-mode=1"))
-    score += 4;
-  if (strstr(c->fmtp, "profile-level-id=42e01f"))
+    score += 8;
+  if (p && sscanf(p + 17, "%6x", &plid) != 1)
+    plid = 0x420010;
+  switch (plid >> 16) {
+  case 0x64:                             /* High */
+    score += 3;
+    break;
+  case 0x4d:                             /* Main */
     score += 2;
-  else if (strstr(c->fmtp, "profile-level-id=42"))
-    score += 1;
+    break;
+  case 0x42:                             /* (Constrained) Baseline */
+    score += (plid & 0x4000) ? 1 : 0;
+    break;
+  default:
+    break;
+  }
   return score;
 }
 
@@ -4161,31 +4212,38 @@ whep_sub_set_start(whep_sub_t *su, streaming_start_t *ss)
     streaming_start_unref(su->su_ss);
   su->su_ss = streaming_start_copy(ss);
   su->su_vidx = su->su_aidx = -1;
-  if (su->su_vcodec != SCT_MPEG2VIDEO) {
-    /*
-     * The video is sent in the codec the start message reports when the answer has its
-     * payload type: the source codec (not known at the tune, or it changed), or the codec of
-     * the transcoder (an explicit profile may make the other one of H.264/H.265). MPEG-2 goes
-     * as MPV when the client has that, like a source known to be MPEG-2 at the tune.
-     */
-    for (i = 0; i < ss->ss_num_components; i++) {
-      int pt = 0;
+  /*
+   * The video is sent in the codec the start message reports when the answer has its
+   * payload type: the source codec (not known at the tune, or it changed), or the codec of
+   * the transcoder (an explicit profile may make the other one of H.264/H.265). MPEG-2 goes
+   * as MPV when the client has that, like a source known to be MPEG-2 at the tune; and back
+   * to H.264/H.265 when the source changes again (a new PMT, the same subscription).
+   */
+  for (i = 0; i < ss->ss_num_components; i++) {
+    int pt = 0;
 
-      ssc = &ss->ss_components[i];
-      if (ssc->ssc_disabled || !SCT_ISVIDEO(ssc->es_type))
-        continue;
-      if (ssc->es_type == SCT_HEVC)
-        pt = su->su_ws->ws_vpt265;
-      else if (ssc->es_type == SCT_H264)
-        pt = su->su_ws->ws_vpt264;
-      if (ssc->es_type == SCT_MPEG2VIDEO && su->su_ws->ws_have_mpv) {
-        su->su_vcodec = SCT_MPEG2VIDEO;
-        su->su_bdet = 0;            /* MPV clients decode B frames */
-      } else if (ssc->es_type != su->su_vcodec && pt > 0) {
-        su->su_vcodec = ssc->es_type;
+    ssc = &ss->ss_components[i];
+    if (ssc->ssc_disabled || !SCT_ISVIDEO(ssc->es_type))
+      continue;
+    if (ssc->es_type == SCT_HEVC)
+      pt = su->su_ws->ws_vpt265;
+    else if (ssc->es_type == SCT_H264)
+      pt = su->su_ws->ws_vpt264;
+    if (ssc->es_type == SCT_MPEG2VIDEO && su->su_ws->ws_have_mpv) {
+      su->su_vcodec = SCT_MPEG2VIDEO;
+      su->su_bdet = 0;            /* MPV clients decode B frames */
+    } else if (ssc->es_type != su->su_vcodec && pt > 0) {
+      if (su->su_vcodec == SCT_MPEG2VIDEO && !su->su_vtc) {
+        /* passthrough again: B frames are looked for as at a tune of an unknown source */
+        su->su_bdet = !su->su_ws->ws_bframes_ok;
+        if (su == su->su_ws->ws_cur) {
+          su->su_ws->ws_bdet = su->su_bdet;
+          su->su_ws->ws_bdet_aus = su->su_ws->ws_bdet_i = 0;
+        }
       }
-      break;
+      su->su_vcodec = ssc->es_type;
     }
+    break;
   }
   for (i = 0; i < ss->ss_num_components; i++) {
     ssc = &ss->ss_components[i];
@@ -4923,14 +4981,17 @@ whep_mbb_feed(whep_session_t *ws, whep_sub_t *su)
 /*
  * The subscription feeds the tracks from now on (a new epoch). With a
  * prepared subscription the start message and the cached GOP are processed
- * here, otherwise the first live messages do it. No global_lock needed.
+ * here, otherwise the first live messages do it. No global_lock needed;
+ * ws_mutex is held: it is taken in the same hold as the subscription leaves
+ * its place (standby, next), so that its packets are never taken for those
+ * of a prepared one meanwhile. Returns 1 when the housekeeping thread has to
+ * be woken.
  */
-static void
-whep_activate(whep_session_t *ws, whep_sub_t *su)
+static int
+whep_activate_locked(whep_session_t *ws, whep_sub_t *su)
 {
   int wake = 0;
 
-  tvh_mutex_lock(&ws->ws_mutex);
   ws->ws_epoch++;
   ws->ws_cur = su;
   ws->ws_sub_failed = 0;
@@ -4994,6 +5055,16 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
       whep_replay(ws, su);
   }
   whep_sub_gop_clear(su);
+  return wake;
+}
+
+static void
+whep_activate(whep_session_t *ws, whep_sub_t *su)
+{
+  int wake;
+
+  tvh_mutex_lock(&ws->ws_mutex);
+  wake = whep_activate_locked(ws, su);
   tvh_mutex_unlock(&ws->ws_mutex);
   if (wake)
     whep_wakeup();
@@ -5005,7 +5076,7 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
  * -1 profile not allowed, -2 profile chain, -3 subscribe failed (*error)
  */
 #if ENABLE_LIBAV
-static int whep_bwe_nominal(const char *pname, int *vaapi, int *cqp, int *roi);
+static int whep_bwe_nominal(profile_t *pro, int *vaapi, int *cqp, int *roi);
 #endif
 #define WHEP_QP_MIN 18
 #define WHEP_QP_MAX 45
@@ -5077,7 +5148,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
      * encoder the session has).
      */
     if (vtc) {
-      su->su_bwe_nom = whep_bwe_nominal(profile_get_name(pro), &su->su_bwe_vaapi, &su->su_bwe_cqp, &su->su_bwe_roi);
+      su->su_bwe_nom = whep_bwe_nominal(pro, &su->su_bwe_vaapi, &su->su_bwe_cqp, &su->su_bwe_roi);
       if (su->su_bwe_vkbps > su->su_bwe_nom)
         su->su_bwe_vkbps = su->su_bwe_nom;
     }
@@ -5687,28 +5758,31 @@ whep_cb_rtcp(int tr, const char *msg, int size, void *ptr)
 }
 
 #if ENABLE_LIBAV
-/* nominal video bitrate (kbit/s) of the encoder profile of a stream profile name; global_lock held */
+/*
+ * nominal (maximum) video bitrate (kbit/s) of the video encoder of a stream profile: that of the codec
+ * profile it names (ours or one of the admin's); global_lock held
+ */
 static int
-whep_bwe_nominal(const char *pname, int *vaapi, int *cqp, int *roi)
+whep_bwe_nominal(profile_t *pro, int *vaapi, int *cqp, int *roi)
 {
-  const char *cn;
-  TVHCodecProfile *cp;
-  int hevc = !strncmp(pname, "webrtc-hevc", 11), va = strstr(pname, "vaapi") != NULL;
+  const char *vc = idnode_get_str(&pro->pro_id, "pro_vcodec");
+  TVHCodecProfile *cp = vc && vc[0] ? codec_find_profile(vc) : NULL;
+  const char *cn = cp && cp->codec ? tvh_codec_get_name(cp->codec) : NULL;
 
+  if (cn == NULL)
+    cn = "";
   *cqp = *roi = 0;
-  *vaapi = va;
+  *vaapi = strstr(cn, "vaapi") != NULL;
 #if ENABLE_VAAPI
-  if (va) {
+  if (*vaapi) {
     vaapi_rc_choice_t rc;
 
-    if (vainfo_rc_choice(hevc, &rc)) {
+    if (vainfo_rc_choice(!strncmp(cn, "hevc", 4), &rc)) {
       *cqp = rc.rc_mode == VAAPI_FF_RC_CQP;
       *roi = rc.roi;
     }
   }
 #endif
-  cn = hevc ? (va ? WHEP_HEVC_VAAPI_CODEC : WHEP_HEVC_SW_CODEC) : (va ? WHEP_VAAPI_CODEC : WHEP_SW_CODEC);
-  cp = codec_find_profile(cn);
   if (cp && cp->bit_rate >= 100)
     return (int)cp->bit_rate;
   return 5000;
@@ -8001,11 +8075,26 @@ whep_next_finish(whep_session_t *ws)
       whep_next_drop(ws);
     return;
   }
-  if (ready)
-    ws->ws_next = NULL;
   ws->ws_next_ready = 0;
+  if (ready) {
+    int wake;
+
+    tvhinfo(LS_WEBRTC, "whep: session %s: make before break: profile '%s' takes over after %"PRId64" ms (%u cached pictures)",
+            ws->ws_id, next->su_profile, (getmonoclock() - since) / 1000, next->su_gop_n);
+    ws->ws_next = NULL;
+    next->su_expire = 0;
+    next->su_listed = 0;
+    ws->ws_mbb = 1;
+    wake = whep_activate_locked(ws, next);
+    ws->ws_mbb = 0;
+    tvh_mutex_unlock(&ws->ws_mutex);
+    if (wake)
+      whep_wakeup();
+    whep_sub_destroy(old);
+    return;
+  }
   tvh_mutex_unlock(&ws->ws_mutex);
-  if (!ready && next->su_redo) {
+  if (next->su_redo) {
     /* B frames found in the passthrough video: the profile is chosen again (now with the transcoder) */
     whep_next_drop(ws);
     if (whep_next_start(ws, sw) == 0)
@@ -8013,21 +8102,10 @@ whep_next_finish(whep_session_t *ws)
     whep_switch_hard(ws, sw);
     return;
   }
-  if (!ready) {
-    tvhinfo(LS_WEBRTC, "whep: session %s: the new subscription did not start (%s): switching the old way",
-            ws->ws_id, next->su_failed ? next->su_fail_txt : "no keyframe");
-    whep_next_drop(ws);
-    whep_switch_hard(ws, sw);
-    return;
-  }
-  tvhinfo(LS_WEBRTC, "whep: session %s: make before break: profile '%s' takes over after %"PRId64" ms (%u cached pictures)",
-          ws->ws_id, next->su_profile, (getmonoclock() - since) / 1000, next->su_gop_n);
-  next->su_expire = 0;
-  next->su_listed = 0;
-  ws->ws_mbb = 1;
-  whep_activate(ws, next);
-  ws->ws_mbb = 0;
-  whep_sub_destroy(old);
+  tvhinfo(LS_WEBRTC, "whep: session %s: the new subscription did not start (%s): switching the old way",
+          ws->ws_id, next->su_failed ? next->su_fail_txt : "no keyframe");
+  whep_next_drop(ws);
+  whep_switch_hard(ws, sw);
 }
 
 /* housekeeping thread, ws_ctl_busy is set */
@@ -8035,8 +8113,7 @@ static void
 whep_ctl_run(whep_session_t *ws)
 {
   whep_ctl_msg_t *cm;
-  whep_sub_t *standby = NULL;
-  int failed, sw, bw, prep_work, retune, nextdue;
+  int failed, sw, bw, prep_work, retune, nextdue, wake = 0;
 
   tvh_mutex_lock(&ws->ws_mutex);
   failed = ws->ws_sub_failed;
@@ -8044,16 +8121,20 @@ whep_ctl_run(whep_session_t *ws)
   ws->ws_switch_tc = 0;
   bw = ws->ws_bwe_req;
   ws->ws_bwe_req = 0;
-  if (ws->ws_activate_req) {
-    standby = ws->ws_standby;
-    ws->ws_standby = NULL;
-    ws->ws_activate_req = 0;
-  }
   prep_work = whep_prep_due(ws, getmonoclock());
   whep_pend_expire(ws, getmonoclock());
+  if (ws->ws_activate_req) {
+    /* in the same hold: a B picture meanwhile must not make it a failed prepared subscription */
+    whep_sub_t *standby = ws->ws_standby;
+
+    ws->ws_standby = NULL;
+    ws->ws_activate_req = 0;
+    if (standby)
+      wake = whep_activate_locked(ws, standby);
+  }
   tvh_mutex_unlock(&ws->ws_mutex);
-  if (standby)
-    whep_activate(ws, standby);
+  if (wake)
+    whep_wakeup();
   if (prep_work) {
     tvh_mutex_lock(&global_lock);
     whep_prep_trim(ws, getmonoclock());
