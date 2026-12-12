@@ -6040,7 +6040,9 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
       whep_ts_away(ws))             /* a replacement would drop the timeshift position */
     return;
 
-  /* audio; a profile chosen by the client without an audio encoder keeps its audio */
+#if ENABLE_LIBAV
+  /* audio (the conversion needs libav); a profile chosen by the client without an audio encoder
+     keeps its audio */
   if (ws->ws_xkind == WA_OPUS && ws->ws_have_audio_pt && ws->ws_cur->su_atc_ok) {
     if (!ws->ws_bwe_atc) {
       if (est >= 300000)
@@ -6069,7 +6071,6 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
     }
   }
 
-#if ENABLE_LIBAV
   /* video: passthrough <-> transcoding; a profile chosen by the client decides that itself */
   if (mode == 2 && !ws->ws_cur->su_explicit && ws->ws_have_video_pt && vref > 0 && ws->ws_vcodec == SCT_H264 &&
       whep_encoder_ok(ws, 1) && ws->ws_video.es_index >= 0) {
@@ -7836,7 +7837,7 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
   if (err == NULL && (su == NULL || (su->su_rec == NULL &&
                                      (su->su_sub == NULL || whep_prch_timeshift(&su->su_prch) == NULL))))
     err = ws->ws_ts_on ? "no timeshift in this tune" : "timeshift is off";
-  if (err == NULL && su->su_rec && whep_rec_cmd_busy(su->su_rec, !isspeed))
+  if (err == NULL && su->su_rec && whep_rec_cmd_busy(su->su_rec, !isspeed, speed))
     err = "busy";             /* the reader takes one command of a kind at a time */
   if (err == NULL) {
     tvh_mutex_lock(&ws->ws_mutex);

@@ -80,8 +80,9 @@ void whep_rec_set_speed(whep_rec_t *r, int speed);
 void whep_rec_seek(whep_rec_t *r, int rel, int64_t ms);
 /* a speed (seek 0) or seek (seek 1) command is waiting for the reader (a seek also while the reader
  * works on it); there is one slot of each, so the caller must not give another one (each command is
- * answered by one message) */
-int whep_rec_cmd_busy(whep_rec_t *r, int seek);
+ * answered by one message); also busy for a speed other than pause and play (speed) before the
+ * start, which the reader takes only then */
+int whep_rec_cmd_busy(whep_rec_t *r, int seek, int speed);
 
 /* position (ms) of the last frame delivered, duration (ms) known so far */
 int64_t whep_rec_pos(whep_rec_t *r);

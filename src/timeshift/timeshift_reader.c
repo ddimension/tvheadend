@@ -1014,6 +1014,8 @@ void *timeshift_reader ( void *p )
           break;
         }
 
+        /* a start after the last packet read (a new layout) is not replayed */
+        _timeshift_apply_live_sstart(ts);
         ts->state = TS_LIVE;
 
         /* Close file (if open) */

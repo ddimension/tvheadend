@@ -2058,14 +2058,16 @@ fail:
 }
 
 int
-whep_rec_cmd_busy(whep_rec_t *r, int seek)
+whep_rec_cmd_busy(whep_rec_t *r, int seek, int speed)
 {
   int busy;
 
   tvh_mutex_lock(&r->r_mutex);
   /* a seek is answered when the reader is through with it, which can take longer than the reply
-     timeout of the session: until then a new one could get the answer of the old one */
-  busy = seek ? r->r_cmd_seek != 0 || r->r_seeking : r->r_cmd_speed != INT_MIN;
+     timeout of the session: until then a new one could get the answer of the old one; a speed
+     which waits for the start must not hold the slot (paused, no start comes and no resume in) */
+  busy = seek ? r->r_cmd_seek != 0 || r->r_seeking :
+         r->r_cmd_speed != INT_MIN || (!r->r_sent_start && speed != 0 && speed != 100);
   tvh_mutex_unlock(&r->r_mutex);
   return busy;
 }
