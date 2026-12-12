@@ -39,9 +39,9 @@
 #if ENABLE_VAAPI
 // this variable is loaded from config: Enable vaapi detection
 extern int vainfo_probe_enabled;
-#endif
 
 static vaapi_rc_caps_t rc_caps[9];     /* by VAINFO_* codec */
+#endif
 
 /* internal =================================================================== */
 int encoder_h264_isavailable = 0;
