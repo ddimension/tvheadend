@@ -679,7 +679,8 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
   if (pkt->pkt_dts == PTS_UNSET)
     goto apply;
 
-  if (tfs->tfs_disc_last != PTS_UNSET && (tfs->tfs_video || tfs->tfs_audio)) {
+  if (tfs->tfs_disc_last != PTS_UNSET && !tfs->tfs_disc_skip &&
+      (tfs->tfs_video || tfs->tfs_audio)) {
     int64_t in = tsfix_adj(pkt->pkt_dts, tfs->tfs_disc_adj);
 
     step = tsfix_ts_fold(in - tfs->tfs_disc_last);
