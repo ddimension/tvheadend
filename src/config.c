@@ -2145,6 +2145,34 @@ config_class_save(idnode_t *self, char *filename, size_t fsize)
   return c;
 }
 
+/* the TURN credentials are kept in the 160 byte fields of whep_ice_server_t */
+static int
+config_class_turn_cred_set ( char **dst, const char *what, const char *v )
+{
+  if (strlen(v) > 159) {
+    tvherror(LS_CONFIG, "WebRTC: TURN %s longer than 159 characters, not changed", what);
+    return 0;
+  }
+  if (strcmp(v, *dst ?: "")) {
+    free(*dst);
+    *dst = tvh_strdup(v);
+    return 1;
+  }
+  return 0;
+}
+
+static int
+config_class_turn_user_set ( void *o, const void *v )
+{
+  return config_class_turn_cred_set(&config.webrtc_turn_user, "user name", v);
+}
+
+static int
+config_class_turn_pass_set ( void *o, const void *v )
+{
+  return config_class_turn_cred_set(&config.webrtc_turn_pass, "password", v);
+}
+
 static int
 config_class_cors_origin_set ( void *o, const void *v )
 {
@@ -2858,11 +2886,11 @@ const idclass_t config_class = {
       .desc   = N_("TURN server URLs, one per line, e.g. "
                    "'turn:host:3478?transport=udp' or 'turns:host:5349'. All "
                    "servers share the user name and password below (or the "
-                   "credentials generated from the shared secret). Used by "
-                   "the server (UDP TURN only: TCP and TLS servers such as "
-                   "'turns:' give the server no relay) and sent to the "
-                   "clients in the 'Link' headers "
-                   "of the WHEP responses together with the credentials: a "
+                   "credentials generated from the shared secret). All are "
+                   "sent to the clients in the 'Link' headers of the WHEP "
+                   "responses; the server itself uses only the UDP ones "
+                   "(TCP and TLS servers such as 'turns:' are for the "
+                   "clients only). The credentials go to the clients too: a "
                    "static password is visible to every user who may stream; "
                    "prefer the shared secret."),
       .off    = offsetof(config_t, webrtc_turn_server),
@@ -2874,6 +2902,7 @@ const idclass_t config_class = {
       .id     = "webrtc_turn_user",
       .name   = N_("WebRTC: TURN user name"),
       .desc   = N_("User name of the TURN server (not used with a shared secret)."),
+      .set    = config_class_turn_user_set,
       .off    = offsetof(config_t, webrtc_turn_user),
       .group  = 5
     },
@@ -2881,7 +2910,9 @@ const idclass_t config_class = {
       .type   = PT_STR,
       .id     = "webrtc_turn_pass",
       .name   = N_("WebRTC: TURN password"),
-      .desc   = N_("Password of the TURN server (not used with a shared secret)."),
+      .desc   = N_("Password of the TURN server (not used with a shared secret, "
+                   "at most 159 characters)."),
+      .set    = config_class_turn_pass_set,
       .off    = offsetof(config_t, webrtc_turn_pass),
       .opts   = PO_PASSWORD,
       .group  = 5

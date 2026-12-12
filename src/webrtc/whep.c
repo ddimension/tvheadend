@@ -1259,6 +1259,8 @@ typedef struct whep_session {
   int                  ws_pc;
   int                  ws_dc;           /* control DataChannel, -1 if none */
   int                  ws_dc_offered;   /* the offer has a data m-line (set before the peer runs) */
+  htsmsg_t            *ws_start_pend;   /* the last start event (and its audio events) for a control
+                                           channel which is not there yet (ws_mutex) */
   int                  ws_in_list;
 
   tvh_mutex_t          ws_mutex;          /* protects everything below */
@@ -1277,6 +1279,8 @@ typedef struct whep_session {
   int                  ws_mpv_pt;
   int                  ws_pick_mpv;       /* whep_pick_profile: the video is passed through as MPV */
   int                  ws_pick_explicit;  /* whep_pick_profile: the profile is the client's choice */
+  int                  ws_pick_vneed;     /* whep_pick_profile: the client cannot take the source video as it is */
+  int                  ws_pick_src_video; /* whep_pick_profile: the source video type */
   int                  ws_pick_atc_ok;    /* whep_pick_profile: the profile has an audio encoder */
   whep_track_t         ws_mp2t;           /* MP2T track (subtitles, teletext), tr -1 if not offered */
   int                  ws_have_mp2t;
@@ -1648,6 +1652,26 @@ whep_dc_send_str(whep_session_t *ws, const char *str)
     tvhtrace(LS_WEBRTC, "whep: session %s: control tx: %s", ws->ws_id, str);
 }
 
+/*
+ * ws_mutex must be held: the start event (first) and the audio events which follow it. Before
+ * the offered control channel is there they wait for it (the start of a recording may not wait
+ * that long), only the ones of the last start.
+ */
+static void
+whep_dc_send_start(whep_session_t *ws, const char *str, int first)
+{
+  if (ws->ws_dc >= 0 || !ws->ws_dc_offered) {
+    whep_dc_send_str(ws, str);
+    return;
+  }
+  if (first) {
+    htsmsg_destroy(ws->ws_start_pend);
+    ws->ws_start_pend = htsmsg_create_list();
+  }
+  if (ws->ws_start_pend)
+    htsmsg_add_str(ws->ws_start_pend, NULL, str);
+}
+
 /* ws_mutex must be held */
 static void
 whep_dc_send_msg(whep_session_t *ws, htsmsg_t *m)
@@ -1785,6 +1809,17 @@ whep_cb_datachannel(int pc, int dc, void *ptr)
   if (ws->ws_dc < 0) {
     ws->ws_dc = dc;
     ok = 1;
+    if (ws->ws_start_pend) {
+      /* the start which came before the channel, before any later event */
+      htsmsg_field_t *f;
+      const char *str;
+
+      HTSMSG_FOREACH(f, ws->ws_start_pend)
+        if ((str = htsmsg_field_get_str(f)) != NULL)
+          whep_dc_send_str(ws, str);
+      htsmsg_destroy(ws->ws_start_pend);
+      ws->ws_start_pend = NULL;
+    }
   }
   tvh_mutex_unlock(&ws->ws_mutex);
   if (!ok) {
@@ -2102,8 +2137,14 @@ whep_send_now(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t tl,
   int r;
 
   whep_anchor(ws, t);
-  if (t == &ws->ws_video && ws->ws_vmpv && t->pts_id <= 0)
-    ts += (uint32_t)(off - ws->ws_vdelay);   /* RFC 2250: the presentation time, without the PTS extension */
+  if (t == &ws->ws_video && ws->ws_vmpv && t->pts_id <= 0) {
+    /* RFC 2250: the presentation time, without the PTS extension (on the timeline, scaled like it) */
+    int64_t d = (int64_t)off - ws->ws_vdelay;
+
+    if (ws->ws_rate > 0)
+      d = d * ws->ws_dir * 100 / ws->ws_rate;
+    ts += (uint32_t)d;
+  }
   rtcSetTrackRtpTimestamp(t->tr, ts);
   if (t->pts_id > 0) {
     /* PTS - DTS of the frame: one byte header extension, 24 bit signed, big endian */
@@ -2598,6 +2639,14 @@ static int
 whep_ts_away(whep_session_t *ws)
 {
   return ws->ws_trick || (ws->ws_ts && (ws->ws_speed != 100 || whep_ts_shift(ws) > 4000));
+}
+
+/* ws_mutex held: no bandwidth replacement either while a timeshift request waits for its answer
+   (a pause on its way would be lost with the old subscription) */
+static int
+whep_bwe_away(whep_session_t *ws)
+{
+  return ws->ws_npend > 0 || whep_ts_away(ws);
 }
 
 static void
@@ -3754,7 +3803,7 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
              ws->ws_epoch, ws->ws_chuuid, proj, vb, ab, tr, tsb,
              ws->ws_ts ? "true" : "false", recb);
     free(proj);
-    whep_dc_send_str(ws, out);
+    whep_dc_send_start(ws, out, 1);
     /* the other fed audio m-lines (negotiated by renegotiation) */
     WHEP_FOREACH_ATR(ws, at, ai) {
       const streaming_start_component_t *as;
@@ -3767,7 +3816,7 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
       tvhinfo(LS_WEBRTC, "whep: session %s: audio %s", ws->ws_id, ab2);
       snprintf(ev, sizeof(ev), "{\"type\":\"audio\",\"epoch\":%u,\"mid\":\"%s\",\"audio\":%s}",
                ws->ws_epoch, at->mid, ab2);
-      whep_dc_send_str(ws, ev);
+      whep_dc_send_start(ws, ev, 0);
     }
   }
   /* a prepared channel which became active: its last descramble info */
@@ -4613,6 +4662,37 @@ static void whep_ctl_run(whep_session_t *ws);
 static profile_t *whep_profile_lookup(const char *name);
 
 /*
+ * The codec setting of a stream profile ("pro_vcodec", "pro_acodec") converts the source
+ * type, or not: the source codec list ("src_vcodec", "src_acodec") limits the conversion
+ * to the codecs in it (as tvh_stream_is_copy()). An unknown source counts as converted.
+ */
+static int
+whep_profile_converts(profile_t *pro, const char *codec, const char *src_list, int src_type)
+{
+  const char *c = idnode_get_str(&pro->pro_id, codec);
+  htsmsg_t *m, *sel, *l;
+  char *csv;
+  int r = 1;
+
+  if (c == NULL || c[0] == '\0' || !strcasecmp(c, "copy"))
+    return 0;
+  if (src_type == SCT_NONE)
+    return 1;
+  m = htsmsg_create_map();
+  sel = htsmsg_create_map();
+  htsmsg_add_bool(sel, src_list, 1);
+  idnode_read0(&pro->pro_id, m, sel, 0, NULL);
+  l = htsmsg_get_list(m, src_list);
+  csv = l ? htsmsg_list_2_csv(l, ',', 0) : NULL;
+  if (csv && csv[0] && csv[0] != '-')
+    r = htsmsg_is_string_in_list(l, streaming_component_type2txt(src_type));
+  free(csv);
+  htsmsg_destroy(sel);
+  htsmsg_destroy(m);
+  return r;
+}
+
+/*
  * Audio: passthrough when the client offers the source codec, otherwise
  * transcode only the audio to Opus. With an unknown source codec (service
  * not scanned yet) the transcode profile is used as well: it copies sources
@@ -4661,6 +4741,8 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   ws->ws_pick_mpv = 0;
   ws->ws_pick_explicit = explicit_pro != NULL;
   ws->ws_pick_atc_ok = 1;
+  ws->ws_pick_vneed = 0;
+  ws->ws_pick_src_video = src_video;
   if (explicit_pro) {
     /*
      * the stream profile decides about the video: transcoded when it has a video codec other than copy;
@@ -4669,13 +4751,11 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
     profile_t *xp = whep_profile_lookup(explicit_pro) == NULL ? NULL :
                     profile_find_by_list(ws->ws_access->aa_profiles, explicit_pro,
                                          "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
-    const char *vc = xp ? idnode_get_str(&xp->pro_id, "pro_vcodec") : NULL;
-    const char *ac = xp ? idnode_get_str(&xp->pro_id, "pro_acodec") : NULL;
 
-    /* the audio follows the bandwidth (Opus 64 kbit/s) only with an audio encoder of its own */
-    ws->ws_pick_atc_ok = ac && ac[0] && strcasecmp(ac, "copy");
+    /* the audio follows the bandwidth (Opus 64 kbit/s) only where the profile converts it */
+    ws->ws_pick_atc_ok = xp && whep_profile_converts(xp, "pro_acodec", "src_acodec", src_audio);
 
-    if (vc && vc[0] && strcasecmp(vc, "copy")) {
+    if (xp && whep_profile_converts(xp, "pro_vcodec", "src_vcodec", src_video)) {
       *vtc = 1;
       *vmode = "video transcoded as the profile says";
     } else if (ws->ws_have_mpv && src_video == SCT_MPEG2VIDEO) {
@@ -4756,6 +4836,7 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
       name = NULL;
     }
     if (name) {
+      ws->ws_pick_vneed = !bw;
       if (*transcode && aac) {
         snprintf(ws->ws_pbuf, sizeof(ws->ws_pbuf), "%s-aac", name);
         return ws->ws_pbuf;
@@ -5137,15 +5218,29 @@ static int whep_bwe_qp_start(whep_session_t *ws, int kbps);
 #endif
 static int whep_bwe_start_boost = 4;     /* QP steps added at the start after a bandwidth switch (env WHEP_BWE_BOOST) */
 
-/* the profile a channel subscription uses for pname, NULL if it is not allowed; global_lock is held */
+/*
+ * The profile a channel subscription uses for pname (vtc: whep_pick_profile() wants the video
+ * converted), NULL if it is not allowed; global_lock is held. An automatic choice which the
+ * access rights replace by one that passes through a video the client cannot decode is refused
+ * (a conversion for the bandwidth only may pass the video through).
+ */
 static profile_t *
-whep_profile_allowed(whep_session_t *ws, const char *pname)
+whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc)
 {
+  profile_t *want = whep_profile_lookup(pname), *pro;
+
   /* an unknown profile name is an error (profile_find_by_list() would fall back to "htsp") */
-  if (whep_profile_lookup(pname) == NULL)
+  if (want == NULL)
     return NULL;
-  return profile_find_by_list(ws->ws_access->aa_profiles, pname,
-                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
+  pro = profile_find_by_list(ws->ws_access->aa_profiles, pname,
+                             "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
+  if (pro && pro != want && vtc && !ws->ws_pick_explicit && ws->ws_pick_vneed &&
+      !whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video)) {
+    tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
+            "which does not convert the video the client needs", ws->ws_id, profile_get_name(pro), pname);
+    return NULL;
+  }
+  return pro;
 }
 
 static int
@@ -5156,7 +5251,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   profile_t *pro;
   whep_sub_t *su;
 
-  pro = whep_profile_allowed(ws, pname);
+  pro = whep_profile_allowed(ws, pname, vtc);
   if (pro == NULL)
     return -1;
 
@@ -5294,11 +5389,23 @@ whep_rec_eof_send(whep_session_t *ws, int64_t pos)
   whep_dc_send_str(ws, out);
 }
 
+/* ws_mutex held: a seek in progress (its success drops an end of the old position, a failure keeps it) */
+static int
+whep_pend_seek(whep_session_t *ws)
+{
+  int i;
+
+  for (i = 0; i < ws->ws_npend; i++)
+    if (ws->ws_pend[i].kind == WHEP_PEND_SKIP)
+      return 1;
+  return 0;
+}
+
 /* ws_mutex held, whep_thread: the end waits for the packets held back by the pacing (whep_flush()) */
 static void
 whep_rec_eof_check(whep_session_t *ws)
 {
-  if (!ws->ws_eof_pend || whep_queued(ws))
+  if (!ws->ws_eof_pend || whep_queued(ws) || whep_pend_seek(ws))
     return;
   ws->ws_eof_pend = 0;
   if (!ws->ws_closing && ws->ws_eof_epoch == ws->ws_epoch && ws->ws_cur &&
@@ -5315,8 +5422,9 @@ whep_rec_ev_eof(void *opaque, int64_t pos)
 
   tvh_mutex_lock(&ws->ws_mutex);
   if (!ws->ws_closing && !su->su_dead && su == ws->ws_cur) {
-    if (whep_queued(ws)) {
-      /* the last packets are still paced: the client may end the session on the event */
+    if (whep_queued(ws) || whep_pend_seek(ws)) {
+      /* the last packets are still paced (the client may end the session on the event), or a
+         seek may move away from the end */
       ws->ws_eof_pend = 1;
       ws->ws_eof_epoch = ws->ws_epoch;
       ws->ws_eof_pos = pos;
@@ -5439,7 +5547,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
           mode, vmode, pname);
   (void)ss;
   /* by the full name (an unknown one is an error, like for a channel), before the playing one is replaced */
-  pro = whep_profile_allowed(ws, pname);
+  pro = whep_profile_allowed(ws, pname, vtc);
   if (pro == NULL)
     return -1;
 
@@ -5746,6 +5854,7 @@ whep_session_destroy(whep_session_t *ws)
   }
   if (ws->ws_access)
     access_destroy(ws->ws_access);
+  htsmsg_destroy(ws->ws_start_pend);
   tvh_cond_destroy(&ws->ws_cond);
   tvh_mutex_destroy(&ws->ws_mutex);
   tvh_mutex_destroy(&ws->ws_bwe_mutex);
@@ -5835,8 +5944,8 @@ whep_bwe_nominal(profile_t *pro, int *vaapi, int *cqp, int *roi)
     }
   }
 #endif
-  if (cp && cp->bit_rate >= 100)
-    return (int)cp->bit_rate;
+  if (cp && cp->bit_rate > 0)
+    return (int)cp->bit_rate;       /* the configured bitrate is the ceiling, however low */
   return 5000;
 }
 
@@ -5901,7 +6010,7 @@ whep_bwe_tier(int kbps, int nom)
   for (i = 0; i < (int)ARRAY_SIZE(whep_bwe_tiers); i++)
     if (whep_bwe_tiers[i] <= kbps && whep_bwe_tiers[i] <= nom)
       t = whep_bwe_tiers[i];
-  return t;
+  return MIN(t, nom);           /* a profile below the lowest step stays at its bitrate */
 }
 
 /* the next step above kbps: the next tier, at most nom (kbps itself when there is none) */
@@ -5969,6 +6078,7 @@ whep_bwe_event(whep_session_t *ws, int64_t est, int64_t now)
   whep_dc_send_msg(ws, m);
 }
 
+#if ENABLE_LIBAV
 /* ws_mutex held: ask the housekeeping thread to subscribe again */
 static void
 whep_bwe_resub(whep_session_t *ws, int64_t now, const char *why)
@@ -5979,6 +6089,7 @@ whep_bwe_resub(whep_session_t *ws, int64_t now, const char *why)
   tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: %s", ws->ws_id, ws->ws_bwe_est / 1000, why);
   whep_wakeup();
 }
+#endif
 
 /*
  * Housekeeping thread, ws_mutex held. The estimate drives
@@ -6037,7 +6148,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
     whep_bwe_event(ws, est, now);
   if (mode == 0 || !age_ok || ws->ws_bwe_req || ws->ws_cur == NULL || ws->ws_cur->su_rec ||
       ws->ws_closing || ws->ws_ctl_busy || ws->ws_standby || ws->ws_next ||
-      whep_ts_away(ws))             /* a replacement would drop the timeshift position */
+      whep_bwe_away(ws))            /* a replacement would drop the timeshift position */
     return;
 
 #if ENABLE_LIBAV
@@ -6107,7 +6218,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
   /* the bitrate of transcoded video follows the estimate */
   if (ws->ws_vtc && ws->ws_cur->su_vtc && ws->ws_bwe_nom > 0) {
     int nom = ws->ws_bwe_nom, cur = ws->ws_bwe_vkbps ? ws->ws_bwe_vkbps : nom;
-    int desired = (int)MINMAX(est * 75 / 100000 - (ws->ws_bwe_atc ? 64 : 128), 250, nom), nk = cur;
+    int desired = (int)MINMAX(est * 75 / 100000 - (ws->ws_bwe_atc ? 64 : 128), MIN(250, nom), nom), nk = cur;
 
     if (desired < cur * 9 / 10) {
       nk = desired;
@@ -7474,7 +7585,7 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
   /* a profile which cannot be used fails before the current channel is dropped */
-  if (whep_profile_allowed(ws, pname) == NULL)
+  if (whep_profile_allowed(ws, pname, vtc) == NULL)
     return -1;
 
   tvh_mutex_lock(&ws->ws_mutex);
@@ -7850,7 +7961,6 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
       if (isspeed) {
         whep_rec_set_speed(su->su_rec, speed);
       } else {
-        ws->ws_eof_pend = 0;    /* a seek: the reader sends the end again when it gets there */
         whep_rec_seek(su->su_rec, skip.type == SMT_SKIP_REL_TIME, skip.time / 90);
       }
     }
@@ -8091,7 +8201,7 @@ whep_bwe_keep(whep_session_t *ws, int sw)
   if (sw)
     return 0;
   tvh_mutex_lock(&ws->ws_mutex);
-  away = ws->ws_cur && whep_ts_away(ws);
+  away = ws->ws_cur && whep_bwe_away(ws);
   if (away)
     whep_bwe_keep_locked(ws, ws->ws_cur);
   tvh_mutex_unlock(&ws->ws_mutex);
@@ -8113,7 +8223,8 @@ whep_next_start(whep_session_t *ws, int sw)
   channel_t *ch;
 
   tvh_mutex_lock(&ws->ws_mutex);
-  rc = ws->ws_cur == NULL || ws->ws_cur->su_rec || whep_ts_away(ws) || ws->ws_next || ws->ws_connected == 0;
+  rc = ws->ws_cur == NULL || ws->ws_cur->su_rec || (sw ? whep_ts_away(ws) : whep_bwe_away(ws)) ||
+       ws->ws_next || ws->ws_connected == 0;
   tvh_mutex_unlock(&ws->ws_mutex);
   if (rc) {
     return -1;
@@ -8159,7 +8270,7 @@ whep_next_finish(whep_session_t *ws)
   since = ws->ws_next_since;
   old = ws->ws_cur;
   /* bandwidth: paused or moved away from live since the start, a takeover would resume at live */
-  away = !sw && next && old && whep_ts_away(ws);
+  away = !sw && next && old && whep_bwe_away(ws);
   if (away)
     whep_bwe_keep_locked(ws, old);  /* the controller may ask again back at live */
   if (next == NULL || ws->ws_closing || old == NULL || away) {
@@ -8201,7 +8312,8 @@ whep_next_finish(whep_session_t *ws)
   tvhinfo(LS_WEBRTC, "whep: session %s: the new subscription did not start (%s): switching the old way",
           ws->ws_id, next->su_failed ? next->su_fail_txt : "no keyframe");
   whep_next_drop(ws);
-  whep_switch_hard(ws, sw);
+  if (!whep_bwe_keep(ws, sw))
+    whep_switch_hard(ws, sw);
 }
 
 /* housekeeping thread, ws_ctl_busy is set */
