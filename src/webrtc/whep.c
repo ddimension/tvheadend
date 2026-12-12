@@ -520,7 +520,7 @@ whep_source_video(channel_t *ch)
   return SCT_NONE;
 }
 
-static int whep_vaapi_norc;   /* the VAAPI driver has no bitrate rate control (CQP only): bandwidth adaptation uses libx264 */
+static int whep_novaapi_warned; /* warned once: adaptive sessions without a working VAAPI encoder stay in passthrough */
 static int whep_vaapi_ok;     /* the vaapi video codec profile exists */
 static int whep_sw_ok;        /* the libx264 video codec profile exists */
 static int whep_hevc_vaapi_ok; /* the hevc_vaapi video codec profile exists */
@@ -1225,6 +1225,18 @@ typedef struct whep_session {
   int                  ws_force_new;      /* the next whep_do_tune() makes a new subscription */
   int                  ws_bwe_nom;        /* nominal (maximum) video bitrate of the encoder profile (kbit/s) */
   int                  ws_bwe_vaapi;      /* the encoder is VAAPI: the bitrate changes with a new subscription only */
+  int                  ws_bwe_novaapi;    /* the VAAPI encoder does not open: passthrough only */
+  int                  ws_bwe_cqp;        /* the device has constant QP only: our own rate control by QP and size */
+  int                  ws_bwe_roi;        /* ... and the QP follows by a ROI QP offset (no new encoder) */
+  int                  ws_bwe_qp;         /* constant QP target of the encoder (0: not set) */
+  int                  ws_bwe_h;          /* height override of the encoder (0: the source's) */
+  int                  ws_bwe_srch;       /* height of the video of this epoch */
+  int                  ws_bwe_fullh;      /* height of the source video (not reduced) */
+  int64_t              ws_bwe_cprev;      /* 1 s measurement window of the encoded bitrate */
+  uint64_t             ws_bwe_cbytes;
+  int                  ws_bwe_kmeas;      /* encoded video bitrate of the last window (kbit/s) */
+  int                  ws_bwe_over;       /* windows over the target at the highest QP */
+  int64_t              ws_bwe_lowqp;      /* since when the QP is low at a reduced size */
   int64_t              ws_bwe_low, ws_bwe_high, ws_bwe_alow, ws_bwe_ahigh;
   int64_t              ws_bwe_reinit, ws_bwe_up, ws_bwe_evt;
   int64_t              ws_bwe_est_min, ws_bwe_est_max, ws_bwe_est;
@@ -2892,6 +2904,8 @@ whep_vaapi_flag(whep_session_t *ws)
 static int
 whep_encoder_ok(whep_session_t *ws)
 {
+  if (ws->ws_bwe_on)    /* adaptive sessions: VAAPI only */
+    return !ws->ws_bwe_novaapi && *whep_vaapi_flag(ws);
   return ws->ws_vcodec == SCT_HEVC ? (whep_hevc_vaapi_ok || whep_hevc_sw_ok) :
                                      (whep_vaapi_ok || whep_sw_ok);
 }
@@ -3111,6 +3125,11 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
         vtype = ssc->es_type;
       if (vidx < 0 && ssc->es_type == want) {
         vidx = ssc->es_index;
+        if (ssc->es_height > 0) {
+          ws->ws_bwe_srch = ssc->es_height;
+          if (!ws->ws_bwe_h)
+            ws->ws_bwe_fullh = ssc->es_height;
+        }
         if (ssc->ssc_gh && pktbuf_len(ssc->ssc_gh)) {
           ws->ws_vheader_len = pktbuf_len(ssc->ssc_gh);
           ws->ws_vheader = tvh_malloc(ws->ws_vheader_len);
@@ -3128,14 +3147,21 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
   if (vidx < 0 && ws->ws_vtc && *whep_vaapi_flag(ws) &&
       (!strncmp(ws->ws_profile, "webrtc-vaapi", 12) ||
        !strncmp(ws->ws_profile, "webrtc-hevc-vaapi", 17))) {
-    /* the VAAPI encoder could not be opened: use the software encoder from now on */
-    tvhwarn(LS_WEBRTC, "whep: session %s: the VAAPI encoder does not work (no video from "
-            "profile '%s'), falling back to the software encoder", ws->ws_id, ws->ws_profile);
-    if (ws->ws_bwe_on && !whep_vaapi_norc) {
-      tvhwarn(LS_WEBRTC, "whep: bandwidth adaptation: the VAAPI driver has no bitrate rate control, using libx264");
-      whep_vaapi_norc = 1;
-    } else
+    if (ws->ws_bwe_on) {
+      /* the VAAPI encoder could not be opened: no software encoder for adaptive sessions, the video
+       * is passed through and the bandwidth estimate only reported */
+      if (!whep_novaapi_warned) {
+        whep_novaapi_warned = 1;
+        tvhwarn(LS_WEBRTC, "whep: bandwidth adaptation: the VAAPI encoder does not work (no video from "
+                "profile '%s'): no software fallback, the video is passed through", ws->ws_profile);
+      }
+      ws->ws_bwe_novaapi = 1;
+    } else {
+      /* the VAAPI encoder could not be opened: use the software encoder from now on */
+      tvhwarn(LS_WEBRTC, "whep: session %s: the VAAPI encoder does not work (no video from "
+              "profile '%s'), falling back to the software encoder", ws->ws_id, ws->ws_profile);
       *whep_vaapi_flag(ws) = 0;
+    }
     ws->ws_switch_tc = 1;
     whep_wakeup();
     return;
@@ -4109,10 +4135,10 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   if (*vtc) {
     int hevc = ws->ws_vcodec == SCT_HEVC;
 
-    if (*whep_vaapi_flag(ws) && !(ws->ws_bwe_on && whep_vaapi_norc))
+    if (*whep_vaapi_flag(ws) && !ws->ws_bwe_novaapi)
       name = hevc ? (*transcode ? WHEP_HEVC_VAAPI_NAME : WHEP_HEVC_VAAPI_ACOPY) :
                     (*transcode ? WHEP_VAAPI_PROFILE_NAME : WHEP_VAAPI_ACOPY_NAME);
-    else if (hevc ? whep_hevc_sw_ok : whep_sw_ok)
+    else if (!ws->ws_bwe_on && (hevc ? whep_hevc_sw_ok : whep_sw_ok))
       name = hevc ? (*transcode ? WHEP_HEVC_SW_NAME : WHEP_HEVC_SW_ACOPY) :
                     (*transcode ? WHEP_SW_PROFILE_NAME : WHEP_SW_ACOPY_NAME);
     else {
@@ -4365,7 +4391,8 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
  * global_lock must be held. Returns 0 or a negative code:
  * -1 profile not allowed, -2 profile chain, -3 subscribe failed (*error)
  */
-static int whep_bwe_nominal(const char *pname, int *vaapi);
+static int whep_bwe_nominal(const char *pname, int *vaapi, int *cqp, int *roi);
+static int whep_bwe_qp_start(whep_session_t *ws, int kbps);
 
 static int
 whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
@@ -4410,12 +4437,14 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
                                 whep_xcode_audio_select, ws);
     /* the bitrates the bandwidth estimate asks for (see whep_bwe_tick()) */
     if (vtc) {
-      ws->ws_bwe_nom = whep_bwe_nominal(profile_get_name(pro), &ws->ws_bwe_vaapi);
+      ws->ws_bwe_nom = whep_bwe_nominal(profile_get_name(pro), &ws->ws_bwe_vaapi, &ws->ws_bwe_cqp, &ws->ws_bwe_roi);
       if (ws->ws_bwe_vkbps > ws->ws_bwe_nom)
         ws->ws_bwe_vkbps = ws->ws_bwe_nom;
     }
-    transcoder_set_bitrate(su->su_prch.prch_sharer->prsh_transcoder, vtc ? ws->ws_bwe_vkbps : 0,
-                           ws->ws_bwe_atc ? 64 : 0);
+    if (vtc && ws->ws_bwe_cqp && ws->ws_bwe_qp <= 0)
+      ws->ws_bwe_qp = whep_bwe_qp_start(ws, ws->ws_bwe_vkbps ? ws->ws_bwe_vkbps : ws->ws_bwe_nom);
+    transcoder_set_rc(su->su_prch.prch_sharer->prsh_transcoder, vtc ? ws->ws_bwe_vkbps : 0,
+                      ws->ws_bwe_atc ? 64 : 0, vtc && ws->ws_bwe_cqp ? ws->ws_bwe_qp : 0, vtc ? ws->ws_bwe_h : 0);
   }
   if (su->su_prch.prch_timeshift)   /* no big read ahead: the RTP timeline follows the delivery */
     timeshift_set_play_buf(su->su_prch.prch_timeshift, WHEP_TS_PLAY_BUF);
@@ -4948,14 +4977,25 @@ whep_cb_rtcp(int tr, const char *msg, int size, void *ptr)
 
 /* nominal video bitrate (kbit/s) of the encoder profile of a stream profile name; global_lock held */
 static int
-whep_bwe_nominal(const char *pname, int *vaapi)
+whep_bwe_nominal(const char *pname, int *vaapi, int *cqp, int *roi)
 {
+  *cqp = *roi = 0;
 #if ENABLE_LIBAV
   const char *cn;
   TVHCodecProfile *cp;
   int hevc = !strncmp(pname, "webrtc-hevc", 11), va = strstr(pname, "vaapi") != NULL;
 
   *vaapi = va;
+#if ENABLE_VAAPI
+  if (va) {
+    vaapi_rc_choice_t rc;
+
+    if (vainfo_rc_choice(hevc, &rc)) {
+      *cqp = rc.rc_mode == VAAPI_FF_RC_CQP;
+      *roi = rc.roi;
+    }
+  }
+#endif
   cn = hevc ? (va ? WHEP_HEVC_VAAPI_CODEC : WHEP_HEVC_SW_CODEC) : (va ? WHEP_VAAPI_CODEC : WHEP_SW_CODEC);
   cp = codec_find_profile(cn);
   if (cp && cp->bit_rate >= 100)
@@ -4964,6 +5004,58 @@ whep_bwe_nominal(const char *pname, int *vaapi)
   *vaapi = 0;
 #endif
   return 5000;
+}
+
+#define WHEP_QP_MIN 18
+#define WHEP_QP_MAX 45
+
+/* height of the video of the session (0: not known) */
+static int
+whep_bwe_height(whep_session_t *ws)
+{
+  return ws->ws_bwe_h ? ws->ws_bwe_h : (ws->ws_bwe_fullh ? ws->ws_bwe_fullh : ws->ws_bwe_srch);
+}
+
+/* start QP of a constant QP encoder for a bitrate: ~0.1 bit per pixel at QP 33, 6 QP per factor 2 */
+static int
+whep_bwe_qp_start(whep_session_t *ws, int kbps)
+{
+  int h = whep_bwe_height(ws);
+  double px, bpp;
+
+  if (h <= 0)
+    h = 720;
+  px = (double)h * h * 16 / 9;
+  bpp = kbps * 1000.0 / (25.0 * px);
+  h = (int)MINMAX((int)(33 + 6 * log2(0.10 / (bpp > 0.001 ? bpp : 0.001)) + 0.5), WHEP_QP_MIN, WHEP_QP_MAX);
+  tvhdebug(LS_WEBRTC, "whep: session %s: start QP %d for %d kbit/s (%.3f bit/pixel)", ws->ws_id, h, kbps, bpp);
+  return h;
+}
+
+/* the sizes of the ladder below the source height: 720, 540, 360 */
+static int
+whep_bwe_h_down(int h)
+{
+  static const int l[] = { 720, 540, 360 };
+  unsigned i;
+
+  for (i = 0; i < ARRAY_SIZE(l); i++)
+    if (l[i] < h)
+      return l[i];
+  return 0;
+}
+
+/* one step up (0: the source size) */
+static int
+whep_bwe_h_up(whep_session_t *ws, int h)
+{
+  static const int l[] = { 360, 540, 720 };
+  unsigned i;
+
+  for (i = 0; i < ARRAY_SIZE(l); i++)
+    if (l[i] > h)
+      return l[i] < ws->ws_bwe_fullh ? l[i] : 0;
+  return 0;
 }
 
 /* the VAAPI encoder gets its bitrate when it is opened: these are the steps */
@@ -5021,6 +5113,11 @@ whep_bwe_event(whep_session_t *ws, int64_t est, int64_t now)
   htsmsg_add_s64(m, "acked", b->acked_bps / 1000);
   htsmsg_add_s64(m, "video", ws->ws_bwe_vbps / 1000);
   htsmsg_add_s64(m, "encoder", ws->ws_bwe_vkbps);
+  if (ws->ws_bwe_cqp && ws->ws_vtc) {
+    htsmsg_add_s32(m, "qp", ws->ws_bwe_qp);
+    htsmsg_add_s32(m, "height", ws->ws_bwe_srch);
+    htsmsg_add_s32(m, "measured", ws->ws_bwe_kmeas);
+  }
   htsmsg_add_str(m, "source", b->have_twcc ? "twcc" : "remb");
   htsmsg_add_str(m, "video_mode", ws->ws_vtc ? (ws->ws_bwe_tc ? "transcode-bandwidth" : "transcode") : "passthrough");
   htsmsg_add_bool(m, "audio_opus64", ws->ws_bwe_atc);
@@ -5139,6 +5236,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
         ws->ws_bwe_tc = 1;
         ws->ws_bwe_low = ws->ws_bwe_high = 0;
         ws->ws_bwe_vkbps = (int)MAX(est * 75 / 100000 - (ws->ws_bwe_atc ? 64 : 128), 250);
+        ws->ws_bwe_qp = ws->ws_bwe_h = 0;
         whep_bwe_resub(ws, now, "video passthrough -> transcoding");
         return;
       }
@@ -5150,6 +5248,8 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
       else if (now - ws->ws_bwe_high > 10000000) {
         ws->ws_bwe_tc = 0;
         ws->ws_bwe_vkbps = 0;
+        ws->ws_bwe_qp = ws->ws_bwe_h = ws->ws_bwe_over = 0;
+        ws->ws_bwe_lowqp = 0;
         ws->ws_bwe_low = ws->ws_bwe_high = 0;
         whep_bwe_resub(ws, now, "video transcoding -> passthrough");
         return;
@@ -5168,7 +5268,84 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
       nk = MIN(desired, cur * 115 / 100 + 1);
       ws->ws_bwe_up = now;
     }
-    if (ws->ws_bwe_vaapi) {
+    if (ws->ws_bwe_cqp) {
+      /* constant QP device: our own rate control. Every second the encoded bitrate is measured and
+       * the QP moves by at most 3 towards the target; at the highest QP the size steps down (720 /
+       * 540 / 360), back up with hysteresis. The QP follows by a ROI QP offset when the driver has
+       * it, else by a new encoder (at an IDR frame, dwell 2.5 s down / 10 s up). */
+      ws->ws_bwe_vkbps = desired;
+      if (ws->ws_bwe_qp <= 0)
+        ws->ws_bwe_qp = whep_bwe_qp_start(ws, desired);
+      if (now - ws->ws_bwe_cprev >= 1000000) {
+        int64_t cdt = now - ws->ws_bwe_cprev;
+        uint64_t by = ws->ws_video.bytes;
+        int valid = ws->ws_bwe_cprev && by >= ws->ws_bwe_cbytes && now - ws->ws_bwe_reinit > 2000000 &&
+                    ws->ws_video.epoch_frames > 25;
+
+        if (valid)
+          ws->ws_bwe_kmeas = (int)((by - ws->ws_bwe_cbytes) * 8 * 1000 / cdt);
+        ws->ws_bwe_cprev = now;
+        ws->ws_bwe_cbytes = by;
+        if (valid && ws->ws_bwe_kmeas > 0) {
+          int m = ws->ws_bwe_kmeas, qp = ws->ws_bwe_qp, dq = 0, h = whep_bwe_height(ws), nh;
+          double r = (double)m / desired;
+
+          /* 6 QP halve the bitrate; 3 QP per second, up to 8 down when far over the target (the estimate dropped); up only 3 */
+          if (r > 1.05)
+            dq = MIN(MAX((int)(6 * log2(r) + 0.5), 1), r > 1.4 ? 8 : 3);
+          else if (r < 0.80)
+            dq = -MIN(MAX((int)(6 * log2(1 / r) + 0.5), 1), 3);
+          qp = MINMAX(qp + dq, WHEP_QP_MIN, WHEP_QP_MAX);
+          if (qp >= WHEP_QP_MAX && r > 1.15)
+            ws->ws_bwe_over++;
+          else
+            ws->ws_bwe_over = 0;
+          if (qp > WHEP_QP_MIN + 6 || !ws->ws_bwe_h)
+            ws->ws_bwe_lowqp = 0;
+          else if (!ws->ws_bwe_lowqp)
+            ws->ws_bwe_lowqp = now;
+
+          if (ws->ws_bwe_over >= 2 && now - ws->ws_bwe_reinit >= 2500000 && (nh = whep_bwe_h_down(h)) > 0) {
+            /* size down: fewer pixels, a lower QP for the same bitrate */
+            double pr = ((double)nh * nh) / ((double)h * h);
+            int nq = MINMAX(qp + (int)(6 * log2(pr) - 0.5), WHEP_QP_MIN, WHEP_QP_MAX);
+
+            tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: encoded %d kbit/s at QP %d over target %d: size %d -> %dp, QP %d",
+                    ws->ws_id, est / 1000, m, qp, desired, h, nh, nq);
+            ws->ws_bwe_h = nh;
+            ws->ws_bwe_qp = nq;
+            ws->ws_bwe_over = 0;
+            ws->ws_bwe_reinits++;
+            whep_bwe_resub(ws, now, "VAAPI encoder size down");
+          } else if (ws->ws_bwe_h && ws->ws_bwe_lowqp && now - ws->ws_bwe_lowqp >= 8000000 &&
+                     now - ws->ws_bwe_reinit >= 10000000) {
+            /* QP low for 8 s at a reduced size: back up one step */
+            int uh = whep_bwe_h_up(ws, h), eh = uh ? uh : ws->ws_bwe_fullh;
+            double pr = eh > 0 ? ((double)eh * eh) / ((double)h * h) : 1.8;
+            int nq = MINMAX(qp + (int)(6 * log2(pr) + 0.5), WHEP_QP_MIN, WHEP_QP_MAX);
+
+            tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: QP %d for 8 s: size %d -> %dp, QP %d",
+                    ws->ws_id, est / 1000, qp, h, eh, nq);
+            ws->ws_bwe_h = uh;
+            ws->ws_bwe_qp = nq;
+            ws->ws_bwe_lowqp = 0;
+            ws->ws_bwe_reinits++;
+            whep_bwe_resub(ws, now, "VAAPI encoder size up");
+          } else if (qp != ws->ws_bwe_qp) {
+            if (ws->ws_bwe_roi && ws->ws_cur->su_prch.prch_sharer &&
+                transcoder_set_qp(ws->ws_cur->su_prch.prch_sharer->prsh_transcoder, qp)) {
+              tvhdebug(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: target %d, encoded %d kbit/s: QP %d -> %d",
+                       ws->ws_id, est / 1000, desired, m, ws->ws_bwe_qp, qp);
+              ws->ws_bwe_qp = qp;
+            } else if ((qp < ws->ws_bwe_qp ? now - ws->ws_bwe_reinit >= 10000000 : now - ws->ws_bwe_reinit >= 2500000)) {
+              ws->ws_bwe_qp = qp;
+              ws->ws_bwe_reinits++;
+              whep_bwe_resub(ws, now, "VAAPI encoder QP");
+            }
+          }
+        }
+      }
+    } else if (ws->ws_bwe_vaapi) {
       int t = whep_bwe_tier(nk, nom), ct = whep_bwe_tier(cur, nom);
 
       if (t < ct && now - ws->ws_bwe_reinit >= 2500000) {
@@ -5180,12 +5357,6 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
         ws->ws_bwe_reinits++;
         whep_bwe_resub(ws, now, "VAAPI encoder bitrate up");
       }
-    } else if (nk != cur && (nk > cur ? nk - cur : cur - nk) * 20 >= cur) {
-      ws->ws_bwe_vkbps = nk;
-      if (ws->ws_cur->su_prch.prch_sharer)
-        transcoder_set_bitrate(ws->ws_cur->su_prch.prch_sharer->prsh_transcoder, nk, ws->ws_bwe_atc ? 64 : 0);
-      tvhdebug(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: encoder %d kbit/s", ws->ws_id, est / 1000, nk);
-      up = 1;
     }
   }
   (void)up;

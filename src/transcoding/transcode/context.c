@@ -21,6 +21,7 @@
 #include "internals.h"
 
 #include <libavutil/opt.h>
+#include "../codec/vainfo.h"
 
 
 #define TVH_BUFFERSRC_FLAGS AV_BUFFERSRC_FLAG_PUSH | AV_BUFFERSRC_FLAG_KEEP_REF
@@ -260,13 +261,13 @@ tvh_context_setup(TVHContext *self, const AVCodec *iavcodec, const AVCodec *oavc
 
 // open
 
-/* the bitrate the transcoder asks for (transcoder_set_bitrate()) replaces the one of the codec profile */
+/* the rate control the transcoder asks for (transcoder_set_rc()) replaces the one of the codec profile */
 static void
 _context_bitrate_override(TVHContext *self, AVDictionary **opts)
 {
     TVHTranscoder *tc = self->stream ? self->stream->transcoder : NULL;
     const char *name = self->oavctx && self->oavctx->codec ? self->oavctx->codec->name : "";
-    int kbps;
+    int kbps, qp, h, w, ch, cw;
     int64_t b;
 
     if (tc == NULL)
@@ -277,23 +278,70 @@ _context_bitrate_override(TVHContext *self, AVDictionary **opts)
             av_dict_set_int(opts, "b", (int64_t)kbps * 1000, 0);
         return;
     }
-    kbps = __atomic_load_n(&tc->video_kbps, __ATOMIC_RELAXED);
-    if (kbps <= 0 || !(strstr(name, "vaapi") || !strcmp(name, "libx264") || !strcmp(name, "libx265")))
+    /* video: VAAPI only, adaptive (WHEP) sessions never use a software encoder */
+    if (!strstr(name, "vaapi") || !__atomic_load_n(&tc->rc_auto, __ATOMIC_RELAXED))
         return;
-    b = (int64_t)kbps * 1000;
-    if (strstr(name, "vaapi")) {
-        /* constant QP ignores the bitrate: use variable bitrate rate control */
-        AVDictionaryEntry *e = av_dict_get(*opts, "rc_mode", NULL, 0);
+    kbps = __atomic_load_n(&tc->video_kbps, __ATOMIC_RELAXED);
+    qp = __atomic_load_n(&tc->video_qp, __ATOMIC_RELAXED);
+    h = __atomic_load_n(&tc->video_h, __ATOMIC_RELAXED);
 
-        if (e && atoi(e->value) == 1) {
-            av_dict_set_int(opts, "rc_mode", 3, 0);
-            av_dict_set(opts, "qp", NULL, 0);
-        }
+    {
+        AVDictionaryEntry *eh = av_dict_get(*opts, "height", NULL, 0), *ew = av_dict_get(*opts, "width", NULL, 0);
+
+        ch = eh ? atoi(eh->value) : 0;
+        cw = ew ? atoi(ew->value) : 0;
     }
-    av_dict_set_int(opts, "b", b, 0);
-    av_dict_set_int(opts, "maxrate", b * 16 / 10, 0);
-    av_dict_set_int(opts, "bufsize", b * 6 / 10, 0);
-    tvh_context_log(self, LOG_INFO, "bitrate %d kbit/s (requested by the client's bandwidth estimate)", kbps);
+    if (h > 0 && ch > 0 && cw > 0 && h < ch) {
+        h &= ~1;
+        w = (int)((int64_t)cw * h / ch) & ~1;
+        av_dict_set_int(opts, "height", h, 0);
+        av_dict_set_int(opts, "width", w, 0);
+        tvh_context_log(self, LOG_INFO, "video size %dx%d (bandwidth)", w, h);
+    }
+
+    {
+        vaapi_rc_choice_t rc;
+
+        if (!vainfo_rc_choice(strstr(name, "hevc") != NULL, &rc))
+            return;                         /* no VAAPI entrypoint: the open fails, nothing else to do here */
+        if (kbps <= 0) {
+            AVDictionaryEntry *e = av_dict_get(*opts, "b", NULL, 0);
+
+            kbps = e ? (int)(atoll(e->value) / 1000) : 5000;
+        }
+        b = (int64_t)kbps * 1000;
+        av_dict_set_int(opts, "low_power", rc.low_power, 0);
+        av_dict_set_int(opts, "rc_mode", rc.rc_mode, 0);
+        av_dict_set(opts, "b", NULL, 0);
+        av_dict_set(opts, "maxrate", NULL, 0);
+        av_dict_set(opts, "bufsize", NULL, 0);
+        av_dict_set(opts, "qp", NULL, 0);
+        switch (rc.rc_mode) {
+        case VAAPI_FF_RC_CQP:
+            if (qp <= 0)
+                qp = 30;
+            av_dict_set_int(opts, "qp", qp, 0);
+            __atomic_store_n(&tc->roi_base_qp, rc.roi ? qp : 0, __ATOMIC_RELAXED);
+            tvh_context_log(self, LOG_INFO, "%s CQP qp %d%s (%d kbit/s asked)", rc.low_power ? "low power" : "full",
+                            qp, rc.roi ? ", changes by ROI" : "", kbps);
+            return;
+        case VAAPI_FF_RC_CBR:
+            av_dict_set_int(opts, "b", b, 0);
+            av_dict_set_int(opts, "bufsize", b * 6 / 10, 0);
+            break;
+        case VAAPI_FF_RC_QVBR:
+            av_dict_set_int(opts, "qp", qp > 0 ? qp : 26, 0);
+            /* fall through */
+        default:
+            av_dict_set_int(opts, "b", b, 0);
+            av_dict_set_int(opts, "maxrate", b * 16 / 10, 0);
+            av_dict_set_int(opts, "bufsize", b * 6 / 10, 0);
+            break;
+        }
+        __atomic_store_n(&tc->roi_base_qp, 0, __ATOMIC_RELAXED);
+        tvh_context_log(self, LOG_INFO, "%s %s %d kbit/s (requested by the client's bandwidth estimate)",
+                        rc.low_power ? "low power" : "full", vaapi_rc_name(rc.rc_mode), kbps);
+    }
 }
 
 static int

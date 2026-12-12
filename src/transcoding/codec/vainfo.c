@@ -41,6 +41,8 @@
 extern int vainfo_probe_enabled;
 #endif
 
+static vaapi_rc_caps_t rc_caps[9];     /* by VAINFO_* codec */
+
 /* internal =================================================================== */
 int encoder_h264_isavailable = 0;
 int encoder_h264lp_isavailable = 0;
@@ -142,6 +144,24 @@ get_config_attributes(VADisplay va_dpy, VAProfile profile, VAEntrypoint entrypoi
     if (VA_STATUS_ERROR_UNSUPPORTED_PROFILE == va_status ||
         VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT == va_status)
         return -1;
+
+    if (codec >= 0 && codec < 9) {
+        vaapi_rc_caps_t *rc = &rc_caps[codec];
+        uint32_t v = attrib_list[VAConfigAttribRateControl].value;
+        uint32_t r = attrib_list[VAConfigAttribEncROI].value;
+
+        rc->have = 1;
+        if (v != VA_ATTRIB_NOT_SUPPORTED)
+            rc->rc |= v;
+        if (r != VA_ATTRIB_NOT_SUPPORTED) {
+            VAConfigAttribValEncROI roi = { .value = r };
+
+            if ((int)roi.bits.num_roi_regions > rc->roi_regions)
+                rc->roi_regions = roi.bits.num_roi_regions;
+            if (roi.bits.roi_rc_qp_delta_support)
+                rc->roi_qpdelta = 1;
+        }
+    }
 
     if (attrib_list[VAConfigAttribEncMaxRefFrames].value & (~VA_ATTRIB_NOT_SUPPORTED)) {
         if (show_log) {
@@ -445,6 +465,32 @@ int vainfo_h264_low_power_only(void)
     if (!init_done && vainfo_init(VAINFO_DONT_SHOW_LOGS))
         return 0;
     return !encoder_h264_isavailable && encoder_h264lp_isavailable;
+#else
+    return 0;
+#endif
+}
+
+int vainfo_rc_choice(int hevc, struct vaapi_rc_choice *out)
+{
+    memset(out, 0, sizeof(*out));
+#if ENABLE_VAAPI
+    static int logged[2];
+    const vaapi_rc_caps_t *n, *l;
+
+    if (!init_done && vainfo_init(VAINFO_DONT_SHOW_LOGS))
+        return 0;
+    n = &rc_caps[hevc ? VAINFO_HEVC : VAINFO_H264];
+    l = &rc_caps[hevc ? VAINFO_HEVC_LOW_POWER : VAINFO_H264_LOW_POWER];
+    if (!vaapi_rc_select(n, l, out))
+        return 0;
+    if (!logged[hevc ? 1 : 0]) {
+        logged[hevc ? 1 : 0] = 1;
+        tvhinfo_transcode(LST_VAINFO, "%s encoder rate control: %s %s (EncSlice rc=0x%x, EncSliceLP rc=0x%x, ROI regions %d/%d)%s",
+                          hevc ? "H.265" : "H.264", out->low_power ? "low power" : "full", vaapi_rc_name(out->rc_mode),
+                          n->rc, l->rc, n->roi_regions, l->roi_regions,
+                          out->roi ? ", QP by ROI" : "");
+    }
+    return 1;
 #else
     return 0;
 #endif

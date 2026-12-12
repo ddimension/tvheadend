@@ -53,7 +53,7 @@ transcoder_request_keyframe(streaming_target_t *st)
 
 
 void
-transcoder_set_bitrate(streaming_target_t *st, int video_kbps, int audio_kbps)
+transcoder_set_rc(streaming_target_t *st, int video_kbps, int audio_kbps, int video_qp, int video_h)
 {
     TVHTranscoder *tc = (TVHTranscoder *)st;
 
@@ -61,6 +61,21 @@ transcoder_set_bitrate(streaming_target_t *st, int video_kbps, int audio_kbps)
         return;
     __atomic_store_n(&tc->video_kbps, video_kbps > 0 ? video_kbps : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&tc->audio_kbps, audio_kbps > 0 ? audio_kbps : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&tc->video_qp, video_qp > 0 ? video_qp : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&tc->video_h, video_h > 0 ? video_h : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&tc->rc_auto, 1, __ATOMIC_RELAXED);
+}
+
+
+int
+transcoder_set_qp(streaming_target_t *st, int video_qp)
+{
+    TVHTranscoder *tc = (TVHTranscoder *)st;
+
+    if (tc == NULL)
+        return 0;
+    __atomic_store_n(&tc->video_qp, video_qp > 0 ? video_qp : 0, __ATOMIC_RELAXED);
+    return __atomic_load_n(&tc->roi_base_qp, __ATOMIC_RELAXED) > 0;
 }
 
 

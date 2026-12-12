@@ -444,15 +444,25 @@ tvh_video_context_encode(TVHContext *self, AVFrame *avframe)
     }
 
     if (self->stream && self->stream->transcoder && self->oavctx->codec &&
-        !strcmp(self->oavctx->codec->name, "libx264")) {
-        /* libx264 reconfigures its rate control when these change: no IDR frame needed */
-        int kbps = __atomic_load_n(&self->stream->transcoder->video_kbps, __ATOMIC_RELAXED);
+        strstr(self->oavctx->codec->name, "vaapi")) {
+        /* constant QP encoder: the QP follows the request by a full frame ROI QP offset, no new encoder */
+        TVHTranscoder *tc = self->stream->transcoder;
+        int base = __atomic_load_n(&tc->roi_base_qp, __ATOMIC_RELAXED);
+        int qp = __atomic_load_n(&tc->video_qp, __ATOMIC_RELAXED);
 
-        if (kbps > 0 && self->oavctx->bit_rate != (int64_t)kbps * 1000) {
-            self->oavctx->bit_rate = (int64_t)kbps * 1000;
-            self->oavctx->rc_max_rate = (int64_t)kbps * 1600;
-            self->oavctx->rc_buffer_size = kbps * 600;
-            tvh_context_log(self, LOG_DEBUG, "bitrate changed to %d kbit/s", kbps);
+        if (base > 0 && qp > 0 && qp != base) {
+            AVFrameSideData *sd = av_frame_new_side_data(avframe, AV_FRAME_DATA_REGIONS_OF_INTEREST,
+                                                         sizeof(AVRegionOfInterest));
+
+            if (sd) {
+                AVRegionOfInterest *r = (AVRegionOfInterest *)sd->data;
+
+                memset(r, 0, sizeof(*r));
+                r->self_size = sizeof(*r);
+                r->right = (self->oavctx->width + 15) & ~15;
+                r->bottom = (self->oavctx->height + 15) & ~15;
+                r->qoffset = av_make_q(MINMAX(qp - base, -51, 51), 51);
+            }
         }
     }
 
