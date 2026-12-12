@@ -591,8 +591,10 @@ rec_scan_thread(void *aux)
   /* background work: low CPU and I/O priority (best effort, lowest level), so it does not
      disturb recordings and live streams */
   rec_background(15);
+#if !defined(PLATFORM_DARWIN) && !ENABLE_ANDROID
   if (fd >= 0)
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
   memset(&s, 0, sizeof(s));
   s.prev_pts = PTS_UNSET;
   s.pcr_off = -1;
@@ -831,8 +833,10 @@ rec_coarse_thread(void *aux)
   if (busy)
     goto done;
   step = MAX(REC_COARSE_STEP, ((size / 150) / 188) * 188);
+#if !defined(PLATFORM_DARWIN) && !ENABLE_ANDROID
   for (off = 0; off < size; off += step)
     posix_fadvise(fd, off, REC_COARSE_WIN, POSIX_FADV_WILLNEED);   /* the disk works on all probes at once */
+#endif
   for (off = 0; off < size && r->r_scan_run; off += step) {
     int64_t po = off, pts;
     ssize_t rn = pread(fd, buf, REC_COARSE_WIN, off);
@@ -1805,7 +1809,7 @@ rec_reader_thread(void *aux)
           tvh_mutex_lock(&r->r_mutex);
           rec_release(r, getmonoclock());
           tvh_mutex_unlock(&r->r_mutex);
-          rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, 100));
+          rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, WHEP_REC_SPEED_AUTO + 100));
           rec_goto_e(r, &e, ni, fd, &fpos, 0, 0);
           at_eof = eof_sent = 0;
         }

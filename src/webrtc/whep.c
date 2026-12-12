@@ -2646,13 +2646,12 @@ whep_ts_speed(whep_session_t *ws, int speed)
   int64_t id;
   char out[96];
   htsmsg_t *r;
-  /*
-   * A change of the recording reader's own (the end of a trick play) while a command still waits in
-   * its slot is not the answer: the reader takes the command (and empties the slot) before it answers.
-   */
-  int own = ws->ws_cur && ws->ws_cur->su_rec && whep_rec_cmd_busy(ws->ws_cur->su_rec, 0);
+  /* a change of the recording reader's own (the end of a trick play) answers no request */
+  int own = speed >= WHEP_REC_SPEED_AUTO / 2;
 
-  if (!own && whep_pend_take(ws, WHEP_PEND_SPEED, &id)) {
+  if (own)
+    speed -= WHEP_REC_SPEED_AUTO;
+  else if (whep_pend_take(ws, WHEP_PEND_SPEED, &id)) {
     r = whep_ctl_reply_new(id, 1, 1, NULL);
     htsmsg_add_s32(r, "speed", speed);
     whep_dc_send_msg(ws, r);
@@ -5214,14 +5213,15 @@ whep_rec_ev_ready(void *opaque)
   return r;
 }
 
-/* global_lock must be held; the profile resolved at the start (a seek rebuilds the chain with it) */
+/* global_lock must be held; the profile resolved at the start (a seek rebuilds the chain with it):
+   exactly that one, a removed or disabled profile is an error (no fallback to another one, which
+   might produce a codec the session did not negotiate) */
 static int
 whep_rec_chain(whep_session_t *ws, whep_sub_t *su, int *error)
 {
-  profile_t *pro = profile_find_by_list(ws->ws_access->aa_profiles, su->su_prouuid,
-                                        "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
+  profile_t *pro = profile_find_by_uuid(su->su_prouuid);
 
-  if (pro == NULL)
+  if (!profile_verify(pro, SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP))
     return -1;
   profile_chain_init(&su->su_prch, pro, su->su_rec, 1);
   su->su_prch.prch_exclusive = 1;
@@ -7058,16 +7058,23 @@ whep_reply(http_connection_t *hc, int rc, const char *content,
 
 /*
  * OPTIONS on the WHEP endpoints (draft-ietf-wish-whep): the ICE servers of the configuration with
- * credentials for this client, only for clients which are allowed to stream.
+ * credentials for this client, only for clients which are allowed to use the endpoint (the
+ * recording one: the recorder rights, as for its POST; else the streaming right).
  */
 int
 whep_http_options(http_connection_t *hc)
 {
   whep_ice_server_t srv[WHEP_ICE_MAX];
+  const char *u = hc->hc_url ?: "";
+  size_t wl = tvheadend_webroot ? strlen(tvheadend_webroot) : 0;
   char *link = NULL;
-  int n;
+  int n, mask = ACCESS_STREAMING;
 
-  if (!http_access_verify(hc, ACCESS_STREAMING)) {
+  if (wl && strncmp(u, tvheadend_webroot, wl) == 0)
+    u += wl;
+  if (strncmp(u, "/whep/recording", 15) == 0 && (u[15] == '\0' || u[15] == '/' || u[15] == '?'))
+    mask = ACCESS_OR | ACCESS_HTSP_RECORDER | ACCESS_RECORDER;
+  if (!http_access_verify(hc, mask)) {
     n = whep_ice_current("whep", srv, WHEP_ICE_MAX);
     link = n > 0 ? whep_ice_link(srv, n) : NULL;
   }
@@ -7673,7 +7680,7 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
     if (whep_pend_add(ws, id, kind)) {
       err = "busy";
     } else if (su->su_rec) {
-      /* with the reply waiting: whep_ts_speed() tells the answer by the command slot of the reader */
+      /* with the reply waiting: the reader answers each command, its own changes are marked */
       tvhdebug(LS_WEBRTC, "whep: session %s: timeshift %s", ws->ws_id, type);
       if (isspeed) {
         whep_rec_set_speed(su->su_rec, speed);
