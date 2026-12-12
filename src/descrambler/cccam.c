@@ -28,6 +28,7 @@
  */
 #define CCCAM_KEEPALIVE_INTERVAL  0
 #define CCCAM_NETMSGSIZE          1024
+#define CCCAM_REQUEST_TIMEOUT     5
 
 
 typedef enum {
@@ -105,6 +106,7 @@ typedef struct cccam {
   uint8_t cccam_cansid;
 
   uint8_t cccam_busy;
+  int64_t cccam_busy_since;
 
   struct cccam_crypt_block sendblock;
   struct cccam_crypt_block recvblock;
@@ -144,6 +146,7 @@ static inline int cccam_set_busy(cccam_t *cccam)
   if (cccam->cccam_busy)
     return 1;
   cccam->cccam_busy = 1;
+  cccam->cccam_busy_since = mclk();
   return 0;
 }
 
@@ -153,6 +156,32 @@ static inline int cccam_set_busy(cccam_t *cccam)
 static inline void cccam_unset_busy(cccam_t *cccam)
 {
   cccam->cccam_busy = 0;
+}
+
+/**
+ * Give up on a request the server did not answer within
+ * CCCAM_REQUEST_TIMEOUT seconds.  Returns 0 if the busy flag is now
+ * clear, 1 if it is still set.
+ */
+static int
+cccam_busy_timeout(cccam_t *cccam)
+{
+  cc_service_t *ct;
+  cc_ecm_pid_t *ep;
+  cc_ecm_section_t *es;
+
+  if (!cccam->cccam_busy)
+    return 0;
+  if (cccam->cccam_busy_since + sec2mono(CCCAM_REQUEST_TIMEOUT) > mclk())
+    return 1;
+  tvhinfo(cccam->cc_subsys, "%s: ECM request timeout, resuming",
+          cccam->cc_name);
+  LIST_FOREACH(ct, &cccam->cc_services, cs_link)
+    LIST_FOREACH(ep, &ct->cs_ecm_pids, ep_link)
+      LIST_FOREACH(es, &ep->ep_sections, es_link)
+        es->es_pending = 0;
+  cccam_unset_busy(cccam);
+  return 0;
 }
 
 /**
@@ -785,9 +814,13 @@ cccam_send_ecm(void *cc, cc_service_t *ct, cc_ecm_section_t *es,
   }
 
   if (cccam_set_busy(cccam)) {
-    tvhinfo(cccam->cc_subsys, "%s: Ignore ECM request %02X (server is busy)",
-            cccam->cc_name, msg[0]);
-    return -1;
+    if (!cccam_busy_timeout(cccam))
+      cccam_set_busy(cccam);
+    else {
+      tvhinfo(cccam->cc_subsys, "%s: Ignore ECM request %02X (server is busy)",
+              cccam->cc_name, msg[0]);
+      return -1;
+    }
   }
 
   seq = atomic_add(&cccam->cc_seq, 1);
@@ -837,9 +870,13 @@ cccam_send_emm(void *cc, cc_service_t *ct, cc_card_data_t *pcard,
   }
 
   if (cccam_set_busy(cccam)) {
-    tvhinfo(cccam->cc_subsys, "%s: Ignore EMM request %02X (server is busy)",
-            cccam->cc_name, msg[0]);
-    return;
+    if (!cccam_busy_timeout(cccam))
+      cccam_set_busy(cccam);
+    else {
+      tvhinfo(cccam->cc_subsys, "%s: Ignore EMM request %02X (server is busy)",
+              cccam->cc_name, msg[0]);
+      return;
+    }
   }
 
   seq = atomic_add(&cccam->cc_seq, 1);
