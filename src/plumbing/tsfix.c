@@ -682,10 +682,12 @@ tsfix_disc_resync(tsfix_t *tf, tfstream_t *tfs, int64_t in)
 
   if (tfs->tfs_own_clock || tfs->tfs_disc_adj != 0)
     return 0;
+  /* the other stream moved on by its elapsed time (it may be in a gap) */
   LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
     if (tfs2 != tfs && (tfs2->tfs_video || tfs2->tfs_audio) &&
         tfs2->tfs_disc_last != PTS_UNSET &&
-        llabs(tsfix_ts_fold(in - tfs2->tfs_disc_last)) <= TSFIX_DISC_FWD)
+        llabs(tsfix_ts_fold(in - tfs2->tfs_disc_last -
+                            (mclk() - tfs2->tfs_last_in_time) * 9 / 100)) <= TSFIX_DISC_FWD)
       return 1;
   return 0;
 }
@@ -728,7 +730,10 @@ tsfix_disc_correct(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int64_t dts,
   int64_t alt, exp, adj;
 
   alt = tsfix_ts_fold(tsfix_adj(dts, tf->tf_disc_adj) - tfs->tfs_disc_last);
-  if (shared && (jump || alt >= 0) &&
+  /* without a jump of its own only when the shared correction fits the
+   * elapsed time better (a packet gap hid the jump) */
+  if (shared &&
+      (jump || (alt >= 0 && llabs(alt - elapsed) < llabs(step - elapsed))) &&
       alt > -TSFIX_DISC_JOIN && alt - elapsed < TSFIX_DISC_JOIN) {
     /* keep the shared correction, drop the overlap (video up to the next I frame) */
     if (commit) {
@@ -752,8 +757,11 @@ tsfix_disc_correct(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int64_t dts,
     exp = tfs->tfs_last_step;
   adj = (tfs->tfs_disc_adj - (step - exp)) & PTS_MASK;
   if (commit) {
-    tf->tf_disc_adj = adj;
-    tf->tf_disc_time = mclk();
+    /* a stream on its own clock keeps the correction to itself */
+    if (!tfs->tfs_own_clock) {
+      tf->tf_disc_adj = adj;
+      tf->tf_disc_time = mclk();
+    }
     tvhwarn(LS_TSFIX, "%s: timestamp discontinuity, step %"PRId64" ms removed",
             streaming_component_type2txt(tfs->tfs_type), step / 90);
   }
@@ -782,10 +790,11 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
       tfs->tfs_disc_first = 0;
     shared = tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
              tfs->tfs_disc_adj != tf->tf_disc_adj;
-    /* a step back or beyond the elapsed time waits for the next packet (a
-     * packet gap can hide the jump: a step back that the shared correction
-     * turns into a step forward is the same splice) */
-    if (step >= 0 && step - elapsed <= TSFIX_DISC_BACK) {
+    /* a step back, beyond the elapsed time or (with a shared correction)
+     * far behind it waits for the next packet: a packet gap can hide the
+     * jump of a splice */
+    if (step >= 0 && step - elapsed <= TSFIX_DISC_BACK &&
+        !(shared && step - elapsed < -TSFIX_DISC_BACK)) {
       tfs->tfs_disc_pend = PTS_UNSET;
       if (step > 0 && step <= TSFIX_DISC_FWD)
         tfs->tfs_last_step = step;
