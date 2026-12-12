@@ -2745,7 +2745,13 @@ whep_audio_assign(whep_session_t *ws, const streaming_start_t *ss, int log)
               (used & (1U << j)))
             continue;
           kind = whep_akind_for(ws, ssc->es_type);
-          if (kind < 0 || !(t->ack_mask & (1U << kind)))
+          /*
+           * An m-line which the answer took without Opus (Kodi's client keeps the
+           * passthrough formats only) still gets the Opus streams: the client offered
+           * Opus, the payload type is the same on every m-line, and an Opus stream
+           * (transcoded by a profile) is of no use to it otherwise.
+           */
+          if (kind < 0 || !(t->ack_mask & ((1U << kind) | (kind == WA_OPUS ? ~0U : 0U))))
             continue;
           if (!whep_lang_eq(t->d.lang, ssc->es_lang) && (t->d.lang[0] || ssc->es_lang[0]))
             continue;
