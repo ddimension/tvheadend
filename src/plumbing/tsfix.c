@@ -676,8 +676,8 @@ tsfix_adj(int64_t ts, int64_t adj)
 /* A stream whose DTS lands back next to another audio/video stream has
  * returned to the common timeline, it did not make a splice. Not for a
  * stream that is corrected already: there the step may undo a wrong
- * correction. A correction joined with the first packet is the exception:
- * that packet was before the splice when the stream lands back. */
+ * correction. A correction joined with the first packet is the exception
+ * when the step undoes it: that packet was before the splice. */
 static int
 tsfix_disc_resync(tsfix_t *tf, tfstream_t *tfs, int64_t in, int first)
 {
@@ -741,7 +741,9 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     /* a packet gap can hide the jump: a step back that the shared
      * correction turns into a step forward is the same splice */
     if (jump || (shared && step < 0)) {
-      first = tfs->tfs_disc_first;
+      /* a first packet before the splice: the step undoes the correction */
+      first = tfs->tfs_disc_first &&
+              llabs(tsfix_ts_fold(step + tfs->tfs_disc_adj)) <= TSFIX_DISC_BACK;
       tfs->tfs_disc_first = 0;
       alt = tsfix_ts_fold(tsfix_adj(pkt->pkt_dts, tf->tf_disc_adj) -
                           tfs->tfs_disc_last);
