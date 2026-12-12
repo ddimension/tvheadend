@@ -1086,6 +1086,7 @@ cc_service_destroy0(cclient_t *cc, th_descrambler_t *td)
 
   cc_service_ecm_pid_free(ct);
 
+  caclient_descrambler_unlink(td);
   LIST_REMOVE(td, td_service_link);
 
   LIST_REMOVE(ct, cs_link);

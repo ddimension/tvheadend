@@ -21,6 +21,8 @@
 #include "settings.h"
 #include "caclient.h"
 #include "dvbcam.h"
+#include "descrambler.h"
+#include "input.h"
 
 const idclass_t *caclient_classes[] = {
 #if ENABLE_LINUXDVB_CA
@@ -46,6 +48,7 @@ const idclass_t *caclient_classes[] = {
 
 struct caclient_entry_queue caclients;
 static tvh_mutex_t caclients_mutex;
+static tvh_mutex_t caclients_td_mutex;
 
 static const idclass_t *
 caclient_class_find(const char *name)
@@ -151,6 +154,116 @@ caclient_create
   return cac;
 }
 
+/*
+ * Parallel services limit
+ *
+ * The descramblers created by a client in its cac_start() callback are
+ * tracked in cac_descramblers, so the number of services a client is
+ * descrambling can be compared with the configured limit.
+ */
+static int
+caclient_service_same(service_t *a, service_t *b)
+{
+  mpegts_service_t *ma, *mb;
+
+  if (a == b)
+    return 1;
+  if (a == NULL || b == NULL)
+    return 0;
+  if (!idnode_is_instance(&a->s_id, &mpegts_service_class) ||
+      !idnode_is_instance(&b->s_id, &mpegts_service_class))
+    return 0;
+  /* the same broadcast service received through another mux / network */
+  ma = (mpegts_service_t *)a;
+  mb = (mpegts_service_t *)b;
+  if (ma->s_dvb_mux == NULL || mb->s_dvb_mux == NULL)
+    return 0;
+  if (ma->s_dvb_mux->mm_onid == MPEGTS_ONID_NONE ||
+      ma->s_dvb_mux->mm_tsid == MPEGTS_TSID_NONE)
+    return 0;
+  return ma->s_components.set_service_id == mb->s_components.set_service_id &&
+         ma->s_dvb_mux->mm_onid == mb->s_dvb_mux->mm_onid &&
+         ma->s_dvb_mux->mm_tsid == mb->s_dvb_mux->mm_tsid;
+}
+
+/*
+ * Return 1 when the client must not take another service.
+ * The same service counts only once and may always be (re)started.
+ */
+static int
+caclient_limit_reached(caclient_t *cac, service_t *t)
+{
+  th_descrambler_t *td, *td2;
+  int count = 0, r = 1;
+
+  if (cac->cac_max_services <= 0)
+    return 0;
+  tvh_mutex_lock(&caclients_td_mutex);
+  LIST_FOREACH(td, &cac->cac_descramblers, td_caclient_link) {
+    if (caclient_service_same(td->td_service, t)) {
+      r = 0;
+      break;
+    }
+    LIST_FOREACH(td2, &cac->cac_descramblers, td_caclient_link)
+      if (td2 == td || caclient_service_same(td2->td_service, td->td_service))
+        break;
+    if (td2 == td)
+      count++;
+  }
+  if (r)
+    r = count >= cac->cac_max_services;
+  tvh_mutex_unlock(&caclients_td_mutex);
+  return r;
+}
+
+/*
+ * Take over the descramblers which the client added to the service
+ * in front of the previous list head.
+ */
+static void
+caclient_descramblers_claim(caclient_t *cac, service_t *t, th_descrambler_t *head)
+{
+  th_descrambler_t *td;
+
+  tvh_mutex_lock(&caclients_td_mutex);
+  LIST_FOREACH(td, &t->s_descramblers, td_service_link) {
+    if (td == head)
+      break;
+    if (td->td_caclient)
+      continue;
+    td->td_caclient = cac;
+    LIST_INSERT_HEAD(&cac->cac_descramblers, td, td_caclient_link);
+  }
+  tvh_mutex_unlock(&caclients_td_mutex);
+}
+
+static void
+caclient_descramblers_release(caclient_t *cac)
+{
+  th_descrambler_t *td;
+
+  tvh_mutex_lock(&caclients_td_mutex);
+  while ((td = LIST_FIRST(&cac->cac_descramblers)) != NULL) {
+    LIST_REMOVE(td, td_caclient_link);
+    td->td_caclient = NULL;
+  }
+  tvh_mutex_unlock(&caclients_td_mutex);
+}
+
+/*
+ * Called by the clients before a descrambler is removed from the service.
+ */
+void
+caclient_descrambler_unlink(th_descrambler_t *td)
+{
+  tvh_mutex_lock(&caclients_td_mutex);
+  if (td->td_caclient) {
+    LIST_REMOVE(td, td_caclient_link);
+    td->td_caclient = NULL;
+  }
+  tvh_mutex_unlock(&caclients_td_mutex);
+}
+
 static void
 caclient_delete(caclient_t *cac, int delconf)
 {
@@ -167,6 +280,7 @@ caclient_delete(caclient_t *cac, int delconf)
   idnode_unlink(&cac->cac_id);
   if (cac->cac_free)
     cac->cac_free(cac);
+  caclient_descramblers_release(cac);
   free(cac->cac_name);
   free(cac->cac_comment);
   free(cac);
@@ -316,6 +430,20 @@ const idclass_t caclient_class =
       .group    = 1,
     },
     {
+      .type     = PT_INT,
+      .id       = "max_services",
+      .name     = N_("Parallel services limit"),
+      .desc     = N_("Maximum number of different services this client "
+                     "descrambles at the same time. When the limit is "
+                     "reached, further services are left to the next "
+                     "enabled clients in the list. The same service "
+                     "counts only once. 0 = unlimited."),
+      .off      = offsetof(caclient_t, cac_max_services),
+      .opts     = PO_ADVANCED,
+      .def.i    = 0,
+      .group    = 1,
+    },
+    {
       .type     = PT_STR,
       .id       = "comment",
       .name     = N_("Comment"),
@@ -339,11 +467,22 @@ void
 caclient_start ( struct service *t )
 {
   caclient_t *cac;
+  th_descrambler_t *head;
 
   tvh_mutex_lock(&caclients_mutex);
-  TAILQ_FOREACH(cac, &caclients, cac_link)
-    if (cac->cac_enabled)
-      cac->cac_start(cac, t);
+  TAILQ_FOREACH(cac, &caclients, cac_link) {
+    if (!cac->cac_enabled)
+      continue;
+    if (caclient_limit_reached(cac, t)) {
+      tvhinfo(LS_CACLIENT, "%s: parallel services limit (%d) reached, "
+                           "not used for service \"%s\"",
+              cac->cac_name ?: "", cac->cac_max_services, t->s_nicename);
+      continue;
+    }
+    head = LIST_FIRST(&t->s_descramblers);
+    cac->cac_start(cac, t);
+    caclient_descramblers_claim(cac, t, head);
+  }
   tvh_mutex_unlock(&caclients_mutex);
 #if ENABLE_TSDEBUG
   tsdebugcw_service_start(t);
@@ -421,6 +560,7 @@ caclient_init(void)
   const idclass_t **r;
 
   tvh_mutex_init(&caclients_mutex, NULL);
+  tvh_mutex_init(&caclients_td_mutex, NULL);
   TAILQ_INIT(&caclients);
   idclass_register(&caclient_class);
 #if ENABLE_TSDEBUG
