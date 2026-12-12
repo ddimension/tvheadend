@@ -1056,15 +1056,18 @@ found:
     es->es_caid = caid;
     es->es_provid = provid;
     es->es_capid = pid;
-    es->es_pending = 1;
-    es->es_resolved = 0;
 
+    /* a filtered section is not sent, so it must not stay pending (a
+       non-extended reply is matched to any pending section) */
     if (ct->cs_capid != 0xffff && ct->cs_capid > 0 &&
         pid > 0 && ct->cs_capid != pid) {
       tvhdebug(cc->cc_subsys, "%s: Filtering ECM (PID %d CAID %04X), using PID %d",
                cc->cc_name, pid, caid, ct->cs_capid);
       goto end;
     }
+
+    es->es_pending = 1;
+    es->es_resolved = 0;
 
     if (cc->cc_send_ecm(cc, ct, es, pcard, data, len) == 0) {
       tvhdebug(cc->cc_subsys,
