@@ -57,7 +57,6 @@ typedef struct tfstream {
   int64_t tfs_last_step;      /* last regular DTS step */
   int64_t tfs_disc_pend;      /* input DTS of a jump not yet confirmed */
   int64_t tfs_disc_pend_el;   /* elapsed time before that packet (90 kHz) */
-  int tfs_disc_early;         /* joined a correction without a jump */
   int tfs_disc_skip;          /* dropping the overlap after joining a correction */
   int tfs_disc_first;         /* joined a correction with its first packet */
 
@@ -87,7 +86,6 @@ typedef struct tsfix {
 
   int64_t tf_disc_adj;        /* timeline correction of the latest discontinuity */
   int64_t tf_disc_time;       /* mclk() of the latest discontinuity, 0 = none */
-  int64_t tf_disc_pos;        /* corrected DTS at that discontinuity */
 
   struct th_pktref_queue tf_ptsq;
   struct th_pktref_queue tf_backlog;
@@ -243,7 +241,6 @@ tsfix_add_stream(tsfix_t *tf, int index, streaming_component_type_t type)
   tfs->tfs_last_step = 0;
   tfs->tfs_disc_pend = PTS_UNSET;
   tfs->tfs_disc_pend_el = 0;
-  tfs->tfs_disc_early = 0;
   tfs->tfs_disc_skip = 0;
   tfs->tfs_disc_first = 0;
   tfs->tfs_dts_epoch = 0;
@@ -280,7 +277,6 @@ tsfix_start(tsfix_t *tf, streaming_start_t *ss)
   tf->tf_tsref = PTS_UNSET;
   tf->tf_disc_adj = 0;
   tf->tf_disc_time = 0;
-  tf->tf_disc_pos = 0;
   tf->tf_last_dts_norm = tf->dts_offset_apply ? tf->dts_offset : 0;
   tf->tf_hasvideo = hasvideo;
   tf->tf_wait_for_video = vwait;
@@ -744,8 +740,6 @@ tsfix_disc_correct(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int64_t dts,
     /* keep the shared correction, drop the overlap (video up to the next I frame) */
     if (commit) {
       tfs->tfs_disc_skip = alt < 0;
-      /* without a jump it may have been a late packet before the splice */
-      tfs->tfs_disc_early = !jump;
       tvhwarn(LS_TSFIX, "%s: timestamp discontinuity (joined), step %"PRId64" ms",
               streaming_component_type2txt(tfs->tfs_type), step / 90);
     }
@@ -763,28 +757,13 @@ tsfix_disc_correct(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int64_t dts,
     exp = 0;
   if (exp == 0 && tfs->tfs_last_step > 0)
     exp = tfs->tfs_last_step;
-  /* a jump back to the published splice point: the earlier join without
-   * a jump was a late packet before the splice, keep the correction */
-  if (tfs->tfs_disc_early &&
-      llabs(tsfix_ts_fold(tsfix_adj(dts, tfs->tfs_disc_adj) -
-                          tf->tf_disc_pos)) <= TSFIX_DISC_BACK) {
-    if (commit) {
-      tfs->tfs_disc_early = 0;
-      tfs->tfs_disc_skip = 1;
-      tvhwarn(LS_TSFIX, "%s: timestamp discontinuity (joined before), step %"PRId64" ms",
-              streaming_component_type2txt(tfs->tfs_type), step / 90);
-    }
-    return tfs->tfs_disc_adj;
-  }
   adj = (tfs->tfs_disc_adj - (step - exp)) & PTS_MASK;
   if (commit) {
     /* a stream on its own clock keeps the correction to itself */
     if (!tfs->tfs_own_clock) {
       tf->tf_disc_adj = adj;
       tf->tf_disc_time = mclk();
-      tf->tf_disc_pos = tfs->tfs_disc_last;
     }
-    tfs->tfs_disc_early = 0;
     tvhwarn(LS_TSFIX, "%s: timestamp discontinuity, step %"PRId64" ms removed",
             streaming_component_type2txt(tfs->tfs_type), step / 90);
   }
@@ -810,7 +789,7 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
                                                     tfs->tfs_disc_last));
     elapsed = (now - tfs->tfs_last_in_time) * 9 / 100; /* us -> 90 kHz */
     if (now - tf->tf_disc_time >= TSFIX_DISC_WINDOW)
-      tfs->tfs_disc_first = tfs->tfs_disc_early = 0;
+      tfs->tfs_disc_first = 0;
     /* a stream on its own clock does not take the shared correction */
     shared = !tfs->tfs_own_clock &&
              tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
