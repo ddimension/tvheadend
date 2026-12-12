@@ -110,6 +110,9 @@ tls_retire_sweep(int all)
 extern char *tvheadend_tls_cert;      /* command line, override config */
 extern char *tvheadend_tls_key;
 extern int   tvheadend_tls_only;
+extern int   tvheadend_https_port;
+extern int   tvheadend_webui_port;
+extern int   tvheadend_htsp_port;
 
 static tvh_mutex_t tls_ctx_mutex;
 static SSL_CTX *tls_ctx;
@@ -153,6 +156,31 @@ int
 tls_plain_disabled(void)
 {
   return (tvheadend_tls_only > 0 || config.tls_only) && tls_usable();
+}
+
+/*
+ * What to announce to the network (Avahi, Bonjour, HDHomeRun emulation).
+ * With --tls_only the plain ports are not open, so the web UI is announced
+ * with its TLS port and https, and HTSP (no TLS service type exists) is
+ * not announced at all. Returns 0 when there is nothing to announce.
+ */
+int
+tls_web_port(const char **scheme)
+{
+  if (tls_plain_disabled()) {
+    if (scheme)
+      *scheme = "https";
+    return tls_listen_port(tvheadend_https_port, config.https_port);
+  }
+  if (scheme)
+    *scheme = "http";
+  return tvheadend_webui_port;
+}
+
+int
+tls_htsp_port(void)
+{
+  return tls_plain_disabled() ? 0 : tvheadend_htsp_port;
 }
 
 int
