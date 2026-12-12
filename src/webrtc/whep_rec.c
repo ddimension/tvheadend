@@ -2494,6 +2494,7 @@ trick_wait:
     if (at_eof && !eof_sent && (TAILQ_EMPTY(&r->r_q) || !r->r_have_key) && r->r_scan_done &&
         (drain_until == 0 || r->r_drained || now >= drain_until)) {
       int64_t pos = r->r_pos_ms;
+      int nomedia;
 
       if (!r->r_sent_start || !r->r_ever_played) {
         /* the profile chain kept all of it (a stream it waits for never came): nothing was played;
@@ -2503,22 +2504,16 @@ trick_wait:
         break;
       }
       eof_sent = 1;
-      if (seeked && !r->r_played && r->r_nidx > 0 && r->r_seg_t_ms < r->r_idx[r->r_nidx - 1].t_ms) {
-        /* a seek inside the recording gave nothing: an error, the reader waits for another seek */
-        streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
-
+      /* a seek inside the recording gave nothing (the seek itself was answered): the end, marked
+         as such; the reader waits for another seek */
+      nomedia = seeked && !r->r_played && r->r_nidx > 0 && r->r_seg_t_ms < r->r_idx[r->r_nidx - 1].t_ms;
+      if (nomedia)
         tvhwarn(LS_WEBRTC, "whep: recording %s: nothing playable after the seek to %"PRId64" ms",
                 r->r_uuid, r->r_seg_t_ms);
-        sk->type = SMT_SKIP_ERROR;
-        tvh_mutex_unlock(&r->r_mutex);
-        rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
-        tvh_mutex_lock(&r->r_mutex);
-        continue;
-      }
       tvh_mutex_unlock(&r->r_mutex);
       rec_status(r);
       if (r->r_ops && r->r_ops->eof)
-        r->r_ops->eof(r->r_opaque, pos);
+        r->r_ops->eof(r->r_opaque, pos, nomedia);
       tvh_mutex_lock(&r->r_mutex);
       continue;
     }

@@ -1316,7 +1316,7 @@ typedef struct whep_session {
   int64_t              ws_reneg_when;     /* when the offer was sent / the last attempt was made */
   int                  ws_reneg_done;     /* an answer has been committed: m-lines map to streams by description */
   int                  ws_reneg_n;        /* offers sent */
-  int                  ws_retune;         /* restart the active subscription (the early start limits the audio streams) */
+  int                  ws_retune;         /* restart the active subscription (the early start limits the audio streams, timeshift opt-in) */
   char                 ws_aud_sig[320];   /* audio streams the last offer was made for */
   int                 *ws_oldh;           /* superseded libdatachannel handles of re-described tracks */
   int                  ws_noldh, ws_aoldh;
@@ -1453,6 +1453,7 @@ typedef struct whep_session {
   int                  ws_eof_pend;       /* recording: the end is sent when the packets queued are out */
   uint32_t             ws_eof_epoch;      /* ... in this epoch */
   int64_t              ws_eof_pos;
+  int                  ws_eof_nomedia;
   char                 ws_chuuid[UUID_HEX_SIZE];
   int                  ws_src_audio;
   int                  ws_transcode;
@@ -2940,7 +2941,8 @@ whep_ts_skip(whep_session_t *ws, const streaming_skip_t *skip)
   int kind = whep_pend_take_skip(ws, &id), has = kind != 0;
 
   if (skip->type == SMT_SKIP_ERROR) {
-    /* no live request is refused unless the reader is live already */
+    /* no live request is refused unless the reader is live already; without a request (it timed
+       out and was answered) nothing is sent */
     if (has)
       whep_dc_send_msg(ws, kind == WHEP_PEND_LIVE ? whep_ctl_reply_new(id, 1, 1, NULL) :
                                                      whep_ctl_reply_new(id, 1, 0, "seek failed"));
@@ -5809,14 +5811,16 @@ whep_rec_src_audio(const whep_session_t *ws, whep_rec_t *rec, const char *uuid)
   return type;
 }
 
-/* ws_mutex held: the end of the recording for the client */
+/* ws_mutex held: the end of the recording for the client (nomedia: a seek before it played nothing) */
 static void
-whep_rec_eof_send(whep_session_t *ws, int64_t pos)
+whep_rec_eof_send(whep_session_t *ws, int64_t pos, int nomedia)
 {
   char out[96];
 
-  tvhinfo(LS_WEBRTC, "whep: session %s: end of the recording at %"PRId64" ms", ws->ws_id, pos);
-  snprintf(out, sizeof(out), "{\"type\":\"eof\",\"pos\":%"PRId64"}", pos);
+  tvhinfo(LS_WEBRTC, "whep: session %s: end of the recording at %"PRId64" ms%s", ws->ws_id, pos,
+          nomedia ? " (nothing playable after the seek)" : "");
+  snprintf(out, sizeof(out), "{\"type\":\"eof\",\"pos\":%"PRId64"%s}", pos,
+           nomedia ? ",\"nomedia\":true" : "");
   whep_ts_event(ws, 1);
   whep_dc_send_start(ws, out, 0);     /* a late control channel gets it after the start event */
 }
@@ -5845,12 +5849,12 @@ whep_rec_eof_check(whep_session_t *ws)
   ws->ws_eof_pend = 0;
   if (!ws->ws_closing && ws->ws_eof_epoch == ws->ws_epoch && ws->ws_cur &&
       ws->ws_cur->su_rec && !ws->ws_cur->su_dead)
-    whep_rec_eof_send(ws, ws->ws_eof_pos);
+    whep_rec_eof_send(ws, ws->ws_eof_pos, ws->ws_eof_nomedia);
 }
 
 /* the recording reached its end and everything has been delivered to the session */
 static void
-whep_rec_ev_eof(void *opaque, int64_t pos)
+whep_rec_ev_eof(void *opaque, int64_t pos, int nomedia)
 {
   whep_sub_t *su = opaque;
   whep_session_t *ws = su->su_ws;
@@ -5863,10 +5867,11 @@ whep_rec_ev_eof(void *opaque, int64_t pos)
       ws->ws_eof_pend = 1;
       ws->ws_eof_epoch = ws->ws_epoch;
       ws->ws_eof_pos = pos;
+      ws->ws_eof_nomedia = nomedia;
       ws->ws_pace_q = 1;
       whep_wakeup();
     } else {
-      whep_rec_eof_send(ws, pos);
+      whep_rec_eof_send(ws, pos, nomedia);
     }
   }
   tvh_mutex_unlock(&ws->ws_mutex);
@@ -8502,10 +8507,16 @@ whep_ctl_message(whep_session_t *ws, const char *text)
           htsmsg_add_str(acc, NULL, cap);
       }
     if (cc) {
-      /* a client which does not announce the timeshift capability gets no buffers */
+      /* a client which does not announce the timeshift capability gets no buffers; one which does
+         gets one also for the channel the POST tuned without it (subscribed again) */
+      tvh_mutex_lock(&global_lock);
       tvh_mutex_lock(&ws->ws_mutex);
       ws->ws_ts_on = has_ts;
+      if (has_ts && ws->ws_tune_ts == 0 && ws->ws_cur && !ws->ws_cur->su_rec &&
+          whep_prch_timeshift(&ws->ws_cur->su_prch) == NULL)
+        ws->ws_retune = 1;
       tvh_mutex_unlock(&ws->ws_mutex);
+      tvh_mutex_unlock(&global_lock);
     }
     r = whep_ctl_reply_new(id, 1, 1, NULL);
     htsmsg_add_u32(r, "version", 1);

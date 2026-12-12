@@ -24,8 +24,11 @@
 typedef struct whep_rec whep_rec_t;
 
 typedef struct whep_rec_ops {
-  /* the end of the recording was reached and everything was delivered */
-  void (*eof)(void *opaque, int64_t pos_ms);
+  /*
+   * the end of the recording was reached and everything was delivered; nomedia: a seek
+   * before it gave nothing playable (it was answered already), another seek can follow
+   */
+  void (*eof)(void *opaque, int64_t pos_ms, int nomedia);
   /*
    * Recreate the profile chain (global_lock is held by the caller); returns
    * the new chain input or NULL. Used after a seek when the chain is asynchronous.
