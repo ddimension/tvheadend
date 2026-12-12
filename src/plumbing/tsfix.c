@@ -672,13 +672,15 @@ tsfix_adj(int64_t ts, int64_t adj)
 }
 
 /* A stream whose DTS lands back next to another audio/video stream has
- * returned to the common timeline, it did not make a splice. */
+ * returned to the common timeline, it did not make a splice. Not for a
+ * stream that is corrected already: there the step may undo a wrong
+ * correction. */
 static int
 tsfix_disc_resync(tsfix_t *tf, tfstream_t *tfs, int64_t in)
 {
   tfstream_t *tfs2;
 
-  if (tfs->tfs_own_clock)
+  if (tfs->tfs_own_clock || tfs->tfs_disc_adj != 0)
     return 0;
   LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
     if (tfs2 != tfs && (tfs2->tfs_video || tfs2->tfs_audio) &&
