@@ -2007,19 +2007,30 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
 
       tvh_mutex_unlock(&r->r_mutex);
       r->r_seek_until = 0;          /* already answered: the locate may take its time */
-      /* rec_resolve() lands at or before: on from there to the keyframe at or after */
-      if (rec_resolve(r, fd, pos_ms, &c) == 0 &&
-          (c.t_ms >= pos_ms ||
-           rec_locate_from(r, fd, c.off, MIN(fsize, c.off + 2 * REC_COARSE_STEP),
-                           c.t_ms, c.pts, pos_ms, 1, &c) == 0)) {
+      if (rec_resolve(r, fd, pos_ms, &c) == 0) {
+        rec_idx_t f;
+
+        /* rec_resolve() lands at or before: on from there to the keyframe at or after; without
+           one that keyframe (replays at most what lies between it and the playback position) */
+        if (c.t_ms < pos_ms &&
+            rec_locate_from(r, fd, c.off, MIN(fsize, c.off + 2 * REC_COARSE_STEP),
+                            c.t_ms, c.pts, pos_ms, 1, &f) == 0)
+          c = f;
         e = c;
+        tvh_mutex_lock(&r->r_mutex);
       } else {
-        /* not found: on from the read position, the new chain starts at the next keyframe */
-        e.off = e.koff = *fpos;
-        e.t_ms = pos_ms;
-        e.pts = PTS_UNSET;
+        /* not located: the indexed keyframe at or before the playback position */
+        tvh_mutex_lock(&r->r_mutex);
+        k = rec_idx_floor(r, pos_ms);
+        if (k >= 0) {
+          e = r->r_idx[k];
+        } else {
+          /* nothing indexed yet: on from the read position, the chain starts at the next keyframe */
+          e.off = e.koff = *fpos;
+          e.t_ms = pos_ms;
+          e.pts = PTS_UNSET;
+        }
       }
-      tvh_mutex_lock(&r->r_mutex);
       i = rec_idx_floor(r, e.t_ms);
     }
   }
