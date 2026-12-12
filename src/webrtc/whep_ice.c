@@ -222,7 +222,7 @@ whep_ice_pct(char *dst, size_t size, const char *s)
 void
 whep_ice_rtc(const whep_ice_server_t *l, char *buf, size_t size)
 {
-  char u[400], c[490], scheme[8];
+  char u[3 * sizeof(l->user)], c[3 * sizeof(l->cred)], scheme[8];   /* each byte may become %XX */
   const char *colon;
   size_t i, sl;
 

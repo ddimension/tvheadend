@@ -4604,6 +4604,9 @@ whep_input(void *opaque, streaming_message_t *sm)
       whep_dc_event_status(ws, "retrying", sm->sm_code, -1, 1);
       break;
     }
+    whep_queue_free(&ws->ws_video);    /* nothing of it goes out after the stop */
+    whep_queue_free(&ws->ws_vother);
+    whep_audio_queues_free(ws);
     if (sm->sm_type != SMT_STOP)
       whep_dc_event_status(ws, "noStart", sm->sm_code, -1, 0);   /* gave up: the client stops waiting */
     whep_dc_event_stop(ws, sm->sm_type != SMT_STOP ? "error" :
@@ -5226,27 +5229,46 @@ static int whep_bwe_qp_start(whep_session_t *ws, int kbps);
 #endif
 static int whep_bwe_start_boost = 4;     /* QP steps added at the start after a bandwidth switch (env WHEP_BWE_BOOST) */
 
+/* the video codec (SCT_*) a stream profile converts to, SCT_UNKNOWN if not known; global_lock held */
+static int
+whep_profile_vout(profile_t *pro)
+{
+#if ENABLE_LIBAV
+  const char *vc = idnode_get_str(&pro->pro_id, "pro_vcodec");
+  TVHCodecProfile *cp = vc && vc[0] ? codec_find_profile(vc) : NULL;
+  const AVCodec *av = cp ? tvh_codec_profile_get_avcodec(cp) : NULL;
+
+  if (av)
+    return codec_id2streaming_component_type(av->id);
+#endif
+  return SCT_UNKNOWN;
+}
+
 /*
  * The profile a channel subscription uses for pname (vtc: whep_pick_profile() wants the video
  * converted), NULL if it is not allowed; global_lock is held. An automatic choice which the
  * access rights replace by one that passes through a video the client cannot decode is refused
- * (a conversion for the bandwidth only may pass the video through).
+ * (a conversion for the bandwidth only may pass the video through), as is one that converts the
+ * video to a codec other than that of the session.
  */
 static profile_t *
 whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc)
 {
   profile_t *want = whep_profile_lookup(pname), *pro;
+  int conv;
 
   /* an unknown profile name is an error (profile_find_by_list() would fall back to "htsp") */
   if (want == NULL)
     return NULL;
   pro = profile_find_by_list(ws->ws_access->aa_profiles, pname,
                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
-  if (pro && pro != want && vtc && !ws->ws_pick_explicit && ws->ws_pick_vneed &&
-      !whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video)) {
-    tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
-            "which does not convert the video the client needs", ws->ws_id, profile_get_name(pro), pname);
-    return NULL;
+  if (pro && pro != want && vtc && !ws->ws_pick_explicit) {
+    conv = whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video);
+    if (conv ? whep_profile_vout(pro) != ws->ws_pick_vcodec : ws->ws_pick_vneed) {
+      tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
+              "which does not deliver the video the client needs", ws->ws_id, profile_get_name(pro), pname);
+      return NULL;
+    }
   }
   return pro;
 }
@@ -8294,7 +8316,7 @@ whep_next_finish(whep_session_t *ws)
     return;
   }
   ws->ws_next_ready = 0;
-  if (ready) {
+  if (ready && !next->su_failed) {      /* a failed one is dropped (or prepared again) below */
     int wake;
 
     tvhinfo(LS_WEBRTC, "whep: session %s: make before break: profile '%s' takes over after %"PRId64" ms (%u cached pictures)",

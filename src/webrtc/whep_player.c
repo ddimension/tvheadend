@@ -317,6 +317,13 @@ whep_player_get(http_connection_t *hc, const char *remain, void *opaque)
     http_error(hc, HTTP_STATUS_BAD_REQUEST);
     return 0;
   }
+  /* the page loads its data relative to its URL: one URL only */
+  if (remain && remain[0] == '\0') {
+    http_redirect(hc, "/whep/player", &hc->hc_req_args, 0);
+    return 0;
+  }
+  if (remain)
+    return HTTP_STATUS_NOT_FOUND;
   htsbuf_append_str(&hc->hc_reply, whep_player_html);
   http_output_content(hc, "text/html; charset=utf-8");
   return 0;
