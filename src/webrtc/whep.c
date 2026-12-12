@@ -656,41 +656,6 @@ static int whep_hevc_sw_ok;   /* the libx265 video codec profile exists */
  * the source audio. Both are saved like profiles created in the web UI.
  */
 
-/* a profile created before Opus was in the source codecs of the AAC profiles: it is added */
-static void
-whep_stream_profile_add_opus(profile_t *pro, const char *acodec)
-{
-  htsmsg_t *m, *sel, *l, *c;
-  htsmsg_field_t *f;
-  const char *s;
-  int has = 0;
-
-  if (strcmp(idnode_get_str(&pro->pro_id, "pro_acodec") ?: "", acodec))
-    return;
-  m = htsmsg_create_map();
-  sel = htsmsg_create_map();
-  htsmsg_add_bool(sel, "src_acodec", 1);
-  idnode_read0(&pro->pro_id, m, sel, 0, NULL);
-  /* an empty list converts every source */
-  if ((l = htsmsg_get_list(m, "src_acodec")) != NULL && !TAILQ_EMPTY(&l->hm_fields)) {
-    HTSMSG_FOREACH(f, l)
-      if ((s = htsmsg_field_get_str(f)) != NULL && (!strcmp(s, "OPUS") || !strcmp(s, "-")))
-        has = 1;
-    if (!has) {
-      l = htsmsg_copy(l);
-      htsmsg_add_str(l, NULL, "OPUS");
-      c = htsmsg_create_map();
-      htsmsg_add_msg(c, "src_acodec", l);
-      idnode_update(&pro->pro_id, c);
-      htsmsg_destroy(c);
-      tvhinfo(LS_WEBRTC, "whep: stream profile '%s': Opus sources are converted to AAC as well",
-              profile_get_name(pro));
-    }
-  }
-  htsmsg_destroy(sel);
-  htsmsg_destroy(m);
-}
-
 static void
 whep_create_stream_profile(const char *name, const char *comment,
                            const char *vcodec, const char *acodec, int src_list)
@@ -702,11 +667,9 @@ whep_create_stream_profile(const char *name, const char *comment,
   htsmsg_t *c, *l;
   int i, aac = !strcmp(acodec, WHEP_AAC_PROFILE_NAME);
 
-  if (pro && !strcmp(profile_get_name(pro), name)) {
-    if (aac && src_list)
-      whep_stream_profile_add_opus(pro, acodec);
+  /* an existing profile is left as the administrator saved it */
+  if (pro && !strcmp(profile_get_name(pro), name))
     return;
-  }
   c = htsmsg_create_map();
   htsmsg_add_str(c, "class", "profile-transcode");
   htsmsg_add_str(c, "name", name);
@@ -6093,10 +6056,15 @@ whep_rec_switch_tc(whep_session_t *ws)
   whep_dc_event_stop(ws, "codec-change", "switching to video transcoding");
   tvh_mutex_unlock(&ws->ws_mutex);
   if (whep_do_rec(ws, rec, NULL, 1, pos, &error)) {
+    int stale;
+
     tvh_mutex_lock(&ws->ws_mutex);
     whep_dc_event_stop(ws, "error", "unable to switch to video transcoding");
+    stale = ws->ws_cur == old;    /* rejected before the old one was replaced: it has no reader */
     tvh_mutex_unlock(&ws->ws_mutex);
     whep_rec_destroy(rec);
+    if (stale)
+      whep_unsubscribe(ws);
   }
   tvh_mutex_unlock(&global_lock);
 }
@@ -8389,6 +8357,13 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
     err = ws->ws_ts_on ? "no timeshift in this tune" : "timeshift is off";
   if (err == NULL && su->su_rec == NULL && su->su_sub->ths_service == NULL)
     err = "not started";      /* subscription_set_speed/skip() would drop the request */
+  if (err == NULL && isspeed && speed != 0 && speed != 100) {
+    /* a video track without a video stream for it is no picture either */
+    tvh_mutex_lock(&ws->ws_mutex);
+    if (ws->ws_video.es_index < 0)
+      err = "no video: pause and resume only";
+    tvh_mutex_unlock(&ws->ws_mutex);
+  }
   if (err == NULL && su->su_rec && whep_rec_cmd_busy(su->su_rec, !isspeed, speed))
     err = "busy";             /* the reader takes one command of a kind at a time */
   if (err == NULL) {

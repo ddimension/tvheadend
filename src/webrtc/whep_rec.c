@@ -1961,9 +1961,25 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
     late = send_skip && rec_seek_late(r);
   }
   tvh_mutex_lock(&r->r_mutex);
-  if (late && (k = rec_idx_floor(r, r->r_pos_ms)) >= 0) {
-    e = r->r_idx[k];
-    i = k;
+  if (late) {
+    /* the keyframe at or after the playback position, where the index reaches it; else by the map */
+    k = rec_idx_floor(r, r->r_pos_ms);
+    if (k >= 0 && r->r_idx[k].t_ms < r->r_pos_ms)
+      k = k + 1 < r->r_nidx ? k + 1 : (r->r_scan_full ? k : -1);
+    if (k >= 0) {
+      e = r->r_idx[k];
+      i = k;
+    } else {
+      rec_idx_t c;
+      int64_t pos_ms = r->r_pos_ms;
+
+      tvh_mutex_unlock(&r->r_mutex);
+      r->r_seek_until = 0;          /* already answered: the locate may take its time */
+      if (rec_resolve(r, fd, pos_ms, &c) == 0)
+        e = c;
+      tvh_mutex_lock(&r->r_mutex);
+      i = rec_idx_floor(r, e.t_ms);
+    }
   }
   rec_segment_reset(r);
   r->r_seg_t_ms = e.t_ms;
