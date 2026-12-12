@@ -19,6 +19,9 @@
 #include "config.h"
 #include "whep_ice.h"
 #include <ctype.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
 
 void
 whep_hmac_sha1(const uint8_t *key, size_t keylen, const uint8_t *msg, size_t msglen,
@@ -243,4 +246,160 @@ whep_ice_rtc(const whep_ice_server_t *l, char *buf, size_t size)
   whep_ice_pct(u, sizeof(u), l->user);
   whep_ice_pct(c, sizeof(c), l->cred);
   snprintf(buf, size, "%s:%s:%s@%s", scheme, u, c, colon + 1);
+}
+
+int
+whep_ice_addr_onlink(const char *addr, struct ifaddrs *ifa0)
+{
+  struct in6_addr a6, *s6, *m6;
+  struct in_addr a4;
+  struct ifaddrs *ifa;
+  int v6, i, ok;
+
+  if (inet_pton(AF_INET, addr, &a4) == 1)
+    v6 = 0;
+  else if (inet_pton(AF_INET6, addr, &a6) == 1)
+    v6 = 1;
+  else
+    return -1;                  /* a name (mDNS): unknown */
+  if (v6 && IN6_IS_ADDR_LINKLOCAL(&a6))
+    return 1;
+  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || !ifa->ifa_netmask || (ifa->ifa_flags & IFF_LOOPBACK) ||
+        !(ifa->ifa_flags & IFF_UP))
+      continue;
+    if (!v6 && ifa->ifa_addr->sa_family == AF_INET) {
+      uint32_t s = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr;
+      uint32_t m = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
+      if (m && (s & m) == (a4.s_addr & m))
+        return 1;
+    } else if (v6 && ifa->ifa_addr->sa_family == AF_INET6) {
+      s6 = &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
+      m6 = &((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr;
+      if (IN6_IS_ADDR_LINKLOCAL(s6))
+        continue;
+      for (i = 0, ok = 1; i < 16 && ok; i++)
+        ok = (s6->s6_addr[i] & m6->s6_addr[i]) == (a6.s6_addr[i] & m6->s6_addr[i]);
+      if (ok)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+typedef struct whep_ice_ip {
+  int     af;
+  uint8_t a[16];
+} whep_ice_ip_t;
+
+/* the address of a host candidate line, 0: none */
+static int
+whep_ice_host(const char *l, whep_ice_ip_t *ip, char *addr, size_t addrlen)
+{
+  char a[64], typ[16];
+
+  if (strncmp(l, "a=candidate:", 12) ||
+      sscanf(l, "a=candidate:%*s %*s %*s %*s %63s %*s typ %15s", a, typ) != 2 ||
+      strcmp(typ, "host"))
+    return 0;
+  if (inet_pton(AF_INET, a, ip->a) == 1)
+    ip->af = AF_INET;
+  else if (inet_pton(AF_INET6, a, ip->a) == 1)
+    ip->af = AF_INET6;
+  else
+    return 0;
+  if (addr)
+    strlcpy(addr, a, addrlen);
+  return 1;
+}
+
+/* whether a server address shares the subnet of its interface with a client address */
+static int
+whep_ice_shared(const whep_ice_ip_t *s, const whep_ice_ip_t *c, int nc, struct ifaddrs *ifa0)
+{
+  struct ifaddrs *ifa;
+  const uint8_t *ia, *im;
+  int i, j, n, ok;
+
+  n = s->af == AF_INET ? 4 : 16;
+  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || !ifa->ifa_netmask || ifa->ifa_addr->sa_family != s->af)
+      continue;
+    if (s->af == AF_INET) {
+      ia = (const uint8_t *)&((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+      im = (const uint8_t *)&((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr;
+    } else {
+      ia = ((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr.s6_addr;
+      im = ((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr.s6_addr;
+    }
+    if (memcmp(ia, s->a, n))
+      continue;
+    for (j = 0; j < nc; j++) {
+      if (c[j].af != s->af)
+        continue;
+      for (i = 0, ok = 1; i < n && ok; i++)
+        ok = (c[j].a[i] & im[i]) == (s->a[i] & im[i]);
+      if (ok)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+/*
+ * The server answers from a wildcard socket: the kernel takes the source address of
+ * the route to the client. For a client in one of the server's subnets that is the
+ * server's address in that subnet, not the one the client checked (one of another
+ * interface, routed), and the client drops the response. So only the host candidates
+ * in the client's subnets are announced. Server reflexive and relay candidates stay.
+ */
+char *
+whep_ice_answer_onlink(const char *offer, const char *answer, int *dropped)
+{
+  struct ifaddrs *ifa0 = NULL;
+  whep_ice_ip_t c[16], s;
+  char addr[64];
+  const char *l, *e;
+  char *out, *o;
+  int nc = 0, kept = 0;
+
+  *dropped = 0;
+  if (getifaddrs(&ifa0) < 0)
+    return NULL;
+  for (l = offer; *l && nc < (int)ARRAY_SIZE(c); l = e) {
+    e = strchr(l, '\n');
+    e = e ? e + 1 : l + strlen(l);
+    if (whep_ice_host(l, &c[nc], addr, sizeof(addr)) && whep_ice_addr_onlink(addr, ifa0) == 1)
+      nc++;
+  }
+  if (nc == 0) {
+    freeifaddrs(ifa0);
+    return NULL;
+  }
+  out = o = malloc(strlen(answer) + 1);
+  if (out == NULL) {
+    freeifaddrs(ifa0);
+    return NULL;
+  }
+  for (l = answer; *l; l = e) {
+    e = strchr(l, '\n');
+    e = e ? e + 1 : l + strlen(l);
+    if (whep_ice_host(l, &s, NULL, 0)) {
+      if (!whep_ice_shared(&s, c, nc, ifa0)) {
+        (*dropped)++;
+        continue;
+      }
+      kept++;
+    }
+    memcpy(o, l, e - l);
+    o += e - l;
+  }
+  *o = '\0';
+  freeifaddrs(ifa0);
+  if (kept == 0 || *dropped == 0) {
+    *dropped = 0;
+    free(out);
+    return NULL;
+  }
+  return out;
 }

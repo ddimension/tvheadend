@@ -681,6 +681,17 @@ whip_post(http_connection_t *hc, const char *name)
     tvherror(LS_WEBRTC, "whip: no local description");
     goto fail;
   }
+  {
+    int dropped;
+    char *a = whep_ice_answer_onlink(hc->hc_post_data, answer, &dropped);
+
+    if (a) {
+      free(answer);
+      answer = a;
+      tvhinfo(LS_WEBRTC, "whip: session %s: client in a local subnet, %d server host "
+              "candidate%s outside of it not announced", ws->ws_id, dropped, dropped == 1 ? "" : "s");
+    }
+  }
 
   tvhinfo(LS_WEBRTC, "whip: session %s: '%s' published by '%s' from %s: video %s audio %s",
           ws->ws_id, name, ws->ws_user, hc->hc_peer_ipstr,

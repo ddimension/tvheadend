@@ -53,4 +53,19 @@ char *whep_ice_link(const whep_ice_server_t *l, int n);
 /* libdatachannel notation turn:user:pass@host (credentials percent-encoded) into buf */
 void whep_ice_rtc(const whep_ice_server_t *l, char *buf, size_t size);
 
+struct ifaddrs;
+
+/*
+ * Whether addr (an IP literal) is on a subnet of one of the interfaces in ifa0:
+ * 1 yes, 0 no, -1 not an IP literal (mDNS name).
+ */
+int  whep_ice_addr_onlink(const char *addr, struct ifaddrs *ifa0);
+
+/*
+ * A client in one of the server's subnets: the answer without the server's host
+ * candidates outside of the subnets of the client's host candidates (malloc'd),
+ * NULL to use the answer as it is. *dropped: the number of candidates removed.
+ */
+char *whep_ice_answer_onlink(const char *offer, const char *answer, int *dropped);
+
 #endif

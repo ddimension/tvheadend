@@ -7418,49 +7418,6 @@ whep_wait_gathering(whep_session_t *ws)
 }
 
 /*
- * Whether addr (an IP literal) is on a subnet of one of the server's
- * interfaces: reachable without a router.
- */
-static int
-whep_addr_onlink(const char *addr, struct ifaddrs *ifa0)
-{
-  struct in6_addr a6, *s6, *m6;
-  struct in_addr a4;
-  struct ifaddrs *ifa;
-  int v6, i, ok;
-
-  if (inet_pton(AF_INET, addr, &a4) == 1)
-    v6 = 0;
-  else if (inet_pton(AF_INET6, addr, &a6) == 1)
-    v6 = 1;
-  else
-    return -1;                  /* a name (mDNS): unknown */
-  if (v6 && IN6_IS_ADDR_LINKLOCAL(&a6))
-    return 1;
-  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
-    if (!ifa->ifa_addr || !ifa->ifa_netmask || (ifa->ifa_flags & IFF_LOOPBACK) ||
-        !(ifa->ifa_flags & IFF_UP))
-      continue;
-    if (!v6 && ifa->ifa_addr->sa_family == AF_INET) {
-      uint32_t s = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr;
-      uint32_t m = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
-      if (m && (s & m) == (a4.s_addr & m))
-        return 1;
-    } else if (v6 && ifa->ifa_addr->sa_family == AF_INET6) {
-      s6 = &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
-      m6 = &((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr;
-      if (IN6_IS_ADDR_LINKLOCAL(s6))
-        continue;
-      for (i = 0, ok = 1; i < 16 && ok; i++)
-        ok = (s6->s6_addr[i] & m6->s6_addr[i]) == (a6.s6_addr[i] & m6->s6_addr[i]);
-      if (ok)
-        return 1;
-    }
-  }
-  return 0;
-}
-
-/*
  * A client in one of the server's subnets: drop its host candidates which
  * are not (its global IPv6 address of another subnet, say), so the media
  * goes the direct way instead of through a router. Server reflexive and
@@ -7485,7 +7442,7 @@ whep_offer_onlink(whep_session_t *ws, const char *sdp)
       if (strncmp(l, "a=candidate:", 12) == 0 &&
           sscanf(l, "a=candidate:%*s %*s %*s %*s %63s %*s typ %15s", addr, typ) == 2 &&
           strcmp(typ, "host") == 0)
-        r = whep_addr_onlink(addr, ifa0);
+        r = whep_ice_addr_onlink(addr, ifa0);
       if (pass == 0) {
         if (r == 1)
           onlink = 1;
@@ -8782,6 +8739,17 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     tvherror(LS_WEBRTC, "whep: unable to get the local description");
     rc = HTTP_STATUS_INTERNAL;
     goto fail;
+  }
+  {
+    int dropped;
+    char *a = whep_ice_answer_onlink(hc->hc_post_data, sdp, &dropped);
+
+    if (a) {
+      free(sdp);
+      sdp = a;
+      tvhinfo(LS_WEBRTC, "whep: session %s: client in a local subnet, %d server host "
+              "candidate%s outside of it not announced", ws->ws_id, dropped, dropped == 1 ? "" : "s");
+    }
   }
 
   /* once published, the session may be destroyed at any time */
