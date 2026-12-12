@@ -211,6 +211,30 @@ whip_is_key(int vcodec, const uint8_t *d, size_t n)
   return 0;
 }
 
+/* the access unit has parameter sets (H.264 SPS/PPS, H.265 VPS/SPS/PPS) */
+static int
+whip_has_params(int vcodec, const uint8_t *d, size_t n)
+{
+  size_t i;
+  int t;
+
+  for (i = 0; i + 3 < n; i++) {
+    if (d[i] || d[i + 1] || d[i + 2] != 1)
+      continue;
+    if (vcodec == WHIP_V_H264) {
+      t = d[i + 3] & 0x1f;
+      if (t == 7 || t == 8)
+        return 1;
+    } else {
+      t = (d[i + 3] >> 1) & 0x3f;
+      if (t >= 32 && t <= 34)
+        return 1;
+    }
+    i += 2;
+  }
+  return 0;
+}
+
 /* libdatachannel callbacks --------------------------------------------- */
 
 static void
@@ -296,6 +320,20 @@ whip_cb_frame(int tr, const char *data, int size, const rtcFrameInfo *fi, void *
         goto out;
       }
       e->we_got_key = 1;
+    }
+    if (key && ws->ws_info.vparam_len &&
+        !whip_has_params(ws->ws_info.vcodec, (const uint8_t *)data, size)) {
+      /* parameter sets of the SDP only (RFC 6184 8.4, RFC 7798 7.2.2): the mux needs them in band */
+      size_t pl = ws->ws_info.vparam_len;
+      uint8_t *au = malloc(pl + size);
+
+      if (au) {
+        memcpy(au, ws->ws_info.vparam, pl);
+        memcpy(au + pl, data, size);
+        e->we_ops->video(e->we_opaque, au, pl + size, pts, key);
+        free(au);
+        goto out;
+      }
     }
     e->we_ops->video(e->we_opaque, (const uint8_t *)data, size, pts, key);
   } else if (e->we_got_key) {
@@ -708,6 +746,9 @@ whip_post(http_connection_t *hc, const char *name)
           ws->ws_info.vcodec == WHIP_V_H265 ? "H265" : ws->ws_info.vcodec ? "H264" : "no",
           ws->ws_info.acodec == WHIP_A_OPUS ? "Opus" : ws->ws_info.acodec == WHIP_A_PCMU ? "PCMU" :
           ws->ws_info.acodec == WHIP_A_PCMA ? "PCMA" : "no");
+  if (ws->ws_info.vparam_len)
+    tvhdebug(LS_WEBRTC, "whip: session %s: %zu bytes of video parameter sets from the SDP",
+             ws->ws_id, ws->ws_info.vparam_len);
 
   snprintf(location, sizeof(location), "%s/whip/%s/%s", tvheadend_webroot ?: "", name, ws->ws_id);
   tvh_mutex_lock(&whip_mutex);

@@ -47,12 +47,18 @@ int whip_http_options(struct http_connection *hc);
 #define WHIP_A_PCMU   2
 #define WHIP_A_PCMA   3
 
+#define WHIP_VPARAM_MAX 1024
+
 typedef struct whip_stream_info {
   int vcodec;                 /* WHIP_V_* */
   int acodec;                 /* WHIP_A_* */
   int arate;                  /* RTP clock rate of the audio (48000 Opus, 8000 G.711) */
   int achannels;
   char vmid[32], amid[32];    /* MID of the ingested video/audio section, empty if it has none */
+  /* the parameter sets of the video a=fmtp (H.264 sprop-parameter-sets, H.265 sprop-vps/-sps/-pps)
+     as Annex B NAL units, for key frames which do not carry them */
+  uint8_t vparam[WHIP_VPARAM_MAX];
+  size_t vparam_len;
 } whip_stream_info_t;
 
 /*

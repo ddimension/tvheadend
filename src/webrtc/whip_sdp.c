@@ -144,6 +144,110 @@ whip_sec_mid(const whip_line_t *ln, int first, int last, char *mid, size_t size)
     }
 }
 
+/* the value of the parameter name of the a=fmtp line (<pt> a=b;c=d), *vl its length; NULL if none */
+static const char *
+whip_fmtp_param(const whip_line_t *l, const char *name, size_t *vl)
+{
+  size_t i = 7, s, nl = strlen(name);
+
+  while (i < l->n && l->p[i] != ' ')
+    i++;
+  while (i < l->n) {
+    while (i < l->n && (l->p[i] == ' ' || l->p[i] == ';'))
+      i++;
+    s = i;
+    while (i < l->n && l->p[i] != ';')
+      i++;
+    if (i - s > nl && strncasecmp(l->p + s, name, nl) == 0 && l->p[s + nl] == '=') {
+      *vl = i - s - nl - 1;
+      while (*vl && l->p[s + nl + *vl] == ' ')
+        (*vl)--;
+      return l->p + s + nl + 1;
+    }
+  }
+  return NULL;
+}
+
+static int
+whip_b64(char c)
+{
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+' || c == '-') return 62;
+  if (c == '/' || c == '_') return 63;
+  return -1;
+}
+
+/*
+ * The NAL units of a comma separated base64 list (RFC 6184 / RFC 7798 sprop-*) are appended
+ * to info->vparam, each after a start code. A NAL unit which is not valid base64 or does not
+ * fit is left out.
+ */
+static void
+whip_vparam_add(whip_stream_info_t *info, const char *v, size_t vl)
+{
+  size_t i = 0, k, o, start;
+  unsigned int acc;
+  int bits, d;
+
+  while (i < vl) {
+    k = i;
+    while (i < vl && v[i] != ',')
+      i++;
+    start = info->vparam_len;
+    o = start + 4;
+    acc = 0;
+    bits = 0;
+    for (; k < i; k++) {
+      if (v[k] == '=')
+        break;
+      if ((d = whip_b64(v[k])) < 0) {
+        o = 0;
+        break;
+      }
+      acc = ((acc << 6) | (unsigned int)d) & 0xffffff;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        if (o >= sizeof(info->vparam)) {
+          o = 0;
+          break;
+        }
+        info->vparam[o++] = (acc >> bits) & 0xff;
+      }
+    }
+    if (o > start + 4) {
+      info->vparam[start] = info->vparam[start + 1] = info->vparam[start + 2] = 0;
+      info->vparam[start + 3] = 1;
+      info->vparam_len = o;
+    }
+    i++;                              /* the comma */
+  }
+}
+
+/* the parameter sets of the a=fmtp of pt in the section (lines first..last) */
+static void
+whip_sec_vparams(const whip_line_t *ln, int first, int last, int pt, whip_stream_info_t *info)
+{
+  static const char *h264[] = { "sprop-parameter-sets", NULL };
+  static const char *h265[] = { "sprop-vps", "sprop-sps", "sprop-pps", NULL };
+  const char **names = info->vcodec == WHIP_V_H265 ? h265 : h264;
+  const char *v;
+  size_t vl;
+  int i, n;
+
+  info->vparam_len = 0;
+  for (i = first + 1; i <= last; i++) {
+    if (!whip_line_is(&ln[i], "a=fmtp:") || whip_line_pt(&ln[i], 7) != pt)
+      continue;
+    for (n = 0; names[n]; n++)
+      if ((v = whip_fmtp_param(&ln[i], names[n], &vl)) != NULL)
+        whip_vparam_add(info, v, vl);
+    return;
+  }
+}
+
 /*
  * Reduces every audio/video section to one payload type. Returns the new SDP
  * (malloc'd) or NULL with the reason in err.
@@ -266,6 +370,7 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
       if (secs[j].kind == 1 && info->vcodec == WHIP_V_NONE) {
         info->vcodec = bestcodec;
         whip_sec_mid(ln, secs[j].first, secs[j].last, info->vmid, sizeof(info->vmid));
+        whip_sec_vparams(ln, secs[j].first, secs[j].last, best, info);
       } else if (secs[j].kind == 2 && info->acodec == WHIP_A_NONE) {
         info->acodec = bestcodec;
         whip_sec_mid(ln, secs[j].first, secs[j].last, info->amid, sizeof(info->amid));

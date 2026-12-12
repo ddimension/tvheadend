@@ -53,6 +53,12 @@ transcoder_request_keyframe(streaming_target_t *st);
 void
 transcoder_set_rc(streaming_target_t *st, int video_kbps, int audio_kbps, int video_qp, int video_h);
 
+/* audio: every source stream is re-encoded (on) or the profile's source codec list decides which are
+ * copied (off, the default); applied when the transcoder starts, callable from any thread. An audio
+ * bitrate of transcoder_set_rc() only takes effect for re-encoded streams. */
+void
+transcoder_set_audio_reencode(streaming_target_t *st, int on);
+
 /* a new constant QP while the encoder runs (CQP with ROI support: a full frame QP offset per frame, no
  * IDR frame); returns 1 when the running encoder follows it, else 0 (needs a new encoder) */
 int

@@ -67,6 +67,16 @@ transcoder_set_rc(streaming_target_t *st, int video_kbps, int audio_kbps, int vi
 }
 
 
+void
+transcoder_set_audio_reencode(streaming_target_t *st, int on)
+{
+    TVHTranscoder *tc = (TVHTranscoder *)st;
+
+    if (tc)
+        __atomic_store_n(&tc->audio_reencode, on ? 1 : 0, __ATOMIC_RELAXED);
+}
+
+
 int
 transcoder_set_qp(streaming_target_t *st, int video_qp)
 {

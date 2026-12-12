@@ -83,6 +83,7 @@ struct tvh_transcoder {
     int rc_auto;            /* atomic: the encoders take the rate control of transcoder_set_rc() */
     int roi_base_qp;        /* atomic: QP of the open VAAPI CQP encoder when it follows video_qp by ROI, else 0 */
     int audio_kbps;         /* atomic: audio bitrate override */
+    int audio_reencode;     /* atomic: audio is re-encoded whatever the source codec list says */
     int (*audio_select)(void *opaque, const streaming_start_t *ss);  /* es_index of the audio stream to take */
     void *audio_select_opaque;
 };

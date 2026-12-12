@@ -1222,6 +1222,9 @@ typedef struct whep_sub {
   int                  su_bdet;            /* detect B frames when activated */
   int                  su_explicit;        /* the profile is the client's choice */
   int                  su_atc_ok;          /* the profile takes the audio bitrate (Opus 64 kbit/s) */
+  int                  su_opus64;          /* its audio is re-encoded to Opus 64 kbit/s (bandwidth) */
+  uint32_t             su_aconv;           /* the source audio codecs its profile converts, SCT_MASK() bits */
+  int                  su_aout;            /* ... into this codec (SCT_UNKNOWN if not known) */
   int                  su_bwe_tc, su_bwe_atc, su_bwe_vkbps, su_bwe_qp, su_bwe_h;  /* the ws_bwe_* it was made with */
   int                  su_bwe_nom, su_bwe_vaapi, su_bwe_cqp, su_bwe_roi;  /* its video encoder: the session's when activated */
   descramble_info_t    su_di;              /* last SMT_DESCRAMBLE_INFO of this subscription */
@@ -1426,6 +1429,7 @@ typedef struct whep_session {
   /* current subscription (epoch) */
   int                  ws_active;         /* deliver streaming messages */
   int                  ws_sub_failed;     /* NOSTART/EXIT: release it */
+  int                  ws_fail_back;      /* ... and activate the zap-back subscription (fallback without audio) */
   int                  ws_cap_status;     /* client announced "status" in hello: subscription status events */
   char                 ws_status_key[160];/* last status event (see whep_dc_event_status()) */
   int64_t              ws_status_last;
@@ -3063,6 +3067,40 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
   return type;
 }
 
+/* the codecs of the audio streams of all enabled services of the channel, SCT_MASK() bits */
+static uint32_t
+whep_audio_types(channel_t *ch)
+{
+  idnode_list_mapping_t *ilm;
+  service_t *t;
+  elementary_stream_t *es;
+  uint32_t mask = 0;
+
+  LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
+    t = (service_t *)ilm->ilm_in1;
+    if (!t->s_enabled)
+      continue;
+    TAILQ_FOREACH(es, &t->s_components.set_all, es_link)
+      if (SCT_ISAUDIO(es->es_type) && !es->es_receiver_mix && es->es_type <= SCT_LAST)
+        mask |= SCT_MASK(es->es_type);
+  }
+  return mask;
+}
+
+/* the codecs of the audio streams of a start message (a recording), SCT_MASK() bits */
+static uint32_t
+whep_ss_audio_types(const streaming_start_t *ss)
+{
+  uint32_t mask = 0;
+  int i;
+
+  for (i = 0; i < ss->ss_num_components; i++)
+    if (SCT_ISAUDIO(ss->ss_components[i].es_type) && !ss->ss_components[i].es_receiver_mix &&
+        ss->ss_components[i].es_type <= SCT_LAST)
+      mask |= SCT_MASK(ss->ss_components[i].es_type);
+  return mask;
+}
+
 /*
  * The audio stream to send: the best one by whep_audio_score() among the
  * streams of the (possibly transcoded) source. *kind: its format, -1 when
@@ -3114,14 +3152,17 @@ whep_audio_pick(const whep_session_t *ws, const streaming_start_t *ss, int *kind
   return whep_audio_pick2(ws, ss, kind, 0);
 }
 
-/* transcoder thread: the audio stream to transcode (the best by score) or -1 */
+/*
+ * The best audio stream by score or -1. With su the streams are those of the source of its
+ * transcoder: a stream which comes out of the profile (copied or converted, su_aconv / su_aout)
+ * in a codec of the offer goes first, the language preference applies among those.
+ */
 static int
-whep_xcode_audio_select(void *opaque, const streaming_start_t *ss)
+whep_audio_select_best(const whep_session_t *ws, const whep_sub_t *su, const streaming_start_t *ss)
 {
-  const whep_session_t *ws = opaque;
   const streaming_start_component_t *ssc, *best = NULL;
   int64_t sc, bsc = -1;
-  int i;
+  int i, out;
 
   for (i = 0; i < ss->ss_num_components; i++) {
     ssc = &ss->ss_components[i];
@@ -3129,12 +3170,26 @@ whep_xcode_audio_select(void *opaque, const streaming_start_t *ss)
       continue;
     sc = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
                           ssc->es_channels, ssc->es_index);
+    if (su) {
+      out = ssc->es_type <= SCT_LAST && (su->su_aconv & SCT_MASK(ssc->es_type)) ? su->su_aout : ssc->es_type;
+      if (whep_akind_for(ws, out) >= 0)
+        sc += (int64_t)1 << 32;
+    }
     if (sc > bsc) {
       bsc = sc;
       best = ssc;
     }
   }
   return best ? best->es_index : -1;
+}
+
+/* transcoder thread (opaque: the whep_sub_t): the audio stream to take first or -1 */
+static int
+whep_xcode_audio_select(void *opaque, const streaming_start_t *ss)
+{
+  const whep_sub_t *su = opaque;
+
+  return whep_audio_select_best(su->su_ws, su, ss);
 }
 
 /*
@@ -3148,7 +3203,7 @@ whep_early_audio_select(void *opaque, const streaming_start_t *ss)
   int kind;
 
   ssc = whep_audio_pick(opaque, ss, &kind);
-  return ssc ? ssc->es_index : whep_xcode_audio_select(opaque, ss);
+  return ssc ? ssc->es_index : whep_audio_select_best(opaque, NULL, ss);
 }
 
 /* the audio of the start event / the audio event as JSON */
@@ -3834,6 +3889,7 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
     ws->ws_video.es_index = -1;
     whep_dc_event_stop(ws, "error", "profile not allowed");
     ws->ws_sub_failed = 1;   /* the housekeeping thread releases it */
+    ws->ws_fail_back = !ws->ws_cur->su_rec;   /* ... and goes back to the channel before, if it still runs */
     whep_wakeup();
     return;
   }
@@ -4948,7 +5004,8 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   else
     *mode = src_audio == SCT_NONE ? "audio transcode (source unknown, copied if already the target)" :
             (aac ? "audio transcode to AAC (not in the offer, no Opus)" :
-                   "audio transcode to Opus (source not in the offer)");
+             offer_has_src ? "audio transcode to Opus 64 kbit/s (bandwidth)" :
+                             "audio transcode to Opus (source not in the offer)");
   if (*vtc) {
     int hevc = pv == SCT_HEVC;
 
@@ -5405,18 +5462,39 @@ whep_profile_no_audio(profile_t *pro)
 }
 
 /*
+ * Any of the source audio codecs (src_audios: SCT_MASK() bits) reaches the client through the
+ * profile: passed through in a codec of the offer, or converted into one. global_lock held.
+ */
+static int
+whep_profile_audio_reaches(whep_session_t *ws, profile_t *pro, uint32_t src_audios)
+{
+  int t, conv;
+
+  for (t = 0; t <= SCT_LAST; t++) {
+    if (!(src_audios & SCT_MASK(t)))
+      continue;
+    conv = whep_profile_converts(pro, "pro_acodec", "src_acodec", t);
+    if (whep_akind_for(ws, conv ? whep_profile_out(pro, "pro_acodec") : t) >= 0)
+      return 1;
+  }
+  return 0;
+}
+
+/*
  * The profile a channel subscription uses for pname (vtc: whep_pick_profile() wants the video
  * converted), NULL if it is not allowed; global_lock is held. An automatic choice which the
  * access rights replace by one that passes through a video the client cannot decode is refused
  * (a conversion for the bandwidth only may pass the video through), as is one that converts the
- * video to a codec other than that of the session, or one without audio for a source with audio.
- * Which audio such a fallback delivers depends on the service the scheduler runs, the track
- * limit of the profile and the stream selection: it is not predicted here, whep_start() checks
- * the streams that actually arrive and fails the subscription the same way ("profile not
- * allowed") when none of them is in a codec of the offer.
+ * video to a codec other than that of the session, one without audio for a source with audio,
+ * or one through which none of the source audio codecs (src_audios: SCT_MASK() bits of all
+ * services or of the recording) reaches a codec of the offer. Which of them such a fallback
+ * delivers depends on the service the scheduler runs, the track limit of the profile and the
+ * stream selection: whep_start() checks the streams that actually arrive and fails the
+ * subscription the same way ("profile not allowed") when none of them is in a codec of the offer.
  */
 static profile_t *
-whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_audio)
+whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_audio,
+                     uint32_t src_audios)
 {
   profile_t *want = whep_profile_lookup(pname), *pro;
   int conv;
@@ -5435,11 +5513,30 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
       return NULL;
     }
   }
-  if (src_audio != SCT_NONE && ws->ws_have_audio_pt && whep_profile_no_audio(pro)) {
+  if (src_audio != SCT_NONE && ws->ws_have_audio_pt &&
+      (whep_profile_no_audio(pro) ||
+       !whep_profile_audio_reaches(ws, pro, src_audios | SCT_MASK(src_audio)))) {
     whep_profile_refused(ws, profile_get_name(pro), pname, "audio");
     return NULL;
   }
   return pro;
+}
+
+/*
+ * What the profile of the subscription does with the source audio codecs (all are re-encoded
+ * with reencode), for whep_xcode_audio_select(). global_lock held.
+ */
+static void
+whep_sub_audio_conv(whep_sub_t *su, profile_t *pro, int reencode)
+{
+  int t;
+
+  su->su_aconv = 0;
+  su->su_aout = whep_profile_out(pro, "pro_acodec");
+  for (t = 0; t <= SCT_LAST; t++)
+    if (SCT_ISAUDIO(t) && (reencode ? su->su_aout != SCT_UNKNOWN :
+                                      whep_profile_converts(pro, "pro_acodec", "src_acodec", t)))
+      su->su_aconv |= SCT_MASK(t);
 }
 
 /*
@@ -5461,8 +5558,9 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
 {
   profile_t *pro;
   whep_sub_t *su;
+  int areenc;
 
-  pro = whep_profile_allowed(ws, pname, vtc, src_audio);
+  pro = whep_profile_allowed(ws, pname, vtc, src_audio, whep_audio_types(ch));
   if (pro == NULL)
     return -1;
 
@@ -5488,6 +5586,12 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   su->su_bwe_vkbps = ws->ws_bwe_vkbps;
   su->su_bwe_qp = ws->ws_bwe_qp;
   su->su_bwe_h = ws->ws_bwe_h;
+  /*
+   * Opus 64 kbit/s for the bandwidth: a profile of WHEP re-encodes every audio stream then
+   * (its source codec list leaves native Opus as it is, which would keep its bitrate)
+   */
+  areenc = ws->ws_bwe_atc && !ws->ws_pick_explicit && !su->su_fallback;
+  whep_sub_audio_conv(su, pro, areenc);
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
 
   profile_chain_init(&su->su_prch, pro, ch, 1);
@@ -5501,7 +5605,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
 #if ENABLE_LIBAV
   if (su->su_prch.prch_sharer && su->su_prch.prch_sharer->prsh_transcoder) {
     transcoder_set_audio_select(su->su_prch.prch_sharer->prsh_transcoder,
-                                whep_xcode_audio_select, ws);
+                                whep_xcode_audio_select, su);
     /*
      * The bitrates the bandwidth estimate asks for (see whep_bwe_tick()). The encoder settings stay
      * with the subscription until whep_activate() (a prepared channel must not change those of the
@@ -5523,9 +5627,16 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
         su->su_bwe_qp = MIN(su->su_bwe_qp + whep_bwe_start_boost, WHEP_QP_MAX);
     }
     /* without adaptation the rate control of a profile chosen by the client stays as it is */
-    if (config.webrtc_bwe_mode > 0 || !ws->ws_pick_explicit)
+    if (config.webrtc_bwe_mode > 0 || !ws->ws_pick_explicit) {
       transcoder_set_rc(su->su_prch.prch_sharer->prsh_transcoder, vtc ? su->su_bwe_vkbps : 0,
                         ws->ws_bwe_atc ? 64 : 0, vtc && su->su_bwe_cqp ? su->su_bwe_qp : 0, vtc ? ws->ws_bwe_h : 0);
+      if (areenc)
+        transcoder_set_audio_reencode(su->su_prch.prch_sharer->prsh_transcoder, 1);
+      /* the bandwidth event tells it: the audio (the best source stream) is re-encoded to Opus */
+      su->su_opus64 = ws->ws_bwe_atc && su->su_aout == SCT_OPUS &&
+                      (areenc || (src_audio != SCT_NONE && src_audio <= SCT_LAST &&
+                                  (su->su_aconv & SCT_MASK(src_audio))));
+    }
   }
 #endif
   if (whep_prch_timeshift(&su->su_prch))   /* no big read ahead: the RTP timeline follows the delivery */
@@ -5708,7 +5819,7 @@ whep_rec_chain(whep_session_t *ws, whep_sub_t *su, int *error)
 #if ENABLE_LIBAV
   if (su->su_prch.prch_sharer && su->su_prch.prch_sharer->prsh_transcoder)
     transcoder_set_audio_select(su->su_prch.prch_sharer->prsh_transcoder,
-                                whep_xcode_audio_select, ws);
+                                whep_xcode_audio_select, su);
 #endif
   if (su->su_prch.prch_gh)
     globalheaders_set_early_audio_select(su->su_prch.prch_gh, whep_early_audio_select, ws);
@@ -5763,9 +5874,8 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
           src_audio == SCT_NONE ? "unknown" : streaming_component_type2txt(src_audio),
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
-  (void)ss;
   /* by the full name (an unknown one is an error, like for a channel), before the playing one is replaced */
-  pro = whep_profile_allowed(ws, pname, vtc, src_audio);
+  pro = whep_profile_allowed(ws, pname, vtc, src_audio, whep_ss_audio_types(ss));
   if (pro == NULL)
     return -1;
 
@@ -5789,6 +5899,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   su->su_bdet = bdet;
   su->su_explicit = ws->ws_pick_explicit;
   su->su_atc_ok = ws->ws_pick_atc_ok;
+  whep_sub_audio_conv(su, pro, 0);
   su->su_rec = rec;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
   {
@@ -6290,7 +6401,7 @@ whep_bwe_event(whep_session_t *ws, int64_t est, int64_t now)
   }
   htsmsg_add_str(m, "source", b->have_twcc ? "twcc" : "remb");
   htsmsg_add_str(m, "video_mode", ws->ws_vtc ? (ws->ws_bwe_tc ? "transcode-bandwidth" : "transcode") : "passthrough");
-  htsmsg_add_bool(m, "audio_opus64", ws->ws_bwe_atc && ws->ws_cur && ws->ws_cur->su_atc_ok);
+  htsmsg_add_bool(m, "audio_opus64", ws->ws_cur && ws->ws_cur->su_opus64);
   whep_dc_send_msg(ws, m);
 }
 
@@ -7762,7 +7873,7 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
   /* a profile which cannot be used fails before the current channel is dropped */
-  if (whep_profile_allowed(ws, pname, vtc, src_audio) == NULL)
+  if (whep_profile_allowed(ws, pname, vtc, src_audio, whep_audio_types(ch)) == NULL)
     return -1;
 
   tvh_mutex_lock(&ws->ws_mutex);
@@ -8497,15 +8608,56 @@ whep_next_finish(whep_session_t *ws)
     whep_switch_hard(ws, sw);
 }
 
+/*
+ * The channel the session tuned to failed at its start (the access-rights fallback delivers
+ * no audio of the offer, see whep_start()): the channel before plays on when its zap-back
+ * subscription still runs. global_lock held.
+ */
+static void
+whep_zap_back(whep_session_t *ws)
+{
+  whep_sub_t *su, *s;
+  int64_t now = getmonoclock();
+  int wake;
+
+  tvh_mutex_lock(&ws->ws_mutex);
+  su = NULL;
+  TAILQ_FOREACH(s, &ws->ws_preps, su_link)      /* the latest one: the channel just left */
+    if (!s->su_listed && s->su_expire > now && !s->su_failed && s->su_ss &&
+        (su == NULL || s->su_expire > su->su_expire))
+      su = s;
+  if (su && ws->ws_cur == NULL && ws->ws_standby == NULL && !ws->ws_closing) {
+    TAILQ_REMOVE(&ws->ws_preps, su, su_link);
+    su->su_expire = 0;
+    ws->ws_activating = su;
+  } else {
+    su = NULL;
+  }
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (su == NULL)
+    return;
+  tvhinfo(LS_WEBRTC, "whep: session %s: back to channel '%s'", ws->ws_id, su->su_chname);
+  whep_tune_set(ws, su->su_explicit ? su->su_want : NULL, whep_prch_timeshift(&su->su_prch) ? 1 : -1);
+  subscription_change_weight(su->su_sub, 0);
+  tvh_mutex_lock(&ws->ws_mutex);
+  ws->ws_activating = NULL;
+  wake = whep_activate_locked(ws, su);
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (wake)
+    whep_wakeup();
+}
+
 /* housekeeping thread, ws_ctl_busy is set */
 static void
 whep_ctl_run(whep_session_t *ws)
 {
   whep_ctl_msg_t *cm;
-  int failed, sw, bw, prep_work, retune, nextdue, wake = 0;
+  int failed, fail_back, sw, bw, prep_work, retune, nextdue, wake = 0;
 
   tvh_mutex_lock(&ws->ws_mutex);
   failed = ws->ws_sub_failed;
+  fail_back = failed && ws->ws_fail_back;
+  ws->ws_fail_back = 0;
   sw = ws->ws_switch_tc;
   ws->ws_switch_tc = 0;
   bw = ws->ws_bwe_req;
@@ -8552,6 +8704,8 @@ whep_ctl_run(whep_session_t *ws)
   if (failed) {
     tvh_mutex_lock(&global_lock);
     whep_unsubscribe(ws);
+    if (fail_back)
+      whep_zap_back(ws);
     tvh_mutex_unlock(&global_lock);
   }
 

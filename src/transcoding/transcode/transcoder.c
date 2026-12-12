@@ -254,6 +254,9 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
             assert(media_type != AVMEDIA_TYPE_UNKNOWN);
             profile = self->profiles[media_type];
             codecs = self->src_codecs[media_type];
+            if (media_type == AVMEDIA_TYPE_AUDIO &&
+                __atomic_load_n(&self->audio_reencode, __ATOMIC_RELAXED))
+                codecs = NULL;      /* transcoder_set_audio_reencode() */
             if (profile == NULL) {
                 indexes[j] = -1;
                 continue;

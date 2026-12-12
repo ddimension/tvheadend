@@ -165,6 +165,34 @@ main(void)
     CHECK(out == NULL);
     free(out);
   }
+  /* parameter sets of the SDP (sprop-*): Annex B, VPS/SPS/PPS in that order, invalid base64 left out */
+  {
+    static const unsigned char pps264[] = { 0, 0, 0, 1, 0x68, 0xcb, 0x8c, 0xb2 };
+    char err[160] = "", mid0[32];
+    whip_stream_info_t info;
+    char *out = whip_sdp_filter("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 98\r\na=mid:0\r\n"
+                                "a=rtpmap:96 H264/90000\r\n"
+                                "a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z0LAHg==,aMuMsg==\r\n"
+                                "a=rtpmap:98 H265/90000\r\n",
+                                &info, mid0, sizeof(mid0), err, sizeof(err));
+    CHECK(out != NULL && info.vcodec == WHIP_V_H264);
+    CHECK(info.vparam_len == 8 + sizeof(pps264));
+    CHECK(memcmp(info.vparam, "\0\0\0\1\x67\x42\xc0\x1e", 8) == 0);
+    CHECK(memcmp(info.vparam + 8, pps264, sizeof(pps264)) == 0);
+    free(out);
+    out = whip_sdp_filter("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 98\r\na=mid:0\r\n"
+                          "a=rtpmap:98 H265/90000\r\n"
+                          "a=fmtp:98 sprop-pps=RAHA;sprop-sps=QgEB,!!;sprop-vps=QAEM\r\n",
+                          &info, mid0, sizeof(mid0), err, sizeof(err));
+    CHECK(out != NULL && info.vcodec == WHIP_V_H265);
+    CHECK(info.vparam_len == 21);
+    CHECK(memcmp(info.vparam, "\0\0\0\1\x40\x01\x0c\0\0\0\1\x42\x01\x01\0\0\0\1\x44\x01\xc0", 21) == 0);
+    free(out);
+    out = whip_sdp_filter("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 98\r\na=rtpmap:98 H265/90000\r\n",
+                          &info, mid0, sizeof(mid0), err, sizeof(err));
+    CHECK(out != NULL && info.vparam_len == 0);
+    free(out);
+  }
   printf(fails ? "whip_sdp_test: %d FAILED\n" : "whip_sdp_test: all ok\n", fails);
   return fails != 0;
 }
