@@ -6150,6 +6150,17 @@ whep_rec_switch_tc(whep_session_t *ws)
 /* a prepared subscription of the channel with the profile the tune would use */
 static uint32_t whep_ts_period(void);
 
+/* the timeshift buffer is written only after the first pause */
+static int
+whep_ts_ondemand(void)
+{
+#if ENABLE_TIMESHIFT
+  return timeshift_conf.ondemand;
+#else
+  return 0;
+#endif
+}
+
 /*
  * Timeshift period of a prepared subscription: a buffer when the session wants
  * timeshift and the timeshift is on demand (written only after the first pause).
@@ -6159,7 +6170,7 @@ static uint32_t whep_ts_period(void);
 static uint32_t
 whep_prep_ts_period(whep_session_t *ws)
 {
-  return ws->ws_ts_on && timeshift_conf.ondemand ? whep_ts_period() : 0;
+  return ws->ws_ts_on && whep_ts_ondemand() ? whep_ts_period() : 0;
 }
 
 static whep_sub_t *
@@ -6268,7 +6279,9 @@ whep_demote_cur(whep_session_t *ws, const char *newch, int keep)
   ws->ws_video.es_index = -1;
   ws->ws_mp2t.es_index = -1;
   whep_audio_unassign(ws);
+  /* a continuous timeshift buffer is not kept for zap-back: it would fill the shared store */
   if (su && keep && !su->su_rec && !su->su_failed && su->su_ss && strcmp(su->su_chuuid, newch) &&
+      (whep_prch_timeshift(&su->su_prch) == NULL || whep_ts_ondemand()) &&
       !whep_prep_find(ws, su->su_chuuid, su->su_profile)) {
     su->su_expire = now + WHEP_ZAPBACK_TIME;
     su->su_listed = 0;
