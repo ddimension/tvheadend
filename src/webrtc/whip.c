@@ -79,6 +79,7 @@ struct whip_session {
   char            *ws_user;
   whip_entry_t    *ws_entry;
   int              ws_pc, ws_vtr, ws_atr;
+  int              ws_otr[16], ws_notr;  /* tracks of sections which are not ingested */
   whip_stream_info_t ws_info;
   char             ws_mid0[32];
   char             ws_ufrag[260];    /* ICE username fragment of the offer */
@@ -308,7 +309,8 @@ static void
 whip_cb_track(int pc, int tr, void *ptr)
 {
   whip_session_t *ws = ptr;
-  char desc[2048];
+  char desc[2048], mid[64];
+  const char *want;
   int video;
 
   if (rtcGetTrackDescription(tr, desc, sizeof(desc)) < 0)
@@ -316,6 +318,15 @@ whip_cb_track(int pc, int tr, void *ptr)
   video = strncmp(desc, "m=video", 7) == 0;
   if (!video && strncmp(desc, "m=audio", 7))
     return;
+  /* the section whip_sdp_filter() chose (by its MID, the first one of the kind without one) */
+  want = video ? ws->ws_info.vmid : ws->ws_info.amid;
+  if (want[0] ? (rtcGetTrackMid(tr, mid, sizeof(mid)) < 0 || strcmp(mid, want)) :
+                (video ? ws->ws_vtr : ws->ws_atr) > 0) {
+    tvhtrace(LS_WEBRTC, "whip: session %s: %s track not ingested", ws->ws_id, video ? "video" : "audio");
+    if (ws->ws_notr < (int)ARRAY_SIZE(ws->ws_otr))
+      ws->ws_otr[ws->ws_notr++] = tr;     /* answered, deleted with the session */
+    return;
+  }
   rtcSetUserPointer(tr, ws);
   if (video) {
     ws->ws_vtr = tr;
@@ -368,6 +379,8 @@ whip_session_destroy(whip_session_t *ws)
     rtcDeleteTrack(ws->ws_vtr);
   if (ws->ws_atr > 0)
     rtcDeleteTrack(ws->ws_atr);
+  while (ws->ws_notr > 0)
+    rtcDeleteTrack(ws->ws_otr[--ws->ws_notr]);
   if (ws->ws_pc > 0)
     rtcDeletePeerConnection(ws->ws_pc);
   tvhinfo(LS_WEBRTC, "whip: session %s '%s' ended: video %"PRIu64" frames/%"PRIu64" bytes, "

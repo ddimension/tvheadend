@@ -48,6 +48,21 @@ ssc_get_media_type(tvh_ssc_t *ssc)
 }
 
 
+/* append index i to indexes (room for max entries) unless it is there already */
+static int
+_index_add(int *indexes, int count, int max, int i)
+{
+    int j;
+
+    for (j = 0; j < count; j++)
+        if (indexes[j] == i)
+            return count;
+    if (count < max)
+        indexes[count++] = i;
+    return count;
+}
+
+
 static TVHCodecProfile *
 _find_profile(const char *name)
 {
@@ -176,10 +191,10 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
 
     count = j = 0;
     if (video_index >= 0) {
-        indexes[count++] = video_index;
+        count = _index_add(indexes, count, ss_src->ss_num_components, video_index);
     }
     if (audio_sel >= 0) {
-        indexes[count++] = audio_sel;
+        count = _index_add(indexes, count, ss_src->ss_num_components, audio_sel);
         j++;
     }
     if (audio_index >= 0 && (audio_sel < 0 || audio_pindex[0] >= 0 ||
@@ -188,7 +203,7 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
             if (j && aprofile && j >= aprofile->tracks)
                 break;
             if (audio_pindex[i] >= 0 && audio_pindex[i] != audio_sel) {
-                indexes[count++] = audio_pindex[i];
+                count = _index_add(indexes, count, ss_src->ss_num_components, audio_pindex[i]);
                 if ((ssc = &ss_src->ss_components[audio_pindex[i]]) == NULL)
                     continue;
                 media_type = ssc_get_media_type(ssc);
@@ -209,7 +224,7 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
             media_type = ssc_get_media_type(ssc);
             if (media_type != AVMEDIA_TYPE_AUDIO)
                 continue;
-            indexes[count++] = i;
+            count = _index_add(indexes, count, ss_src->ss_num_components, i);
             j++;
             if (aprofile && j >= aprofile->tracks)
                 break;
@@ -220,7 +235,7 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
         if (i == subtitle_index ||
             (self->profiles[AVMEDIA_TYPE_SUBTITLE] == tvh_codec_profile_copy &&
              ssc_get_media_type(&ss_src->ss_components[i]) == AVMEDIA_TYPE_SUBTITLE))
-            indexes[count++] = i;
+            count = _index_add(indexes, count, ss_src->ss_num_components, i);
     }
 
     ss = calloc(1, (sizeof(tvh_ss_t) + (sizeof(tvh_ssc_t) * count)));

@@ -111,6 +111,33 @@ main(void)
     free(out);
   }
 
+  /* a sending and an inactive H.264 section (either order): both answered, the sending one ingested */
+  {
+    static const char *const v[2] = {
+      "m=video 9 UDP/TLS/RTP/SAVPF 97\r\na=mid:%d\r\na=sendonly\r\na=rtpmap:97 H264/90000\r\n",
+      "m=video 9 UDP/TLS/RTP/SAVPF 97\r\na=mid:%d\r\na=inactive\r\na=rtpmap:97 H264/90000\r\n" };
+    char err[160] = "", mid0[32], offer[512], s0[160], s1[160];
+    whip_stream_info_t info;
+    char *out;
+    int o;
+
+    for (o = 0; o < 2; o++) {
+      snprintf(s0, sizeof(s0), v[o], 0);
+      snprintf(s1, sizeof(s1), v[!o], 1);
+      snprintf(offer, sizeof(offer), "v=0\r\n%s%sm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:2\r\n"
+               "a=sendonly\r\na=rtpmap:111 opus/48000/2\r\n", s0, s1);
+      out = whip_sdp_filter(offer, &info, mid0, sizeof(mid0), err, sizeof(err));
+      CHECK(out != NULL);
+      if (out) {
+        CHECK(info.vcodec == WHIP_V_H264 && strcmp(info.vmid, o ? "1" : "0") == 0);
+        CHECK(info.acodec == WHIP_A_OPUS && strcmp(info.amid, "2") == 0);
+        CHECK(strstr(out, "a=mid:0\r\n") != NULL && strstr(out, "a=mid:1\r\n") != NULL);
+        CHECK(strstr(out, "a=inactive\r\n") != NULL);
+      }
+      free(out);
+    }
+  }
+
   /* static G.711 payload types without a=rtpmap; Opus still preferred when offered */
   {
     char err[160] = "", mid0[32];

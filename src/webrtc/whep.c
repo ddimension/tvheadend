@@ -1212,6 +1212,8 @@ typedef struct whep_sub {
   char                 su_chuuid[UUID_HEX_SIZE];
   char                 su_chname[128];
   char                 su_profile[48];
+  char                 su_want[48];        /* the profile asked for, su_fallback: replaced by the access rights */
+  int                  su_fallback;
   char                 su_prouuid[UUID_HEX_SIZE];  /* recording: the profile resolved at the start */
   int                  su_src_audio;
   int                  su_transcode;
@@ -3061,28 +3063,6 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
   return type;
 }
 
-/* the codecs of the audio streams of the source, SCT_MASK() bits (the service of whep_best_audio_type()) */
-static uint32_t
-whep_audio_types(channel_t *ch)
-{
-  idnode_list_mapping_t *ilm;
-  service_t *t;
-  elementary_stream_t *es;
-  uint32_t mask = 0;
-
-  LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
-    t = (service_t *)ilm->ilm_in1;
-    if (!t->s_enabled)
-      continue;
-    TAILQ_FOREACH(es, &t->s_components.set_all, es_link)
-      if (SCT_ISAUDIO(es->es_type) && !es->es_receiver_mix)
-        mask |= SCT_MASK(es->es_type);
-    if (mask)
-      break;
-  }
-  return mask;
-}
-
 /*
  * The audio stream to send: the best one by whep_audio_score() among the
  * streams of the (possibly transcoded) source. *kind: its format, -1 when
@@ -3155,6 +3135,20 @@ whep_xcode_audio_select(void *opaque, const streaming_start_t *ss)
     }
   }
   return best ? best->es_index : -1;
+}
+
+/*
+ * globalheaders thread (early start, after the transcoder): the best audio stream among those the
+ * offer carries (the preferred language first among them), the best one when none is
+ */
+static int
+whep_early_audio_select(void *opaque, const streaming_start_t *ss)
+{
+  const streaming_start_component_t *ssc;
+  int kind;
+
+  ssc = whep_audio_pick(opaque, ss, &kind);
+  return ssc ? ssc->es_index : whep_xcode_audio_select(opaque, ss);
 }
 
 /* the audio of the start event / the audio event as JSON */
@@ -3382,6 +3376,30 @@ whep_audio_selected(const streaming_start_component_t * const *sel,
     if (sel[i] == ssc)
       return 1;
   return 0;
+}
+
+/* an audio stream of the start message is in a codec of the offer */
+static int
+whep_audio_sendable(const whep_session_t *ws, const streaming_start_t *ss)
+{
+  const streaming_start_component_t *ssc;
+  int i;
+
+  for (i = 0; i < ss->ss_num_components; i++) {
+    ssc = &ss->ss_components[i];
+    if (!ssc->ssc_disabled && SCT_ISAUDIO(ssc->es_type) && !ssc->es_receiver_mix &&
+        whep_akind_for(ws, ssc->es_type) >= 0)
+      return 1;
+  }
+  return 0;
+}
+
+/* an access-rights fallback of profile want is refused (see whep_profile_allowed()) */
+static void
+whep_profile_refused(whep_session_t *ws, const char *have, const char *want, const char *what)
+{
+  tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
+          "which does not deliver the %s the client needs", ws->ws_id, have, want, what);
 }
 
 /*
@@ -3808,6 +3826,17 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
             ws->ws_id, streaming_component_type2txt(vtype), vname);
   else
     tvhwarn(LS_WEBRTC, "whep: session %s: source has no video", ws->ws_id);
+
+  if (ws->ws_cur && ws->ws_cur->su_fallback && ws->ws_have_audio_pt && asrc &&
+      !whep_audio_sendable(ws, ss)) {
+    /* see whep_profile_allowed() */
+    whep_profile_refused(ws, ws->ws_cur->su_profile, ws->ws_cur->su_want, "audio");
+    ws->ws_video.es_index = -1;
+    whep_dc_event_stop(ws, "error", "profile not allowed");
+    ws->ws_sub_failed = 1;   /* the housekeeping thread releases it */
+    whep_wakeup();
+    return;
+  }
 
   nact = whep_audio_assign(ws, ss, 1);
   whep_ts_assign(ws, ss);
@@ -5367,50 +5396,48 @@ whep_profile_out(profile_t *pro, const char *codec)
   return SCT_UNKNOWN;
 }
 
+/* a transcode profile without an audio codec ("Disabled") drops the audio */
+static int
+whep_profile_no_audio(profile_t *pro)
+{
+  return !strcmp(pro->pro_id.in_class->ic_class, "profile-transcode") &&
+         tvh_str_default(idnode_get_str(&pro->pro_id, "pro_acodec"), NULL) == NULL;
+}
+
 /*
  * The profile a channel subscription uses for pname (vtc: whep_pick_profile() wants the video
- * converted, transcode: the audio), NULL if it is not allowed; global_lock is held. An automatic
- * choice which the access rights replace by one that passes through a video the client cannot
- * decode is refused (a conversion for the bandwidth only may pass the video through), as is one
- * that converts the video to a codec other than that of the session, or one that delivers none
- * of the source audio streams (src_audios: their SCT_MASK() bits) in a codec of the offer when
- * the preferred one (src_audio) is not in it.
+ * converted), NULL if it is not allowed; global_lock is held. An automatic choice which the
+ * access rights replace by one that passes through a video the client cannot decode is refused
+ * (a conversion for the bandwidth only may pass the video through), as is one that converts the
+ * video to a codec other than that of the session, or one without audio for a source with audio.
+ * Which audio such a fallback delivers depends on the service the scheduler runs, the track
+ * limit of the profile and the stream selection: it is not predicted here, whep_start() checks
+ * the streams that actually arrive and fails the subscription the same way ("profile not
+ * allowed") when none of them is in a codec of the offer.
  */
 static profile_t *
-whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int transcode, int src_audio,
-                     uint32_t src_audios)
+whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_audio)
 {
   profile_t *want = whep_profile_lookup(pname), *pro;
-  int conv, t, ok;
+  int conv;
 
   /* an unknown profile name is an error (profile_find_by_list() would fall back to "htsp") */
   if (want == NULL)
     return NULL;
   pro = profile_find_by_list(ws->ws_access->aa_profiles, pname,
                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
-  if (pro && pro != want && vtc && !ws->ws_pick_explicit) {
+  if (pro == NULL || pro == want || ws->ws_pick_explicit)
+    return pro;
+  if (vtc) {
     conv = whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video);
     if (conv ? whep_profile_out(pro, "pro_vcodec") != ws->ws_pick_vcodec : ws->ws_pick_vneed) {
-      tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
-              "which does not deliver the video the client needs", ws->ws_id, profile_get_name(pro), pname);
+      whep_profile_refused(ws, profile_get_name(pro), pname, "video");
       return NULL;
     }
   }
-  if (pro && pro != want && transcode && !ws->ws_pick_explicit &&
-      src_audio != SCT_NONE && whep_akind_for(ws, src_audio) < 0) {
-    /* any audio stream of the source the profile passes through or converts into the offer */
-    src_audios |= SCT_MASK(src_audio);
-    for (t = 0, ok = 0; t <= SCT_LAST && !ok; t++) {
-      if (!(src_audios & SCT_MASK(t)))
-        continue;
-      conv = whep_profile_converts(pro, "pro_acodec", "src_acodec", t);
-      ok = whep_akind_for(ws, conv ? whep_profile_out(pro, "pro_acodec") : t) >= 0;
-    }
-    if (!ok) {
-      tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
-              "which does not deliver the audio the client needs", ws->ws_id, profile_get_name(pro), pname);
-      return NULL;
-    }
+  if (src_audio != SCT_NONE && ws->ws_have_audio_pt && whep_profile_no_audio(pro)) {
+    whep_profile_refused(ws, profile_get_name(pro), pname, "audio");
+    return NULL;
   }
   return pro;
 }
@@ -5435,7 +5462,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   profile_t *pro;
   whep_sub_t *su;
 
-  pro = whep_profile_allowed(ws, pname, vtc, transcode, src_audio, whep_audio_types(ch));
+  pro = whep_profile_allowed(ws, pname, vtc, src_audio);
   if (pro == NULL)
     return -1;
 
@@ -5447,6 +5474,8 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   idnode_uuid_as_str(&ch->ch_id, su->su_chuuid);
   strlcpy(su->su_chname, channel_get_name(ch, channel_blank_name), sizeof(su->su_chname));
   strlcpy(su->su_profile, profile_get_name(pro), sizeof(su->su_profile));   /* the one in use (ACL fallback) */
+  strlcpy(su->su_want, pname, sizeof(su->su_want));
+  su->su_fallback = !ws->ws_pick_explicit && strcmp(su->su_profile, su->su_want);
   su->su_src_audio = src_audio;
   su->su_transcode = transcode;
   su->su_vtc = vtc;
@@ -5507,7 +5536,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
     su->su_early = 1;
   }
   if (su->su_prch.prch_gh)
-    globalheaders_set_early_audio_select(su->su_prch.prch_gh, whep_xcode_audio_select, ws);
+    globalheaders_set_early_audio_select(su->su_prch.prch_gh, whep_early_audio_select, ws);
   su->su_sub = subscription_create_from_channel(&su->su_prch, NULL, weight, "WHEP",
                                                 SUBSCRIPTION_PACKET | SUBSCRIPTION_STREAMING,
                                                 ws->ws_peer, ws->ws_username, ws->ws_ua,
@@ -5561,20 +5590,6 @@ whep_rec_src_audio(const whep_session_t *ws, whep_rec_t *rec)
     }
   }
   return type;
-}
-
-/* the codecs of the audio streams of the recording, SCT_MASK() bits */
-static uint32_t
-whep_rec_audio_types(whep_rec_t *rec)
-{
-  const streaming_start_t *ss = whep_rec_ss(rec);
-  uint32_t mask = 0;
-  int i;
-
-  for (i = 0; i < ss->ss_num_components; i++)
-    if (SCT_ISAUDIO(ss->ss_components[i].es_type) && !ss->ss_components[i].es_receiver_mix)
-      mask |= SCT_MASK(ss->ss_components[i].es_type);
-  return mask;
 }
 
 /* ws_mutex held: the end of the recording for the client */
@@ -5696,7 +5711,7 @@ whep_rec_chain(whep_session_t *ws, whep_sub_t *su, int *error)
                                 whep_xcode_audio_select, ws);
 #endif
   if (su->su_prch.prch_gh)
-    globalheaders_set_early_audio_select(su->su_prch.prch_gh, whep_xcode_audio_select, ws);
+    globalheaders_set_early_audio_select(su->su_prch.prch_gh, whep_early_audio_select, ws);
   return 0;
 }
 
@@ -5750,7 +5765,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
           mode, vmode, pname);
   (void)ss;
   /* by the full name (an unknown one is an error, like for a channel), before the playing one is replaced */
-  pro = whep_profile_allowed(ws, pname, vtc, transcode, src_audio, whep_rec_audio_types(rec));
+  pro = whep_profile_allowed(ws, pname, vtc, src_audio);
   if (pro == NULL)
     return -1;
 
@@ -5764,6 +5779,8 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   strlcpy(su->su_chuuid, uuid, sizeof(su->su_chuuid));
   strlcpy(su->su_chname, title, sizeof(su->su_chname));
   strlcpy(su->su_profile, profile_get_name(pro), sizeof(su->su_profile));   /* the one in use (ACL fallback) */
+  strlcpy(su->su_want, pname, sizeof(su->su_want));
+  su->su_fallback = !ws->ws_pick_explicit && strcmp(su->su_profile, su->su_want);
   idnode_uuid_as_str(&pro->pro_id, su->su_prouuid);
   su->su_src_audio = src_audio;
   su->su_transcode = transcode;
@@ -7745,7 +7762,7 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
   /* a profile which cannot be used fails before the current channel is dropped */
-  if (whep_profile_allowed(ws, pname, vtc, transcode, src_audio, whep_audio_types(ch)) == NULL)
+  if (whep_profile_allowed(ws, pname, vtc, src_audio) == NULL)
     return -1;
 
   tvh_mutex_lock(&ws->ws_mutex);

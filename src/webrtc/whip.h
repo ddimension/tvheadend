@@ -52,6 +52,7 @@ typedef struct whip_stream_info {
   int acodec;                 /* WHIP_A_* */
   int arate;                  /* RTP clock rate of the audio (48000 Opus, 8000 G.711) */
   int achannels;
+  char vmid[32], amid[32];    /* MID of the ingested video/audio section, empty if it has none */
 } whip_stream_info_t;
 
 /*

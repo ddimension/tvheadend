@@ -129,6 +129,21 @@ whip_sec_sends(const whip_line_t *ln, int first, int last, int sdir)
   return send;
 }
 
+/* the a=mid of the section (lines first..last) into mid, empty if it has none (or a too long one) */
+static void
+whip_sec_mid(const whip_line_t *ln, int first, int last, char *mid, size_t size)
+{
+  int i;
+
+  mid[0] = '\0';
+  for (i = first + 1; i <= last; i++)
+    if (whip_line_is(&ln[i], "a=mid:") && ln[i].n - 6 < size) {
+      memcpy(mid, ln[i].p + 6, ln[i].n - 6);
+      mid[ln[i].n - 6] = '\0';
+      return;
+    }
+}
+
 /*
  * Reduces every audio/video section to one payload type. Returns the new SDP
  * (malloc'd) or NULL with the reason in err.
@@ -243,12 +258,18 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
         secs[j].map = NULL;
       }
     }
-    /* a section without media from the publisher (inactive, recvonly) is answered but not ingested */
+    /*
+     * a section without media from the publisher (inactive, recvonly) is answered but not ingested,
+     * as are further sending ones of the kind: the first one is, by its MID (whip_cb_track())
+     */
     if (best >= 0 && whip_sec_sends(ln, secs[j].first, secs[j].last, sdir)) {
-      if (secs[j].kind == 1)
+      if (secs[j].kind == 1 && info->vcodec == WHIP_V_NONE) {
         info->vcodec = bestcodec;
-      else
+        whip_sec_mid(ln, secs[j].first, secs[j].last, info->vmid, sizeof(info->vmid));
+      } else if (secs[j].kind == 2 && info->acodec == WHIP_A_NONE) {
         info->acodec = bestcodec;
+        whip_sec_mid(ln, secs[j].first, secs[j].last, info->amid, sizeof(info->amid));
+      }
     }
     if (best < 0) {
       snprintf(err, errsize, "no supported %s codec (H.264/H.265 and Opus/PCMU/PCMA are)",
