@@ -6426,7 +6426,7 @@ whep_reneg_due(const whep_session_t *ws)
 
 /* HTTP --------------------------------------------------------------- */
 
-/* link: the value of a Link header (RFC 9725 4.6, ICE servers), NULL none */
+/* link: the value of a Link header (draft-ietf-wish-whep, ICE servers), NULL none */
 static void
 whep_reply_link(http_connection_t *hc, int rc, const char *content,
                 const char *location, const char *link)
@@ -6457,7 +6457,7 @@ whep_reply(http_connection_t *hc, int rc, const char *content,
 }
 
 /*
- * OPTIONS on the WHEP endpoints (RFC 9725 4.6): the ICE servers of the configuration with
+ * OPTIONS on the WHEP endpoints (draft-ietf-wish-whep): the ICE servers of the configuration with
  * credentials for this client, only for clients which are allowed to stream.
  */
 int

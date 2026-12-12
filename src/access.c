@@ -1122,7 +1122,7 @@ access_get_by_auth(struct sockaddr_storage *src, const char *id)
   if (!pw)
     return NULL;
   a = access_get(src, pw->pw_username, access_get_by_auth_verify, NULL);
-  a->aa_rights &= ACCESS_ADVANCED_STREAMING|ACCESS_STREAMING;
+  a->aa_rights &= ACCESS_ADVANCED_STREAMING|ACCESS_STREAMING|ACCESS_WHIP_PUBLISH;
   tvh_str_set(&a->aa_auth, id);
   return a;
 }
@@ -1327,6 +1327,8 @@ access_entry_update_rights(access_entry_t *ae)
     r |= ACCESS_HTSP_ANONYMIZE;
   if (ae->ae_admin)
     r |= ACCESS_ADMIN;
+  if (ae->ae_whip_publish)
+    r |= ACCESS_WHIP_PUBLISH;
   ae->ae_rights = r;
 }
 
@@ -2164,6 +2166,15 @@ const idclass_t access_entry_class = {
       .off      = offsetof(access_entry_t, ae_admin),
     },
     {
+      .type     = PT_BOOL,
+      .id       = "whip_publish",
+      .name     = N_("WHIP publish"),
+      .desc     = N_("Allow/Disallow publishing WebRTC streams to the "
+                     "WHIP endpoint (/whip/<name>) with this account or "
+                     "its bearer token."),
+      .off      = offsetof(access_entry_t, ae_whip_publish),
+    },
+    {
       .type     = PT_INT,
       .id       = "conn_limit_type",
       .name     = N_("Connection limit type"),
@@ -2808,6 +2819,7 @@ access_init(int createdefault, int noacl)
     ae->ae_all_rw_dvr     = 1;
     ae->ae_failed_dvr     = 1;
     ae->ae_admin          = 1;
+    ae->ae_whip_publish   = 1;
     access_entry_update_rights(ae);
 
     idnode_changed(&ae->ae_id);

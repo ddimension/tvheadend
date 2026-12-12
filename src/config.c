@@ -2806,7 +2806,7 @@ const idclass_t config_class = {
       .desc   = N_("STUN servers for WebRTC/WHEP, one URL per line: "
                    "'stun:host[:port]'. They are used by the server and sent "
                    "to the clients in 'Link: <...>; rel=\"ice-server\"' headers "
-                   "of the WHEP responses (RFC 9725 4.6)."),
+                   "of the WHEP responses (draft-ietf-wish-whep)."),
       .off    = offsetof(config_t, webrtc_stun_servers),
       .opts   = PO_MULTILINE,
       .group  = 5

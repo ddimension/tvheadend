@@ -1,0 +1,74 @@
+/*
+ *  tvheadend, WHIP (WebRTC-HTTP Ingestion Protocol, RFC 9725) server
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef WHIP_H_
+#define WHIP_H_
+
+#include <stdint.h>
+#include <stddef.h>
+
+struct http_connection;
+
+/* Registers POST /whip/<name>, PATCH/DELETE /whip/<name>/<id> */
+void whip_init(void);
+
+/* Tears down all publishers; must not be called with global_lock held */
+void whip_done(void);
+
+/* OPTIONS on /whip/...: the ICE servers as Link headers (RFC 9725) */
+int whip_http_options(struct http_connection *hc);
+
+/* ------------------------------------------------------------------ */
+/* consumer side: the IPTV input "whip://<name>"                      */
+
+#define WHIP_V_NONE   0
+#define WHIP_V_H264   1
+#define WHIP_V_H265   2
+
+#define WHIP_A_NONE   0
+#define WHIP_A_OPUS   1
+#define WHIP_A_PCMU   2
+#define WHIP_A_PCMA   3
+
+typedef struct whip_stream_info {
+  int vcodec;                 /* WHIP_V_* */
+  int acodec;                 /* WHIP_A_* */
+  int arate;                  /* RTP clock rate of the audio (48000 Opus, 8000 G.711) */
+  int achannels;
+} whip_stream_info_t;
+
+/*
+ * Callbacks of the consumer. They are called from libdatachannel threads, one at a
+ * time per name, and never with global_lock held; they must not take global_lock.
+ * pts is in microseconds on a clock common to video and audio (monotonic, starts
+ * somewhere near 0 for each publisher). Video is Annex B (start code separated NAL
+ * units of one access unit), audio is one RTP payload (Opus packet / G.711 samples).
+ * A video frame is only delivered from the first key frame on.
+ */
+typedef struct whip_sink_ops {
+  int  (*start)(void *opaque, const whip_stream_info_t *info);  /* 0 ok */
+  void (*video)(void *opaque, const uint8_t *data, size_t len, int64_t pts, int key);
+  void (*audio)(void *opaque, const uint8_t *data, size_t len, int64_t pts);
+  void (*stop) (void *opaque);
+} whip_sink_ops_t;
+
+/* -1: the name already has a consumer */
+int  whip_sink_attach(const char *name, const whip_sink_ops_t *ops, void *opaque);
+/* blocks until running callbacks have returned */
+void whip_sink_detach(const char *name, void *opaque);
+
+#endif /* WHIP_H_ */
