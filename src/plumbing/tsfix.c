@@ -713,6 +713,27 @@ tsfix_disc_first_joins(tsfix_t *tf, tfstream_t *tfs, int64_t dts)
   return d_adj < d_raw || d_adj <= TSFIX_DISC_FWD;
 }
 
+/* Whether the input DTS dts lands closer to the corrected streams (moved on
+ * by their elapsed time) with the shared correction than with its own:
+ * that tells a splice hidden by a packet gap from a late packet. */
+static int
+tsfix_disc_shared_nearer(tsfix_t *tf, tfstream_t *tfs, int64_t dts)
+{
+  tfstream_t *tfs2;
+  int64_t own = tsfix_adj(dts, tfs->tfs_disc_adj);
+  int64_t shr = tsfix_adj(dts, tf->tf_disc_adj), pos;
+  int64_t d_own = INT64_MAX, d_shr = INT64_MAX;
+
+  LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
+    if (tfs2 != tfs && (tfs2->tfs_video || tfs2->tfs_audio) &&
+        tfs2->tfs_disc_last != PTS_UNSET && tfs2->tfs_disc_adj == tf->tf_disc_adj) {
+      pos = tfs2->tfs_disc_last + (mclk() - tfs2->tfs_last_in_time) * 9 / 100;
+      d_own = MIN(d_own, llabs(tsfix_ts_fold(own - pos)));
+      d_shr = MIN(d_shr, llabs(tsfix_ts_fold(shr - pos)));
+    }
+  return d_shr < d_own;
+}
+
 static int
 tsfix_disc_jump(int64_t step, int64_t elapsed)
 {
@@ -731,9 +752,10 @@ tsfix_disc_correct(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int64_t dts,
 
   alt = tsfix_ts_fold(tsfix_adj(dts, tf->tf_disc_adj) - tfs->tfs_disc_last);
   /* without a jump of its own only when the shared correction fits the
-   * elapsed time better (a packet gap hid the jump) */
+   * elapsed time and the other streams better (a packet gap hid the jump) */
   if (shared &&
-      (jump || (alt >= 0 && llabs(alt - elapsed) < llabs(step - elapsed))) &&
+      (jump || (alt >= 0 && llabs(alt - elapsed) < llabs(step - elapsed) &&
+                tsfix_disc_shared_nearer(tf, tfs, dts))) &&
       alt > -TSFIX_DISC_JOIN && alt - elapsed < TSFIX_DISC_JOIN) {
     /* keep the shared correction, drop the overlap (video up to the next I frame) */
     if (commit) {
@@ -788,7 +810,9 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     elapsed = (now - tfs->tfs_last_in_time) * 9 / 100; /* us -> 90 kHz */
     if (tfs->tfs_disc_first && now - tf->tf_disc_time >= TSFIX_DISC_WINDOW)
       tfs->tfs_disc_first = 0;
-    shared = tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
+    /* a stream on its own clock does not take the shared correction */
+    shared = !tfs->tfs_own_clock &&
+             tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
              tfs->tfs_disc_adj != tf->tf_disc_adj;
     /* a step back, beyond the elapsed time or (with a shared correction)
      * far behind it waits for the next packet: a packet gap can hide the
