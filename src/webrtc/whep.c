@@ -5959,13 +5959,14 @@ whep_rec_chain(whep_session_t *ws, whep_sub_t *su, int *error)
     return -1;
   profile_chain_init(&su->su_prch, pro, su->su_rec, 1);
   su->su_prch.prch_exclusive = 1;
-  su->su_prch_open = 1;
   if (profile_chain_work(&su->su_prch, whep_rec_sink(su->su_rec), 0)) {
     tvherror(LS_WEBRTC, "whep: unable to create profile chain '%s'", profile_get_name(pro));
     profile_chain_close(&su->su_prch);
-    su->su_prch_open = 0;
     return -2;
   }
+  tvh_mutex_lock(&ws->ws_mutex);   /* whep_bwe_tick() reads the chain without global_lock */
+  su->su_prch_open = 1;
+  tvh_mutex_unlock(&ws->ws_mutex);
 #if ENABLE_LIBAV
   if (su->su_prch.prch_sharer && su->su_prch.prch_sharer->prsh_transcoder)
     transcoder_set_audio_select(su->su_prch.prch_sharer->prsh_transcoder,
@@ -5985,8 +5986,10 @@ whep_rec_ev_rebuild(void *opaque)
   profile_t *pro = profile_find_by_uuid(su->su_prouuid);
   int vout, aout;
 
-  profile_chain_close(&su->su_prch);
+  tvh_mutex_lock(&ws->ws_mutex);   /* see whep_bwe_tick() */
   su->su_prch_open = 0;
+  tvh_mutex_unlock(&ws->ws_mutex);
+  profile_chain_close(&su->su_prch);
   /* the profile now produces other codecs: the session keeps its tracks (the start of the new
      chain is not delivered), so the seek fails */
   if (pro) {
@@ -6430,6 +6433,10 @@ whep_cb_rtcp(int tr, const char *msg, int size, void *ptr)
 
     if (off + len > size)
       break;
+    /* PLI (PSFB FMT 1), FIR (PSFB FMT 4, RFC 2032 PT 196): a keyframe is wanted */
+    if ((p[off] >> 6) == 2 && (p[off + 1] == 196 ||
+        (p[off + 1] == 206 && ((p[off] & 0x1f) == 1 || (p[off] & 0x1f) == 4))))
+      __atomic_store_n(&ws->ws_idr_need_key, 1, __ATOMIC_RELAXED);
     if ((p[off] >> 6) == 2 && p[off + 1] == 205 && (p[off] & 0x1f) == 15 && ws->ws_twcc_tr >= 0) {
       tvh_mutex_lock(&ws->ws_bwe_mutex);
       whep_bwe_twcc(&ws->ws_bwe, now, p + off, len, whep_bwe_sent, ws);
@@ -6819,7 +6826,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
             ws->ws_bwe_reinits++;
             whep_bwe_resub(ws, now, "VAAPI encoder size up");
           } else if (qp != ws->ws_bwe_qp) {
-            if (ws->ws_bwe_roi && ws->ws_cur->su_prch.prch_sharer &&
+            if (ws->ws_bwe_roi && ws->ws_cur->su_prch_open && ws->ws_cur->su_prch.prch_sharer &&
                 transcoder_set_qp(ws->ws_cur->su_prch.prch_sharer->prsh_transcoder, qp)) {
               tvhdebug(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: target %d, encoded %d kbit/s: QP %d -> %d",
                        ws->ws_id, est / 1000, desired, m, ws->ws_bwe_qp, qp);
@@ -7014,16 +7021,6 @@ whep_random32(void)
   return r;
 }
 
-/* libdatachannel thread: only sets a flag */
-static void
-whep_cb_pli(int tr, void *ptr)
-{
-  whep_session_t *ws = ptr;
-
-  (void)tr;
-  __atomic_store_n(&ws->ws_idr_need_key, 1, __ATOMIC_RELAXED);
-}
-
 static void whep_cb_rtcp(int tr, const char *msg, int size, void *ptr);
 
 /*
@@ -7063,10 +7060,11 @@ whep_video_handlers(whep_session_t *ws, whep_track_t *t, int vcodec, int seq)
     r = rtcChainRtcpNackResponder(t->tr, RTC_DEFAULT_MAX_STORED_PACKET_COUNT);
   if (r == 0) {
     rtcSetUserPointer(t->tr, ws);
-    r = rtcChainPliHandler(t->tr, whep_cb_pli);
+    /* RTCP feedback of the receiver (PLI/FIR, transport-wide feedback, REMB) is parsed in
+       whep_cb_rtcp(): rtcDeleteTrack() waits for a message callback, not for a chained
+       media handler such as the PLI handler */
+    r = rtcSetMessageCallback(t->tr, whep_cb_rtcp);
     if (r == 0) {
-      /* RTCP feedback of the receiver we do not chain a handler for: transport-wide feedback, REMB */
-      rtcSetMessageCallback(t->tr, whep_cb_rtcp);
       if (t->twcc_id > 0 && rtcSetTrackTwcc(t->tr, t->twcc_id) == 0) {
         ws->ws_twcc_tr = t->tr;
         ws->ws_bwe_on = config.webrtc_bwe_mode > 0;
