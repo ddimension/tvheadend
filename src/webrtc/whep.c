@@ -476,7 +476,8 @@ whep_choose(const whep_offer_t *o, int src_video,
   memset(mp2t, 0, sizeof(*mp2t));
   for (i = 0; i < o->nmedia; i++) {
     const whep_media_t *m = &o->media[i];
-    if (m->port == 0 || m->mid[0] == '\0')
+    /* an m-line the client does not receive on (sendonly, inactive) gets no track */
+    if (m->port == 0 || m->mid[0] == '\0' || m->dir == 1 || m->dir == 3)
       continue;
     if (strcmp(m->kind, "video") == 0 || strcmp(m->kind, "application") == 0) {
       /*
@@ -8043,6 +8044,40 @@ whep_switch_hard(whep_session_t *ws, int sw)
   }
 }
 
+/* ws_mutex held: a bandwidth change is dropped, the subscription su stays and so do its modes */
+static void
+whep_bwe_keep_locked(whep_session_t *ws, const whep_sub_t *su)
+{
+  ws->ws_bwe_tc = su->su_bwe_tc;
+  ws->ws_bwe_atc = su->su_bwe_atc;
+  ws->ws_bwe_vkbps = su->su_bwe_vkbps;
+  ws->ws_bwe_qp = su->su_bwe_qp;
+  ws->ws_bwe_h = su->su_bwe_h;
+}
+
+/*
+ * global_lock held: a bandwidth replacement which did not start. Paused or away from live the
+ * active subscription stays (the old way would resume at live), the controller may ask again
+ * back at live. 1 if it stays.
+ */
+static int
+whep_bwe_keep(whep_session_t *ws, int sw)
+{
+  int away;
+
+  if (sw)
+    return 0;
+  tvh_mutex_lock(&ws->ws_mutex);
+  away = ws->ws_cur && whep_ts_away(ws);
+  if (away)
+    whep_bwe_keep_locked(ws, ws->ws_cur);
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (away)
+    tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth change dropped: the viewer left live playback",
+            ws->ws_id);
+  return away;
+}
+
 /* global_lock held: start the new subscription. Returns 0 if it runs, -1: do it the old way */
 static int
 whep_next_start(whep_session_t *ws, int sw)
@@ -8102,14 +8137,8 @@ whep_next_finish(whep_session_t *ws)
   old = ws->ws_cur;
   /* bandwidth: paused or moved away from live since the start, a takeover would resume at live */
   away = !sw && next && old && whep_ts_away(ws);
-  if (away) {
-    /* the old subscription stays: so do its modes, the controller may ask again back at live */
-    ws->ws_bwe_tc = old->su_bwe_tc;
-    ws->ws_bwe_atc = old->su_bwe_atc;
-    ws->ws_bwe_vkbps = old->su_bwe_vkbps;
-    ws->ws_bwe_qp = old->su_bwe_qp;
-    ws->ws_bwe_h = old->su_bwe_h;
-  }
+  if (away)
+    whep_bwe_keep_locked(ws, old);  /* the controller may ask again back at live */
   if (next == NULL || ws->ws_closing || old == NULL || away) {
     tvh_mutex_unlock(&ws->ws_mutex);
     if (away)
@@ -8141,7 +8170,7 @@ whep_next_finish(whep_session_t *ws)
   if (next->su_redo) {
     /* B frames found in the passthrough video: the profile is chosen again (now with the transcoder) */
     whep_next_drop(ws);
-    if (whep_next_start(ws, sw) == 0)
+    if (whep_next_start(ws, sw) == 0 || whep_bwe_keep(ws, sw))
       return;
     whep_switch_hard(ws, sw);
     return;
@@ -8192,7 +8221,7 @@ whep_ctl_run(whep_session_t *ws)
     bw = 0;
   if ((sw || bw) && !failed) {
     tvh_mutex_lock(&global_lock);
-    if (whep_next_start(ws, sw))
+    if (whep_next_start(ws, sw) && !whep_bwe_keep(ws, sw))
       whep_switch_hard(ws, sw);
     tvh_mutex_unlock(&global_lock);
   }

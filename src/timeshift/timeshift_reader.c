@@ -747,6 +747,24 @@ void *timeshift_reader ( void *p )
                   sm = NULL;
                 }
 
+                /* Nothing left to play (a full buffer was dropped): straight to live,
+                   the end of buffer path below needs a file to read */
+                if (!seek->file) {
+                  tvhdebug(LS_TIMESHIFT, "ts %d nothing buffered, revert to live mode", ts->id);
+                  ts->state = TS_LIVE;
+                  cur_speed = 100;
+                  skip->type = SMT_SKIP_ABS_TIME;
+                  skip->time = ts_rescale_inv(ts->buf_time, 1000000);
+                  timeshift_fill_status(ts, &skip->timeshift, ts->buf_time);
+                  streaming_target_deliver2(ts->output, ctrl);
+                  ctrl = streaming_msg_create_code(SMT_SPEED, cur_speed);
+                  streaming_target_deliver2(ts->output, ctrl);
+                  ctrl = NULL;
+                  skip = NULL;
+                  mono_last_status = mono_now;
+                  break;
+                }
+
                 /* Find end */
                 skip_time = 0x7fffffffffffffffLL;
                 // TODO: change this sometime!
@@ -828,8 +846,8 @@ void *timeshift_reader ( void *p )
               break;
           }
 
-          /* Error */
-          if (!skip) {
+          /* Error (unless answered already) */
+          if (!skip && ctrl) {
             ((streaming_skip_t*)ctrl->sm_data)->type = SMT_SKIP_ERROR;
             streaming_target_deliver2(ts->output, ctrl);
             ctrl = NULL;

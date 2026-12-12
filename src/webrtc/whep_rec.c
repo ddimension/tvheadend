@@ -73,6 +73,7 @@
 
 typedef struct rec_idx {
   int64_t off;          /* byte offset to start reading at (PCR packet before the keyframe) */
+  int64_t koff;         /* byte offset of the keyframe (its PES start) */
   int64_t t_ms;         /* time of the keyframe */
   int64_t pts;          /* PTS of the keyframe (33 bit, raw) */
 } rec_idx_t;
@@ -484,7 +485,7 @@ typedef struct rec_scan {
 } rec_scan_t;
 
 static void
-rec_idx_add(whep_rec_t *r, int64_t off, int64_t t_ms, int64_t pts)
+rec_idx_add(whep_rec_t *r, int64_t off, int64_t koff, int64_t t_ms, int64_t pts)
 {
   rec_idx_t *ni;
 
@@ -503,6 +504,7 @@ rec_idx_add(whep_rec_t *r, int64_t off, int64_t t_ms, int64_t pts)
   if (r->r_nidx && t_ms < r->r_idx[r->r_nidx - 1].t_ms)
     t_ms = r->r_idx[r->r_nidx - 1].t_ms;
   r->r_idx[r->r_nidx].off = off;
+  r->r_idx[r->r_nidx].koff = koff;
   r->r_idx[r->r_nidx].t_ms = t_ms;
   r->r_idx[r->r_nidx].pts = pts;
   r->r_nidx++;
@@ -567,7 +569,7 @@ rec_scan_packets(whep_rec_t *r, rec_scan_t *s, const uint8_t *buf, size_t n, int
                       s->pcr_off : off;
           /* audio only: one entry per second is enough */
           if (r->r_idx_video || r->r_nidx == 0 || t_ms - r->r_idx[r->r_nidx - 1].t_ms >= 1000)
-            rec_idx_add(r, o, t_ms, pts);
+            rec_idx_add(r, o, off, t_ms, pts);
         }
         tvh_mutex_lock(&r->r_mutex);
         if (t_ms + 40 > r->r_end_ms)
@@ -1044,6 +1046,7 @@ rec_locate_in(whep_rec_t *r, int fd, int k, int64_t t_ms, rec_idx_t *e)
       if (pcr_off >= 0 && off - pcr_off < 4 * 1024 * 1024 &&
           (r->r_idx_video ? (rai || (data && rec_is_key(r->r_vtype, data, dlen))) : 1)) {
         e->off = pcr_off;
+        e->koff = off;
         e->t_ms = t;
         e->pts = pts;
         found = 1;
@@ -1555,8 +1558,10 @@ rec_trick_frame(whep_rec_t *r, int fd, const rec_idx_t *e)
         continue;
       if (pid != r->r_vpid && pid != r->r_pcr_pid)
         continue;
-      if (pid == r->r_vpid && (tsb[1] & 0x40) && ++npusi > 3)
-        done = 1;   /* the pictures before the third one: the globalheaders need a time span to start */
+      /* counted from the keyframe (the PCR before it is pre-roll): the keyframe and the two
+         pictures after it, the globalheaders need a time span to start */
+      if (pid == r->r_vpid && (tsb[1] & 0x40) && pos + i >= e->koff && ++npusi > 3)
+        done = 1;
       if (!done) {
         if (on + 188 > osz) {
           uint8_t *nout;
