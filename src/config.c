@@ -26,6 +26,7 @@
 #include "tvheadend.h"
 #include "settings.h"
 #include "config.h"
+#include "tcp_tls.h"
 #include "uuid.h"
 #include "access.h"
 #include "htsbuf.h"
@@ -1998,6 +1999,8 @@ void config_done ( void )
   free(config.chicon_path);
   free(config.picon_path);
   free(config.cors_origin);
+  free(config.tls_cert_file);
+  free(config.tls_key_file);
   free(config.date_mask);
   free(config.hdhomerun_ip);
   free(config.local_ip);
@@ -2018,7 +2021,43 @@ config_class_save(idnode_t *self, char *filename, size_t fsize)
 #endif
   if (filename)
     snprintf(filename, fsize, "config");
+  tls_reload(0);   /* reloads only when the paths or the files changed */
   return c;
+}
+
+static const void *
+config_class_tls_status_get ( void *o )
+{
+  snprintf(prop_sbuf, PROP_SBUF_LEN, "%s", tls_info_status());
+  return &prop_sbuf_ptr;
+}
+
+static const void *
+config_class_tls_subject_get ( void *o )
+{
+  snprintf(prop_sbuf, PROP_SBUF_LEN, "%s", tls_info_subject());
+  return &prop_sbuf_ptr;
+}
+
+static const void *
+config_class_tls_issuer_get ( void *o )
+{
+  snprintf(prop_sbuf, PROP_SBUF_LEN, "%s", tls_info_issuer());
+  return &prop_sbuf_ptr;
+}
+
+static const void *
+config_class_tls_notafter_get ( void *o )
+{
+  snprintf(prop_sbuf, PROP_SBUF_LEN, "%s", tls_info_notafter());
+  return &prop_sbuf_ptr;
+}
+
+static const void *
+config_class_tls_sans_get ( void *o )
+{
+  snprintf(prop_sbuf, PROP_SBUF_LEN, "%s", tls_info_sans());
+  return &prop_sbuf_ptr;
 }
 
 static int
@@ -2310,6 +2349,10 @@ const idclass_t config_class = {
       {
          .name   = N_("Miscellaneous Settings"),
          .number = 8,
+      },
+      {
+         .name   = N_("TLS (HTTPS / HTSP over TLS)"),
+         .number = 9,
       },
       {}
   },
@@ -2680,6 +2723,120 @@ const idclass_t config_class = {
       .off    = offsetof(config_t, cors_origin),
       .opts   = PO_EXPERT,
       .group  = 5
+    },
+    {
+      .type   = PT_STR,
+      .id     = "tls_cert_file",
+      .name   = N_("TLS certificate file"),
+      .desc   = N_("Path to the PEM encoded server certificate. Intermediate "
+                   "certificates may follow the server certificate in the "
+                   "same file (full chain). The file is read again "
+                   "automatically when it changes (for example after a "
+                   "Let's Encrypt renewal); no restart is needed."),
+      .off    = offsetof(config_t, tls_cert_file),
+      .opts   = PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_STR,
+      .id     = "tls_key_file",
+      .name   = N_("TLS private key file"),
+      .desc   = N_("Path to the PEM encoded private key. Leave empty if the "
+                   "key is contained in the certificate file. The file "
+                   "must be readable by the user Tvheadend runs as."),
+      .off    = offsetof(config_t, tls_key_file),
+      .opts   = PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_INT,
+      .id     = "https_port",
+      .name   = N_("HTTPS port"),
+      .desc   = N_("TCP port for the web interface, API and streaming "
+                   "over TLS. 0 disables HTTPS. A change takes effect "
+                   "after a restart. The --https_port command line "
+                   "option overrides this value."),
+      .off    = offsetof(config_t, https_port),
+      .opts   = PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_INT,
+      .id     = "htsps_port",
+      .name   = N_("HTSP over TLS port"),
+      .desc   = N_("TCP port for HTSP over TLS. 0 disables it. A change "
+                   "takes effect after a restart. The --htsps_port "
+                   "command line option overrides this value."),
+      .off    = offsetof(config_t, htsps_port),
+      .opts   = PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "tls_only",
+      .name   = N_("TLS only"),
+      .desc   = N_("Do not open the plain HTTP and HTSP ports at all; "
+                   "only the TLS ports are served. Takes effect after a "
+                   "restart. Ignored (plain ports stay open) when no "
+                   "certificate could be loaded."),
+      .off    = offsetof(config_t, tls_only),
+      .opts   = PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "tls_hsts",
+      .name   = N_("Send HSTS header"),
+      .desc   = N_("Send the Strict-Transport-Security header "
+                   "(max-age one year) on HTTPS responses."),
+      .off    = offsetof(config_t, tls_hsts),
+      .opts   = PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_STR,
+      .id     = "tls_status",
+      .name   = N_("Certificate status"),
+      .desc   = N_("Information about the currently loaded certificate."),
+      .get    = config_class_tls_status_get,
+      .opts   = PO_RDONLY | PO_NOSAVE | PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_STR,
+      .id     = "tls_subject",
+      .name   = N_("Certificate subject"),
+      .desc   = N_("Information about the currently loaded certificate."),
+      .get    = config_class_tls_subject_get,
+      .opts   = PO_RDONLY | PO_NOSAVE | PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_STR,
+      .id     = "tls_issuer",
+      .name   = N_("Certificate issuer"),
+      .desc   = N_("Information about the currently loaded certificate."),
+      .get    = config_class_tls_issuer_get,
+      .opts   = PO_RDONLY | PO_NOSAVE | PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_STR,
+      .id     = "tls_notafter",
+      .name   = N_("Certificate expires"),
+      .desc   = N_("Information about the currently loaded certificate."),
+      .get    = config_class_tls_notafter_get,
+      .opts   = PO_RDONLY | PO_NOSAVE | PO_ADVANCED,
+      .group  = 9
+    },
+    {
+      .type   = PT_STR,
+      .id     = "tls_sans",
+      .name   = N_("Certificate names (SAN)"),
+      .desc   = N_("Information about the currently loaded certificate."),
+      .get    = config_class_tls_sans_get,
+      .opts   = PO_RDONLY | PO_NOSAVE | PO_ADVANCED,
+      .group  = 9
     },
 #if ENABLE_HDHOMERUN_CLIENT
     {
