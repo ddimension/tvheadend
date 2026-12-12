@@ -168,6 +168,16 @@ upnp_iface_select(int fd, upnp_iface_t *ifc)
 }
 
 /*
+ * Back to the default route for multicast datagrams.
+ */
+static void
+upnp_iface_reset(int fd)
+{
+  struct in_addr a = { INADDR_ANY };
+  setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &a, sizeof(a));
+}
+
+/*
  * Send one queued datagram. Multicast datagrams go out on every
  * configured interface; everything else is left to the routing table.
  */
@@ -259,14 +269,13 @@ upnp_dump_data( upnp_data_t *data )
 }
 
 /*
- * Build the interface list: --upnp_iface wins over the configuration
- * (upnp_lock held).
+ * Build the interface list from src, a private copy of the
+ * configuration or --upnp_iface string (upnp_lock held).
  */
 static void
-upnp_ifaces_load(void)
+upnp_ifaces_load(const char *src)
 {
   char *s, *tok, *saveptr;
-  const char *src = upnp_cli_ifaces ? upnp_cli_ifaces : config.upnp_interfaces;
 
   while (upnp_ifaces_num > 0)
     free(upnp_ifaces[--upnp_ifaces_num].name);
@@ -286,10 +295,17 @@ static int
 upnp_open_multicast(udp_connection_t **mc)
 {
   udp_connection_t *multicast;
+  char *src;
   int r, i;
 
+  /* the configuration string is replaced under global_lock */
+  tvh_mutex_lock(&global_lock);
+  src = upnp_cli_ifaces ? upnp_cli_ifaces : config.upnp_interfaces;
+  src = src ? tvh_strdup(src) : NULL;
+  tvh_mutex_unlock(&global_lock);
   tvh_mutex_lock(&upnp_lock);
-  upnp_ifaces_load();
+  upnp_ifaces_load(src);
+  free(src);
   if (upnp_ifaces_num > 0) {
     r = socket(AF_INET, SOCK_DGRAM, 0);
     upnp_ifaces_resolve(r);
@@ -415,6 +431,8 @@ upnp_thread( void *aux )
       multicast = NULL;
       if (upnp_open_multicast(&multicast))
         goto error;
+      if (upnp_ifaces_num == 0)
+        upnp_iface_reset(unicast->fd);
       tvhpoll_event(ev+0, multicast->fd, TVHPOLL_IN, multicast);
       tvhpoll_add(poll, ev, 1);
       continue;

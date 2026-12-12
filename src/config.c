@@ -3195,6 +3195,7 @@ const idclass_t config_class = {
       .opts   = PO_EXPERT,
       .group  = 6,
     },
+#endif
 #if ENABLE_UPNP
     {
       .type   = PT_STR,
@@ -3223,6 +3224,7 @@ const idclass_t config_class = {
       .group  = 6,
     },
 #endif
+#if ENABLE_HDHOMERUN_SERVER
     {
       .type   = PT_STR,
       .id     = "hdhomerun_server_model_name",
