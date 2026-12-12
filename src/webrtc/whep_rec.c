@@ -2485,7 +2485,8 @@ trick_wait:
         continue;
       }
     }
-    if (at_eof && !eof_sent && TAILQ_EMPTY(&r->r_q) && r->r_scan_done &&
+    /* without a keyframe (the file ends in the parser with the one sought to) nothing in the queue plays */
+    if (at_eof && !eof_sent && (TAILQ_EMPTY(&r->r_q) || !r->r_have_key) && r->r_scan_done &&
         (drain_until == 0 || r->r_drained || now >= drain_until)) {
       int64_t pos = r->r_pos_ms;
 

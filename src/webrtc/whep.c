@@ -1436,6 +1436,7 @@ typedef struct whep_session {
   char                 ws_alang[4];       /* preferred audio language ("" none) */
   int                  ws_aindex;         /* audio stream chosen by the client for this source, -1 none */
   int                  ws_apid;           /* its PID (another service of the channel has its own indices) */
+  char                 ws_aclang[4];      /* its language (PIDs are local to a mux) */
   char                 ws_pbuf[64];       /* name of a stream profile (whep_pick_profile) */
   char                *ws_tune_pro;       /* profile of the client's last channel tune, NULL automatic; global_lock */
   int                  ws_tune_ts;        /* its timeshift: 1 on, -1 off, 0 the session option; global_lock */
@@ -3072,11 +3073,11 @@ whep_aindex_for(const whep_session_t *ws, const char *uuid)
   return ws->ws_cur && !strcmp(ws->ws_chuuid, uuid) ? ws->ws_aindex : -1;
 }
 
-/* aindex when the stream with that index has the PID of the chosen one, else -1 */
+/* aindex when the stream has the PID and language of the chosen one, else -1 */
 static int
-whep_achosen(const whep_session_t *ws, int aindex, int pid)
+whep_achosen(const whep_session_t *ws, int aindex, int pid, const char *lang)
 {
-  return pid == ws->ws_apid ? aindex : -1;
+  return pid == ws->ws_apid && !strcmp(lang, ws->ws_aclang) ? aindex : -1;
 }
 
 /*
@@ -3123,7 +3124,7 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
     TAILQ_FOREACH(es, &t->s_components.set_all, es_link)
       if (SCT_ISAUDIO(es->es_type) && !es->es_receiver_mix) {
         sc = whep_audio_score(ws, es->es_type, es->es_lang, es->es_audio_type,
-                              es->es_channels, es->es_index, whep_achosen(ws, aindex, es->es_pid));
+                              es->es_channels, es->es_index, whep_achosen(ws, aindex, es->es_pid, es->es_lang));
         if (sc > bsc) {
           bsc = sc;
           type = es->es_type;
@@ -3198,7 +3199,7 @@ whep_audio_pick2(const whep_session_t *ws, const streaming_start_t *ss, int *kin
       continue;
     k = whep_akind_for(ws, ssc->es_type);
     score = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
-                             ssc->es_channels, ssc->es_index, whep_achosen(ws, ws->ws_aindex, ssc->es_pid));
+                             ssc->es_channels, ssc->es_index, whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang));
     if (n < sizeof(cand) - 80)
       n += snprintf(cand + n, sizeof(cand) - n, "%s#%d %s %s %s %dch%s", n ? ", " : "",
                     ssc->es_index, streaming_component_type2txt(ssc->es_type),
@@ -3245,7 +3246,7 @@ whep_audio_select_best(const whep_session_t *ws, const whep_sub_t *su, const str
     if (ssc->ssc_disabled || !SCT_ISAUDIO(ssc->es_type) || ssc->es_receiver_mix)
       continue;
     sc = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
-                          ssc->es_channels, ssc->es_index, whep_achosen(ws, ws->ws_aindex, ssc->es_pid));
+                          ssc->es_channels, ssc->es_index, whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang));
     if (su) {
       out = ssc->es_type <= SCT_LAST && (su->su_aconv & SCT_MASK(ssc->es_type)) ? su->su_aout : ssc->es_type;
       if (whep_akind_for(ws, out) >= 0)
@@ -3372,7 +3373,7 @@ whep_audio_list(const whep_session_t *ws, const streaming_start_t *ss,
     {
       int64_t score = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
                                        ssc->es_channels, ssc->es_index,
-                                       whep_achosen(ws, ws->ws_aindex, ssc->es_pid));
+                                       whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang));
       for (j = n; j > 0 && sc[j - 1] < score; j--) {
         if (j < max) {
           out[j] = out[j - 1];
@@ -5600,9 +5601,9 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
     /* also when the profile asked for passes the video through: the fallback may convert it */
     conv = whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video);
     out = conv ? whep_profile_out(pro, "pro_vcodec") : SCT_NONE;
-    /* converted: into a video codec the session negotiated (the start switches the packetizer) */
-    if (conv ? (ws->ws_pick_mpv ? out != SCT_MPEG2VIDEO :
-                !((out == SCT_H264 && ws->ws_vpt264 > 0) || (out == SCT_HEVC && ws->ws_vpt265 > 0))) :
+    /* converted: into any video codec the session negotiated (the start switches the packetizer) */
+    if (conv ? !((out == SCT_MPEG2VIDEO && ws->ws_have_mpv) ||
+                 (out == SCT_H264 && ws->ws_vpt264 > 0) || (out == SCT_HEVC && ws->ws_vpt265 > 0)) :
                vtc && ws->ws_pick_vneed) {
       whep_profile_refused(ws, profile_get_name(pro), pname, "video");
       return NULL;
@@ -5790,7 +5791,7 @@ whep_rec_src_audio(const whep_session_t *ws, whep_rec_t *rec, const char *uuid)
     if (!SCT_ISAUDIO(c->es_type) || c->es_receiver_mix)
       continue;
     sc = whep_audio_score(ws, c->es_type, c->es_lang, c->es_audio_type, c->es_channels, c->es_index,
-                          whep_achosen(ws, whep_aindex_for(ws, uuid), c->es_pid));
+                          whep_achosen(ws, whep_aindex_for(ws, uuid), c->es_pid, c->es_lang));
     if (sc > bsc) {
       bsc = sc;
       type = c->es_type;
@@ -8209,6 +8210,7 @@ whep_ctl_audio(whep_session_t *ws, htsmsg_t *m, int64_t id)
       strlcpy(ws->ws_alang, lang, sizeof(ws->ws_alang));
     ws->ws_aindex = sel->es_index;
     ws->ws_apid = sel->es_pid;
+    strlcpy(ws->ws_aclang, sel->es_lang, sizeof(ws->ws_aclang));
     whep_queue_free(&ws->ws_audio);
     whep_audio_apply(ws, &ws->ws_audio, sel, kind);
     ws->ws_audio.epoch_frames = 0;
