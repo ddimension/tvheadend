@@ -671,6 +671,23 @@ tsfix_adj(int64_t ts, int64_t adj)
   return ts == PTS_UNSET ? PTS_UNSET : ((ts & PTS_MASK) + adj) & PTS_MASK;
 }
 
+/* A stream whose DTS lands back next to another audio/video stream has
+ * returned to the common timeline, it did not make a splice. */
+static int
+tsfix_disc_resync(tsfix_t *tf, tfstream_t *tfs, int64_t in)
+{
+  tfstream_t *tfs2;
+
+  if (tfs->tfs_own_clock)
+    return 0;
+  LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
+    if (tfs2 != tfs && (tfs2->tfs_video || tfs2->tfs_audio) &&
+        tfs2->tfs_last_dts_in != PTS_UNSET &&
+        llabs(tsfix_ts_fold(in - tfs2->tfs_last_dts_in)) <= TSFIX_DISC_FWD)
+      return 1;
+  return 0;
+}
+
 static int
 tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 {
@@ -687,8 +704,9 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     step = tsfix_ts_fold(in - (tfs->tfs_disc_skip ? tfs->tfs_disc_in :
                                                     tfs->tfs_disc_last));
     elapsed = (now - tfs->tfs_last_in_time) * 9 / 100; /* us -> 90 kHz */
-    if (step < -TSFIX_DISC_BACK ||
-        (step > TSFIX_DISC_FWD && step - elapsed > TSFIX_DISC_FWD)) {
+    if ((step < -TSFIX_DISC_BACK ||
+         (step > TSFIX_DISC_FWD && step - elapsed > TSFIX_DISC_FWD)) &&
+        !tsfix_disc_resync(tf, tfs, in)) {
       alt = tsfix_ts_fold(tsfix_adj(pkt->pkt_dts, tf->tf_disc_adj) -
                           tfs->tfs_disc_last);
       if (tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
