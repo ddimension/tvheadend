@@ -697,7 +697,7 @@ tsfix_disc_resync(tsfix_t *tf, tfstream_t *tfs, int64_t in)
   /* the other stream moved on by its elapsed time (it may be in a gap) */
   LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
     if (tfs2 != tfs && (tfs2->tfs_video || tfs2->tfs_audio) &&
-        tfs2->tfs_disc_last != PTS_UNSET &&
+        !tfs2->tfs_own_clock && tfs2->tfs_disc_last != PTS_UNSET &&
         llabs(tsfix_ts_fold(in - tfs2->tfs_disc_last -
                             (mclk() - tfs2->tfs_last_in_time) * 9 / 100)) <= TSFIX_DISC_FWD)
       return 1;
@@ -717,7 +717,7 @@ tsfix_disc_fits(tsfix_t *tf, tfstream_t *tfs, int64_t dts, int64_t adj, int64_t 
 
   LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
     if (tfs2 != tfs && (tfs2->tfs_video || tfs2->tfs_audio) &&
-        tfs2->tfs_disc_last != PTS_UNSET) {
+        !tfs2->tfs_own_clock && tfs2->tfs_disc_last != PTS_UNSET) {
       /* the other stream moved on by its elapsed time */
       pos = tfs2->tfs_disc_last + (mclk() - tfs2->tfs_last_in_time) * 9 / 100;
       d_old = MIN(d_old, llabs(tsfix_ts_fold(tsfix_adj(dts, old) - pos)));
