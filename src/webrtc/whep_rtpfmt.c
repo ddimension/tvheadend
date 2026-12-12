@@ -166,6 +166,11 @@ whep_ts_psi(whep_tsmux_t *m, uint8_t *out)
     const whep_ts_stream_t *s = &m->s[i];
     uint8_t *d;
 
+    /* the PMT must fit one TS packet (183 bytes with the pointer field):
+     * a stream needs up to 5 + 2 + 5 * 4 bytes (teletext), + 4 for the CRC;
+     * streams which do not fit are left out of the PMT */
+    if (q - sec + 27 + 4 > (ptrdiff_t)sizeof(sec))
+      break;
     *q++ = s->sct == SCT_HBBTV ? 0x05 : 0x06;   /* private sections (AIT) / PES private data */
     *q++ = 0xe0 | (s->pid >> 8); *q++ = s->pid & 0xff;
     d = q;

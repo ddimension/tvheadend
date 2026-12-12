@@ -468,10 +468,19 @@ typedef struct rec_scan {
 static void
 rec_idx_add(whep_rec_t *r, int64_t off, int64_t t_ms, int64_t pts)
 {
+  rec_idx_t *ni;
+
   tvh_mutex_lock(&r->r_mutex);
   if (r->r_nidx == r->r_idx_alloc) {
-    r->r_idx_alloc = r->r_idx_alloc ? r->r_idx_alloc * 2 : 4096;
-    r->r_idx = realloc(r->r_idx, r->r_idx_alloc * sizeof(*r->r_idx));
+    int na = r->r_idx_alloc ? r->r_idx_alloc * 2 : 4096;
+
+    ni = realloc(r->r_idx, (size_t)na * sizeof(*r->r_idx));
+    if (ni == NULL) {                 /* out of memory: the index stops here */
+      tvh_mutex_unlock(&r->r_mutex);
+      return;
+    }
+    r->r_idx = ni;
+    r->r_idx_alloc = na;
   }
   if (r->r_nidx && t_ms < r->r_idx[r->r_nidx - 1].t_ms)
     t_ms = r->r_idx[r->r_nidx - 1].t_ms;
@@ -820,8 +829,12 @@ rec_coarse_thread(void *aux)
     if (pts == PTS_UNSET)
       continue;
     if (n == alloc) {
+      struct rec_cpt *ncp = realloc(cp, (alloc ? alloc * 2 : 256) * sizeof(*cp));
+
+      if (ncp == NULL)
+        goto done;
+      cp = ncp;
       alloc = alloc ? alloc * 2 : 256;
-      cp = realloc(cp, alloc * sizeof(*cp));
     }
     cp[n].off = po;
     cp[n].pts = pts;
@@ -836,8 +849,12 @@ rec_coarse_thread(void *aux)
     pts = rn > 0 ? rec_probe_pts(r, buf, rn, o2, &po) : PTS_UNSET;
     if (pts != PTS_UNSET && n && po > cp[n - 1].off) {
       if (n == alloc) {
+        struct rec_cpt *ncp = realloc(cp, (alloc ? alloc * 2 : 256) * sizeof(*cp));
+
+        if (ncp == NULL)
+          goto done;
+        cp = ncp;
         alloc = alloc ? alloc * 2 : 256;
-        cp = realloc(cp, alloc * sizeof(*cp));
       }
       cp[n].off = po;
       cp[n].pts = pts;
@@ -849,6 +866,8 @@ rec_coarse_thread(void *aux)
     goto done;
   /* the typical rate (PTS ticks per byte); steps off it by far are suspected PTS jumps */
   rate = malloc(n * sizeof(*rate));
+  if (rate == NULL)
+    goto done;
   for (i = 1, ok = 0; i < n; i++) {
     int64_t dp = rec_fold(cp[i].pts - cp[i - 1].pts), db = cp[i].off - cp[i - 1].off;
 
@@ -1427,10 +1446,15 @@ rec_trick_frame(whep_rec_t *r, int fd, const rec_idx_t *e)
         done = 1;   /* the pictures before the third one: the globalheaders need a time span to start */
       if (!done) {
         if (on + 188 > osz) {
+          uint8_t *nout;
+
           osz = osz ? osz * 2 : 188 * 1024;
-          out = realloc(out, osz);
-          if (out == NULL)
+          nout = realloc(out, osz);
+          if (nout == NULL) {
+            free(out);
             return;
+          }
+          out = nout;
         }
         memcpy(out + on, tsb, 188);
         on += 188;

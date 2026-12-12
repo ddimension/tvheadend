@@ -76,9 +76,13 @@ typedef struct config {
   char *webrtc_turn_pass;
   char *webrtc_turn_secret;
   uint32_t webrtc_turn_ttl;
+  uint32_t webrtc_max_sessions;           /* WHEP, all users; 0 = unlimited */
+  uint32_t webrtc_max_sessions_per_user;  /* WHEP; 0 = unlimited */
+  uint32_t webrtc_whip_max_publishers;    /* WHIP; 0 = unlimited */
   uint32_t descrambler_buffer;
   int caclient_ui;
   int parser_backlog;
+  int tsfix_correct_discontinuities;   /* default on */
   int auto_clear_input_counters;
   int epg_compress;
   uint32_t epg_cut_window;

@@ -19,6 +19,7 @@
 #include "tvheadend.h"
 #include "streaming.h"
 #include "tsfix.h"
+#include "config.h"
 
 #define REF_OK       0
 #define REF_ERROR    1
@@ -671,6 +672,8 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 {
   int64_t now = mclk(), step, alt, elapsed;
 
+  if (!config.tsfix_correct_discontinuities)
+    return;                       /* switched off: timestamps pass unchanged */
   if (pkt->pkt_dts == PTS_UNSET)
     goto apply;
 

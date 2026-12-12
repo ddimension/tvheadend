@@ -114,6 +114,8 @@
 #include "transcoding/codec/vainfo.h"
 #endif
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <alloca.h>
 
 #include <rtc/rtc.h>
@@ -1131,6 +1133,7 @@ typedef struct whep_session {
   char                *ws_channel;      /* last tuned channel name (log) */
   char                *ws_peer;
   char                ws_srtp[40];        /* negotiated SRTP profile (OpenSSL name) */
+  int                 ws_null_offered;    /* the SRTP NULL profile was in the list */
   char                *ws_ua;
   access_t            *ws_access;       /* copy of the creator's access */
   int                  ws_pc;
@@ -1394,6 +1397,8 @@ static int                      whep_running;
 static int                      whep_exit;
 static int                      whep_kick;
 
+static int whep_candidate_private(const char *cand);
+
 static const char *
 whep_state2str(rtcState state)
 {
@@ -1441,15 +1446,29 @@ static void
 whep_cb_state(int pc, rtcState state, void *ptr)
 {
   whep_session_t *ws = ptr;
-  int close_req = 0, wake = 0;
+  int close_req = 0, wake = 0, null_denied = 0;
   char srtp[40] = "";
 
   if (state == RTC_CONNECTED && rtcGetSrtpProfile(pc, srtp, sizeof(srtp)) < 0)
     srtp[0] = '\0';
+  if (state == RTC_CONNECTED && strstr(srtp, "NULL") && config.webrtc_allow_null_srtp < 2) {
+    /* the unencrypted profile is only for a media peer on a private network:
+     * check the remote address of the selected candidate pair */
+    char local[300] = "", remote[300] = "";
+
+    if (rtcGetSelectedCandidatePair(pc, local, sizeof(local), remote, sizeof(remote)) < 0 ||
+        !whep_candidate_private(remote)) {
+      null_denied = 1;
+      tvhwarn(LS_WEBRTC, "whep: session %s: SRTP NULL negotiated with a media peer which is not on a "
+              "private network (%s): closing", ws->ws_id, remote);
+    }
+  }
 
   tvh_mutex_lock(&ws->ws_mutex);
   ws->ws_state = state;
   tvhtrace(LS_WEBRTC, "whep: session %s: state %s", ws->ws_id, whep_state2str(state));
+  if (null_denied)
+    close_req = 1;
   switch (state) {
   case RTC_CONNECTED:
     ws->ws_connected = 1;
@@ -6435,6 +6454,8 @@ whep_reply_link(http_connection_t *hc, int rc, const char *content,
   http_arg_list_t args;
 
   TAILQ_INIT(&args);
+  if (rc == HTTP_STATUS_SERVICE)
+    http_arg_set(&args, "Retry-After", "5");
   if (link && link[0]) {
     http_arg_set(&args, "Link", link);
     if (config.cors_origin && config.cors_origin[0])
@@ -7317,9 +7338,21 @@ whep_ctl_run(whep_session_t *ws)
 
 /* chid == NULL: session without a channel (the client tunes over the DataChannel) */
 /*
- * The peer may be offered the SRTP NULL profile (config webrtc_allow_null_srtp:
- * 0 off, 1 private peers only, 2 always): loopback, RFC 1918, unique local
- * fc00::/7, link local (169.254/16, fe80::/10), IPv4-mapped IPv6 of those.
+ * The SRTP NULL profile (media without encryption) is only offered to a
+ * peer on a private network (config webrtc_allow_null_srtp: 0 off, 1 private
+ * peers only, 2 always). "Private" is decided by the media peer, never by the
+ * address of the HTTP client (which is a reverse proxy's address when there
+ * is one):
+ *  - the profiles are fixed when the PeerConnection is created, before ICE
+ *    has selected a candidate pair, so NULL is only put in the list when the
+ *    offer carries at least one ICE candidate and every candidate address is
+ *    private (an mDNS name or a hostname counts as not private);
+ *  - when the connection is up and the NULL profile was selected, the remote
+ *    address of the selected candidate pair is checked once more and the
+ *    session is closed if it is not private (see whep_cb_state()).
+ * Private: loopback, RFC 1918, unique local fc00::/7, link local (169.254/16,
+ * fe80::/10), IPv4-mapped IPv6 of those, and any address in a subnet of an
+ * interface of the server (on-link: a global IPv6 address of the LAN prefix).
  */
 static int
 whep_peer_is_private(const struct sockaddr_storage *ss)
@@ -7350,12 +7383,165 @@ whep_peer_is_private(const struct sockaddr_storage *ss)
          (a[0] == 169 && a[1] == 254);
 }
 
+/*
+ * An address in a subnet of one of the server's own interfaces is on the
+ * local network, whatever its range (a client with a global IPv6 address
+ * from the prefix of the LAN is as private as one with 192.168.x.y).
+ */
 static int
-whep_null_srtp_ok(const http_connection_t *hc)
+whep_addr_onlink(const struct sockaddr_storage *ss)
+{
+  struct ifaddrs *ifa, *p;
+  int found = 0;
+
+  if (getifaddrs(&ifa))
+    return 0;
+  for (p = ifa; p && !found; p = p->ifa_next) {
+    const uint8_t *a, *l, *m;
+    size_t i, n;
+
+    if (p->ifa_addr == NULL || p->ifa_netmask == NULL || p->ifa_addr->sa_family != ss->ss_family)
+      continue;
+    if (ss->ss_family == AF_INET6) {
+      a = ((const struct sockaddr_in6 *)ss)->sin6_addr.s6_addr;
+      l = ((const struct sockaddr_in6 *)p->ifa_addr)->sin6_addr.s6_addr;
+      m = ((const struct sockaddr_in6 *)p->ifa_netmask)->sin6_addr.s6_addr;
+      n = 16;
+    } else if (ss->ss_family == AF_INET) {
+      a = (const uint8_t *)&((const struct sockaddr_in *)ss)->sin_addr;
+      l = (const uint8_t *)&((const struct sockaddr_in *)p->ifa_addr)->sin_addr;
+      m = (const uint8_t *)&((const struct sockaddr_in *)p->ifa_netmask)->sin_addr;
+      n = 4;
+    } else
+      continue;
+    for (i = 0; i < n; i++)
+      if ((a[i] & m[i]) != (l[i] & m[i]))
+        break;
+    found = i == n;
+  }
+  freeifaddrs(ifa);
+  return found;
+}
+
+/* the connection address of "candidate:<foundation> <comp> <proto> <prio> <addr> <port> typ ..." */
+static int
+whep_candidate_private(const char *cand)
+{
+  char ip[INET6_ADDRSTRLEN + 8];
+  struct sockaddr_storage ss;
+  const char *p = strstr(cand, "candidate:");
+  int i;
+
+  if (p == NULL)
+    return 0;
+  p += 10;
+  for (i = 0; i < 4; i++) {            /* skip foundation, component, transport, priority */
+    p = strchr(p, ' ');
+    if (p == NULL)
+      return 0;
+    while (*p == ' ')
+      p++;
+  }
+  for (i = 0; p[i] && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' && i < (int)sizeof(ip) - 1; i++)
+    ip[i] = p[i];
+  ip[i] = '\0';
+  memset(&ss, 0, sizeof(ss));
+  if (inet_pton(AF_INET, ip, &((struct sockaddr_in *)&ss)->sin_addr) == 1)
+    ss.ss_family = AF_INET;
+  else if (inet_pton(AF_INET6, ip, &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1)
+    ss.ss_family = AF_INET6;
+  else
+    return 0;
+  return whep_peer_is_private(&ss) || whep_addr_onlink(&ss);
+}
+
+/* all candidates of an SDP are private (and there is at least one) */
+static int
+whep_sdp_candidates_private(const char *sdp)
+{
+  const char *p = sdp;
+  int n = 0;
+
+  while ((p = strstr(p, "a=candidate:")) != NULL) {
+    const char *e = strpbrk(p, "\r\n");
+    char line[256];
+    size_t l = e ? (size_t)(e - p) : strlen(p);
+
+    strlcpy(line, p, MIN(l + 1, sizeof(line)));
+    if (l >= sizeof(line) || !whep_candidate_private(line))
+      return 0;
+    n++;
+    p += 12;
+  }
+  return n > 0;
+}
+
+static int
+whep_null_srtp_ok(const char *offer_sdp)
 {
   int mode = config.webrtc_allow_null_srtp;
-  return mode >= 2 || (mode == 1 && whep_peer_is_private(hc->hc_peer));
+  return mode >= 2 || (mode == 1 && whep_sdp_candidates_private(offer_sdp));
 }
+
+/* limits ---------------------------------------------------------------- */
+
+/* sessions being set up count against the limits (whep_mutex) */
+typedef struct whep_resv {
+  TAILQ_ENTRY(whep_resv) wr_link;
+  char                   wr_user[64];
+} whep_resv_t;
+
+static TAILQ_HEAD(, whep_resv) whep_resvs = TAILQ_HEAD_INITIALIZER(whep_resvs);
+
+/* NULL: a limit is reached (whep_mutex not held) */
+static whep_resv_t *
+whep_resv_get(const char *user)
+{
+  whep_session_t *ws;
+  whep_resv_t *r;
+  unsigned all = 0, mine = 0;
+
+  tvh_mutex_lock(&whep_mutex);
+  TAILQ_FOREACH(ws, &whep_sessions, ws_link) {
+    all++;
+    if (strcmp(ws->ws_username, user) == 0)
+      mine++;
+  }
+  TAILQ_FOREACH(r, &whep_resvs, wr_link) {
+    all++;
+    if (strcmp(r->wr_user, user) == 0)
+      mine++;
+  }
+  if ((config.webrtc_max_sessions && all >= config.webrtc_max_sessions) ||
+      (config.webrtc_max_sessions_per_user && mine >= config.webrtc_max_sessions_per_user)) {
+    tvh_mutex_unlock(&whep_mutex);
+    return NULL;
+  }
+  r = tvh_calloc(1, sizeof(*r));
+  strlcpy(r->wr_user, user, sizeof(r->wr_user));
+  TAILQ_INSERT_TAIL(&whep_resvs, r, wr_link);
+  tvh_mutex_unlock(&whep_mutex);
+  return r;
+}
+
+/* whep_mutex held */
+static void
+whep_resv_release_locked(whep_resv_t *r)
+{
+  TAILQ_REMOVE(&whep_resvs, r, wr_link);
+  free(r);
+}
+
+static void
+whep_resv_release(whep_resv_t *r)
+{
+  tvh_mutex_lock(&whep_mutex);
+  whep_resv_release_locked(r);
+  tvh_mutex_unlock(&whep_mutex);
+}
+
+#define WHEP_OFFER_MAX 131072         /* largest SDP offer accepted */
+#define WHEP_PATCH_MAX 65536          /* largest PATCH body (not used: 405) */
 
 static int
 whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
@@ -7365,6 +7551,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   whep_choice_t video, audio, mpv, mp2t;
   int src_video = SCT_NONE;
   whep_session_t *ws = NULL;
+  whep_resv_t *resv = NULL;
   channel_t *ch = NULL;
   rtcConfiguration cfg;
   char *chid = NULL, *sdp = NULL, chname[256] = "", chuuid[UUID_HEX_SIZE] = "", cname[40];
@@ -7379,6 +7566,8 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     return HTTP_STATUS_UNSUPPORTED;
   if (hc->hc_post_data == NULL || hc->hc_post_len == 0)
     return HTTP_STATUS_BAD_REQUEST;
+  if (hc->hc_post_len > WHEP_OFFER_MAX)
+    return HTTP_STATUS_ENTITY_OVER;
 
   /* authorization for the channel (a recording was checked by the caller) */
   if (rec) {
@@ -7430,6 +7619,15 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
 
   if (!whep_running)
     return HTTP_STATUS_SERVICE;
+
+  /* session limits (503 + Retry-After) */
+  resv = whep_resv_get(whep_user(hc));
+  if (resv == NULL) {
+    tvhwarn(LS_WEBRTC, "whep: session limit reached (user '%s' from %s): 503",
+            whep_user(hc), hc->hc_peer_ipstr);
+    whep_reply(hc, HTTP_STATUS_SERVICE, NULL, NULL);
+    return 0;
+  }
 
   /* the PeerConnection with sendonly tracks matching the offered mids and
    * payload types; libdatachannel keeps tracks that exist already when the
@@ -7491,7 +7689,10 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   cfg.disableAutoNegotiation = true;   /* the answer is made below, offers only by whep_reneg_offer() */
   /* encrypted profiles first (the DTLS server takes the first match of its
    * own preference list, browsers never offer NULL anyway) */
-  cfg.srtpProfiles = whep_null_srtp_ok(hc) ?
+  ws->ws_null_offered = whep_null_srtp_ok(hc->hc_post_data);
+  tvhdebug(LS_WEBRTC, "whep: session %s: SRTP NULL profile %s (mode %d)", ws->ws_id,
+           ws->ws_null_offered ? "offered" : "not offered", config.webrtc_allow_null_srtp);
+  cfg.srtpProfiles = ws->ws_null_offered ?
     "SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80:SRTP_NULL_SHA1_80" :
     "SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80";
   {
@@ -7626,6 +7827,8 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     TAILQ_INSERT_TAIL(&whep_sessions, ws, ws_link);
     ws->ws_in_list = 1;
   }
+  whep_resv_release_locked(resv);        /* the session counts by itself now */
+  resv = NULL;
   tvh_mutex_unlock(&whep_mutex);
   if (r) {
     rc = HTTP_STATUS_SERVICE;
@@ -7660,6 +7863,8 @@ fail:
   free(sdp);
   if (ws)
     whep_session_destroy(ws);
+  if (resv)
+    whep_resv_release(resv);
   return rc;
 }
 
@@ -7753,8 +7958,8 @@ whep_session_request(http_connection_t *hc, const char *remain, void *opaque)
 
   if (hc->hc_cmd == HTTP_CMD_POST && (remain == NULL || remain[0] == '\0'))
     return whep_post(hc, NULL, NULL);
-  if (hc->hc_cmd == HTTP_CMD_PATCH)
-    return HTTP_STATUS_NOT_ALLOWED; /* trickle ICE is not supported */
+  if (hc->hc_cmd == HTTP_CMD_PATCH)       /* trickle ICE is not supported */
+    return hc->hc_post_len > WHEP_PATCH_MAX ? HTTP_STATUS_ENTITY_OVER : HTTP_STATUS_NOT_ALLOWED;
   if (hc->hc_cmd != HTTP_CMD_DELETE)
     return HTTP_STATUS_NOT_ALLOWED;
   if (remain == NULL || remain[0] == '\0')

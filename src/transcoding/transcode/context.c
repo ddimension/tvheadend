@@ -499,6 +499,8 @@ tvh_context_push_frame(TVHContext *self, AVFrame *avframe)
 
     if (self->type->reconf && (ret = self->type->reconf(self, avframe)) < 0)
         return ret;
+    if (self->iavfltctx == NULL)          /* a failed graph rebuild: never feed a missing graph */
+        return AVERROR_EXTERNAL;
     ret = av_buffersrc_add_frame_flags(self->iavfltctx, avframe, TVH_BUFFERSRC_FLAGS);
     return (ret > 0) ? 0 : ret;
 }

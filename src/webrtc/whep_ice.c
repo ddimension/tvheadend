@@ -55,7 +55,7 @@ whep_ice_parse(const char *lines, const char *secret, unsigned ttl, const char *
 
   if (lines == NULL || lines[0] == '\0')
     return 0;
-  buf = tvh_strdupa(lines);
+  buf = tvh_strdup(lines);              /* the list is configuration text of any length */
   for (line = strtok_r(buf, "\r\n", &save); line && n < max; line = strtok_r(NULL, "\r\n", &save)) {
     nt = 0;
     s = line;
@@ -95,6 +95,7 @@ whep_ice_parse(const char *lines, const char *secret, unsigned ttl, const char *
     }
     n++;
   }
+  free(buf);
   return n;
 }
 
@@ -102,7 +103,8 @@ int
 whep_ice_current(const char *name, whep_ice_server_t *out, int max)
 {
   int n = whep_ice_parse(config.webrtc_stun_servers, NULL, 0, name, 0, out, max), i, j;
-  const char *turn = config.webrtc_turn_server, *secret = config.webrtc_turn_secret;
+  const char *secret = config.webrtc_turn_secret;
+  char *turns, *tfree, *line, *save = NULL, *u;
   whep_ice_server_t *o;
 
   /* only STUN URLs of the STUN list (a TURN URL there would carry no credentials) */
@@ -113,23 +115,30 @@ whep_ice_current(const char *name, whep_ice_server_t *out, int max)
       j++;
     }
   n = j;
-  while (turn && (*turn == ' ' || *turn == '\t'))
-    turn++;
-  if (turn && whep_ice_is_turn(turn) && n < max) {
+  if (config.webrtc_turn_server == NULL)
+    return n;
+
+  /* the TURN servers: one URL per line, all with the same credentials */
+  turns = tfree = tvh_strdup(config.webrtc_turn_server);
+  for (line = strtok_r(turns, "\r\n", &save); line && n < max; line = strtok_r(NULL, "\r\n", &save)) {
+    while (*line == ' ' || *line == '\t')
+      line++;
+    for (u = line; *u && *u != ' ' && *u != '\t'; u++) ;
+    *u = '\0';                         /* the URL is the first word */
+    if (!whep_ice_is_turn(line))
+      continue;
     o = &out[n++];
     memset(o, 0, sizeof(*o));
     o->turn = 1;
-    strlcpy(o->url, turn, sizeof(o->url));
-    for (i = strlen(o->url); i > 0 && isspace((unsigned char)o->url[i - 1]); i--)
-      o->url[i - 1] = '\0';
+    strlcpy(o->url, line, sizeof(o->url));
     if (secret && secret[0]) {
       uint8_t mac[20];
-      char u[160];
+      char us[160];
 
-      snprintf(u, sizeof(u), "%lld:%s", (long long)(time(NULL) + (config.webrtc_turn_ttl ? config.webrtc_turn_ttl : 3600)),
+      snprintf(us, sizeof(us), "%lld:%s", (long long)(time(NULL) + (config.webrtc_turn_ttl ? config.webrtc_turn_ttl : 3600)),
                name && name[0] ? name : "tvh");
-      whep_hmac_sha1((const uint8_t *)secret, strlen(secret), (const uint8_t *)u, strlen(u), mac);
-      strlcpy(o->user, u, sizeof(o->user));
+      whep_hmac_sha1((const uint8_t *)secret, strlen(secret), (const uint8_t *)us, strlen(us), mac);
+      strlcpy(o->user, us, sizeof(o->user));
       base64_encode(o->cred, sizeof(o->cred), mac, sizeof(mac));
     } else {
       if (config.webrtc_turn_user)
@@ -138,6 +147,7 @@ whep_ice_current(const char *name, whep_ice_server_t *out, int max)
         strlcpy(o->cred, config.webrtc_turn_pass, sizeof(o->cred));
     }
   }
+  free(tfree);
   return n;
 }
 

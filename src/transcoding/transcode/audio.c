@@ -385,7 +385,20 @@ tvh_audio_context_reconf(TVHContext *self, AVFrame *frame)
     self->iavfltctx = NULL;
     self->oavfltctx = NULL;
     ret = tvh_audio_context_open_filters(self, NULL, frame);
-    return ret > 0 ? 0 : ret;
+    if (ret < 0) {
+        /*
+         * No usable graph now. The error must not be one of those which
+         * tvh_context_decode() ignores (EINVAL, EIO, ...): the caller then
+         * stops this stream (tvh_transcoder_handle) instead of feeding the
+         * next frame into a missing or half built graph.
+         */
+        tvh_context_log(self, LOG_ERR, "audio filter graph rebuild failed (%d): stream stopped", ret);
+        avfilter_graph_free(&self->avfltgraph);
+        self->iavfltctx = NULL;
+        self->oavfltctx = NULL;
+        return AVERROR_EXTERNAL;
+    }
+    return 0;
 }
 #endif
 

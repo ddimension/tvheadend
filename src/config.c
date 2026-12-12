@@ -1821,19 +1821,21 @@ static char *config_get_dir ( uid_t uid )
 }
 
 /* the old multiline 'webrtc_ice_servers' (lines "url [user [credential]]") -> STUN list and TURN fields */
+static int config_ice_migrated;
+
 static void
 config_migrate_webrtc_ice ( htsmsg_t *c )
 {
   const char *old = htsmsg_get_str(c, "webrtc_ice_servers");
-  char *buf, *line, *save = NULL, *tok[3], *p, *stun = NULL;
-  size_t sl = 0;
-  int turn = 0, nt;
+  char *buf, *line, *save = NULL, *tok[3], *p, *stun = NULL, *turns = NULL;
+  size_t sl = 0, tl = 0;
+  int turn = 0, nt, cred = 0, differ = 0;
 
   if (old == NULL || old[0] == '\0')
     return;
   if (htsmsg_get_str(c, "webrtc_stun_servers") || htsmsg_get_str(c, "webrtc_turn_server"))
     goto done;
-  buf = strdup(old);
+  buf = tvh_strdup(old);
   for (line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
     nt = 0;
     p = line;
@@ -1842,25 +1844,51 @@ config_migrate_webrtc_ice ( htsmsg_t *c )
       continue;
     while (nt < 3 && *p) {
       tok[nt++] = p;
+      if (nt == 3) {              /* the credential is the rest of the line (it may contain blanks) */
+        size_t l = strlen(p);
+        while (l > 0 && (p[l - 1] == ' ' || p[l - 1] == '\t'))
+          p[--l] = '\0';
+        break;
+      }
       while (*p && *p != ' ' && *p != '\t') p++;
       if (*p) *p++ = '\0';
       while (*p == ' ' || *p == '\t') p++;
     }
+    if (nt == 0)
+      continue;
     if (!strncasecmp(tok[0], "stun:", 5) || !strncasecmp(tok[0], "stuns:", 6)) {
       size_t l = strlen(tok[0]);
-      stun = realloc(stun, sl + l + 2);
+      stun = tvh_realloc(stun, sl + l + 2);
       memcpy(stun + sl, tok[0], l);
       sl += l;
       stun[sl++] = '\n';
       stun[sl] = '\0';
-    } else if (!turn && (!strncasecmp(tok[0], "turn:", 5) || !strncasecmp(tok[0], "turns:", 6))) {
-      turn = 1;
-      htsmsg_set_str(c, "webrtc_turn_server", tok[0]);
-      if (nt > 1)
+    } else if (!strncasecmp(tok[0], "turn:", 5) || !strncasecmp(tok[0], "turns:", 6)) {
+      /* all TURN servers go to the (multiline) TURN field and share the
+       * credentials of the first one which has some */
+      size_t l = strlen(tok[0]);
+      turns = tvh_realloc(turns, tl + l + 2);
+      memcpy(turns + tl, tok[0], l);
+      tl += l;
+      turns[tl++] = '\n';
+      turns[tl] = '\0';
+      turn++;
+      if (nt > 1 && !cred) {
+        cred = 1;
         htsmsg_set_str(c, "webrtc_turn_user", tok[1]);
-      if (nt > 2)
-        htsmsg_set_str(c, "webrtc_turn_pass", tok[2]);
+        if (nt > 2)
+          htsmsg_set_str(c, "webrtc_turn_pass", tok[2]);
+      } else if (nt > 1) {
+        differ = 1;
+      }
     }
+  }
+  if (turns) {
+    htsmsg_set_str(c, "webrtc_turn_server", turns);
+    free(turns);
+    if (turn > 1 && differ)
+      tvhwarn(LS_CONFIG, "WebRTC: the %d migrated TURN servers now share one user name and "
+                         "password (those of the first one); check the settings", turn);
   }
   if (stun) {
     htsmsg_set_str(c, "webrtc_stun_servers", stun);
@@ -1870,6 +1898,29 @@ config_migrate_webrtc_ice ( htsmsg_t *c )
   tvhinfo(LS_CONFIG, "migrated the WebRTC ICE servers to the STUN/TURN fields");
 done:
   htsmsg_delete_field(c, "webrtc_ice_servers");
+  config_ice_migrated = 1;      /* saved at the end of config_boot() */
+}
+
+/*
+ * Plain string options (PT_STR stored directly in config_t) must never be
+ * NULL after the load: many users dereference them (comet date_mask,
+ * HDHomeRun IP, ...).  Idnode load keeps the current value when the stored
+ * one compares equal, so make sure the current one is a string.
+ */
+static void
+config_str_defaults ( void )
+{
+  const property_t *p;
+
+  for (p = config_class.ic_properties; p && p->id; p++) {
+    char **s;
+
+    if (p->type != PT_STR || p->islist || p->get || p->set || p->off == 0)
+      continue;
+    s = (char **)((char *)&config + p->off);
+    if (*s == NULL)
+      *s = tvh_strdup("");
+  }
 }
 
 void
@@ -1895,32 +1946,13 @@ config_boot
   config.webrtc_allow_null_srtp = 1;
   config.webrtc_bwe_mode = 2;
   config.webrtc_turn_ttl = 3600;
+  config.webrtc_max_sessions = 32;
+  config.tsfix_correct_discontinuities = 1;
+  config.webrtc_max_sessions_per_user = 8;
+  config.webrtc_whip_max_publishers = 16;
   config.descrambler_buffer = 9000;
   config.epg_compress = 1;
   config.epg_cut_window = 5*60;
-  config_ice_migrated = 1;      /* saved at the end of config_boot() */
-}
-
-/*
- * Plain string options (PT_STR stored directly in config_t) must never be
- * NULL after the load: many users dereference them (comet date_mask,
- * HDHomeRun IP, ...).  Idnode load keeps the current value when the stored
- * one compares equal, so make sure the current one is a string.
- */
-static void
-config_str_defaults ( void )
-{
-  const property_t *p;
-
-  for (p = config_class.ic_properties; p && p->id; p++) {
-    char **s;
-
-    if (p->type != PT_STR || p->islist || p->get || p->set || p->off == 0)
-      continue;
-    s = (char **)((char *)&config + p->off);
-    if (*s == NULL)
-      *s = tvh_strdup("");
-  }
   config.epg_update_window = 24*3600;
   config_scanfile_ok = 0;
   config.theme_ui = tvh_strdup("auto");
@@ -2009,6 +2041,7 @@ config_str_defaults ( void )
 #endif
   }
   htsmsg_destroy(config2);
+  config_str_defaults();
   if (tvh_str_default(config.server_name, NULL) == NULL)
     config.server_name = tvh_strdup("Tvheadend");
   if (tvh_str_default(config.realm, NULL) == NULL)
@@ -2040,8 +2073,10 @@ config_init ( int backup )
     return;
   }
 
+  if (config_ice_migrated)
+    idnode_changed(&config.idnode);   /* drops the old field from the file now */
+
   /* Store version number */
-  config_str_defaults();
   if (config_newcfg) {
     config.version = ARRAY_SIZE(config_migrate_table);
     tvh_str_set(&config.full_version, tvheadend_version);
@@ -2791,11 +2826,15 @@ const idclass_t config_class = {
                    "which selects it receives its media unencrypted on the wire "
                    "(only integrity-protected with HMAC-SHA1), which saves CPU "
                    "on weak devices. Web browsers never offer it and stay "
-                   "encrypted. 'Private peers only' (default) offers it only "
-                   "when the HTTP peer address of the WHEP request is a loopback, "
-                   "RFC 1918, unique-local (fc00::/7) or link-local "
-                   "address (IPv4 or IPv6); all other clients get encrypting "
-                   "profiles only. 'Always' offers it to every client: anyone "
+                   "encrypted. 'Private peers only' (default) decides by the "
+                   "address of the media peer, not by the HTTP client address "
+                   "(so a reverse proxy in front does not make remote clients "
+                   "private): the remote address of the selected ICE candidate "
+                   "pair; as long as that is not known, all remote candidates "
+                   "of the client must be loopback, RFC 1918, unique-local "
+                   "(fc00::/7) or link-local addresses (IPv4 or IPv6), "
+                   "otherwise the encrypting profiles only are used. "
+                   "'Always' offers it to every client: anyone "
                    "who can see the traffic can watch the stream."),
       .list   = config_class_webrtc_null_srtp_list,
       .off    = offsetof(config_t, webrtc_allow_null_srtp),
@@ -2838,13 +2877,17 @@ const idclass_t config_class = {
     {
       .type   = PT_STR,
       .id     = "webrtc_turn_server",
-      .name   = N_("WebRTC: TURN server"),
-      .desc   = N_("TURN server URL, e.g. 'turn:host:3478?transport=udp' or "
-                   "'turns:host:5349'. Used by the server and sent to the clients "
-                   "in the 'Link' headers of the WHEP responses together with "
-                   "the user name and password (or the credentials generated "
-                   "from the shared secret)."),
+      .name   = N_("WebRTC: TURN servers"),
+      .desc   = N_("TURN server URLs, one per line, e.g. "
+                   "'turn:host:3478?transport=udp' or 'turns:host:5349'. All "
+                   "servers share the user name and password below (or the "
+                   "credentials generated from the shared secret). Used by "
+                   "the server and sent to the clients in the 'Link' headers "
+                   "of the WHEP responses together with the credentials: a "
+                   "static password is visible to every user who may stream; "
+                   "prefer the shared secret."),
       .off    = offsetof(config_t, webrtc_turn_server),
+      .opts   = PO_MULTILINE,
       .group  = 5
     },
     {
@@ -2885,6 +2928,48 @@ const idclass_t config_class = {
       .desc   = N_("Lifetime of the generated TURN credentials in seconds."),
       .off    = offsetof(config_t, webrtc_turn_ttl),
       .def.u32 = 3600,
+      .group  = 5
+    },
+    {
+      .type   = PT_U32,
+      .intextra = INTEXTRA_RANGE(0, 1000, 1),
+      .id     = "webrtc_max_sessions",
+      .name   = N_("WebRTC: maximum WHEP sessions"),
+      .desc   = N_("Maximum number of simultaneous WebRTC/WHEP viewing "
+                   "sessions of all users (each one holds a subscription, "
+                   "possibly a transcoder, and a peer connection). Further "
+                   "requests get '503 Service Unavailable' with a Retry-After "
+                   "header. 0 = unlimited."),
+      .off    = offsetof(config_t, webrtc_max_sessions),
+      .opts   = PO_EXPERT,
+      .def.u32 = 32,
+      .group  = 5
+    },
+    {
+      .type   = PT_U32,
+      .intextra = INTEXTRA_RANGE(0, 1000, 1),
+      .id     = "webrtc_max_sessions_per_user",
+      .name   = N_("WebRTC: maximum WHEP sessions per user"),
+      .desc   = N_("Maximum number of simultaneous WebRTC/WHEP viewing "
+                   "sessions of one user (anonymous access counts as one "
+                   "user). 0 = unlimited."),
+      .off    = offsetof(config_t, webrtc_max_sessions_per_user),
+      .opts   = PO_EXPERT,
+      .def.u32 = 8,
+      .group  = 5
+    },
+    {
+      .type   = PT_U32,
+      .intextra = INTEXTRA_RANGE(0, 1000, 1),
+      .id     = "webrtc_whip_max_publishers",
+      .name   = N_("WebRTC: maximum WHIP publishers"),
+      .desc   = N_("Maximum number of simultaneous WHIP publishers (sessions "
+                   "being negotiated or live, one per stream name). Further "
+                   "requests get '503 Service Unavailable' with a Retry-After "
+                   "header. 0 = unlimited."),
+      .off    = offsetof(config_t, webrtc_whip_max_publishers),
+      .opts   = PO_EXPERT,
+      .def.u32 = 16,
       .group  = 5
     },
     {
@@ -3225,6 +3310,22 @@ const idclass_t config_class = {
                    "(before frame start is signalled in the stream). "
                    "It may cause issues with some clients / players."),
       .off    = offsetof(config_t, parser_backlog),
+      .opts   = PO_EXPERT,
+      .group  = 8,
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "tsfix_correct_discontinuities",
+      .name   = N_("Correct timestamp discontinuities"),
+      .desc   = N_("Remove jumps of the DTS/PTS/PCR clock of a service "
+                   "(splice points, ad breaks, a restarted source: a step "
+                   "back of more than 1 s or a step forward of more than 2 s "
+                   "beyond the elapsed time) so that the timeline of all "
+                   "clients (HTSP, HTTP, SAT>IP, DVR, WebRTC) continues "
+                   "smoothly. Switch it off to pass the timestamps of the "
+                   "source on unchanged (the behaviour of older versions)."),
+      .off    = offsetof(config_t, tsfix_correct_discontinuities),
+      .def.i  = 1,
       .opts   = PO_EXPERT,
       .group  = 8,
     },
