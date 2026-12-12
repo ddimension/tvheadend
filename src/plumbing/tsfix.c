@@ -740,6 +740,9 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     } else if (step > 0 && step <= TSFIX_DISC_FWD) {
       tfs->tfs_last_step = step;
     }
+  } else if (tfs->tfs_video || tfs->tfs_audio) {
+    /* a stream that starts after a correction is on the same timeline */
+    tfs->tfs_disc_adj = tf->tf_disc_adj;
   }
   tfs->tfs_last_in_time = now;
 
