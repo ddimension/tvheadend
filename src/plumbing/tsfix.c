@@ -831,6 +831,9 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
         tsfix_disc_jump(tsfix_ts_fold(pkt->pkt_dts - tfs->tfs_disc_pend), 0)) {
       tfs->tfs_disc_pend = pkt->pkt_dts;
       ref = 0;
+      /* not delivered: the own clock of the stream must not start from it */
+      if (tfs->tfs_audio)
+        return 1;
     }
   }
   if (ref)
