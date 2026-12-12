@@ -1189,6 +1189,12 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
   }
   video = SCT_ISVIDEO(pkt->pkt_type);
   tvh_mutex_lock(&r->r_mutex);
+  if (!r->r_run) {
+    /* stopped: the queue was cleared, an asynchronous chain (transcoder) may still deliver */
+    tvh_mutex_unlock(&r->r_mutex);
+    streaming_msg_free(sm);
+    return;
+  }
   if (anc) {
     /* only at normal speed, after the clock was started by the picture and sound */
     if (!r->r_have_key || r->r_trick || r->r_speed != 100) {
@@ -1437,13 +1443,15 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, int fd, int64_t *fpos, int
         }
         tvh_mutex_unlock(&global_lock);
         if (c == NULL) {
-          /* the old chain is closed: neither a start nor a confirmed seek */
+          /* the old chain is closed: neither a start nor a confirmed seek, and the reader ends */
           if (send_skip) {
             streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
 
             sk->type = SMT_SKIP_ERROR;
             rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
           }
+          /* a terminal error: the session releases the subscription */
+          rec_deliver_msg(r, streaming_msg_create_code(SMT_NOSTART, SM_CODE_NO_INPUT));
           return -1;
         }
         break;
@@ -1560,16 +1568,27 @@ rec_read_chunk(whep_rec_t *r, int fd, int64_t *fpos, uint8_t *buf)
   return 1;
 }
 
-/* waits (up to 15 s) until the session is ready (see whep_rec_ops_t.ready); no lock held */
+/*
+ * Waits until the session is ready (see whep_rec_ops_t.ready); no lock held. Without a limit
+ * while the peer is not connected (a session which never connects ends, that stops the reader),
+ * up to 15 s for the control channel after the connection.
+ */
 static void
 rec_wait_ready(whep_rec_t *r)
 {
-  if (r->r_ops && r->r_ops->ready) {
-    int64_t t0 = getmonoclock();
+  int64_t t0 = 0;
+  int rd;
 
-    while (r->r_run && !r->r_ops->ready(r->r_opaque) &&
-           getmonoclock() - t0 < 15000000)
-      tvh_usleep(10000);
+  if (r->r_ops == NULL || r->r_ops->ready == NULL)
+    return;
+  while (r->r_run && (rd = r->r_ops->ready(r->r_opaque)) < 2) {
+    if (rd == 1) {
+      if (t0 == 0)
+        t0 = getmonoclock();
+      else if (getmonoclock() - t0 >= 15000000)
+        break;
+    }
+    tvh_usleep(10000);
   }
 }
 
@@ -1731,13 +1750,16 @@ rec_reader_thread(void *aux)
                  (r->r_scan_done || tpos < r->r_idx[r->r_nidx - 1].t_ms);
         if (in_idx) {
           ni = rec_idx_floor(r, tpos);
+          /* each direction ends at its own end (one entry only: both ends are the same) */
           if (ni <= 0) {
             ni = 0;
-            back_to_normal = dir < 0;
+            if (dir < 0)
+              back_to_normal = 1;
           }
           if (r->r_scan_done && ni >= r->r_nidx - 1) {
             ni = r->r_nidx - 1;
-            back_to_normal = dir > 0;
+            if (dir > 0)
+              back_to_normal = 1;
           }
           e = r->r_idx[ni];
         } else {

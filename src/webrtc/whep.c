@@ -1141,6 +1141,7 @@ typedef struct whep_sub {
   char                 su_chuuid[UUID_HEX_SIZE];
   char                 su_chname[128];
   char                 su_profile[48];
+  char                 su_prouuid[UUID_HEX_SIZE];  /* recording: the profile resolved at the start */
   int                  su_src_audio;
   int                  su_transcode;
   int                  su_vtc;
@@ -1914,6 +1915,22 @@ whep_pkt_is_b(int vcodec, const th_pkt_t *pkt)
 }
 
 /*
+ * timeline event: from the timeline position "from_tl" (90 kHz) on, the timeline is
+ * pts0 + ... : source time (90 kHz) = pts0 + timeline * rate/100 * dir (see the WHEP doc)
+ */
+static void
+whep_timeline_event(whep_session_t *ws, int64_t from_tl)
+{
+  char ev[256];
+
+  snprintf(ev, sizeof(ev), "{\"type\":\"timeline\",\"epoch\":%u,\"from_tl\":%"PRId64","
+           "\"pts0\":%"PRId64",\"rate\":%d,\"dir\":%d}", ws->ws_epoch, from_tl,
+           ws->ws_base_pts - ws->ws_dir * ws->ws_tl_base * ws->ws_rate / 100,
+           ws->ws_rate, ws->ws_dir);
+  whep_dc_send_str(ws, ev);
+}
+
+/*
  * New time base for the first frame of a new subscription. One timeline for
  * both tracks (video 90 kHz, audio scaled from the same ticks). It
  * continues after the last timestamp sent: at least one frame (40 ms)
@@ -1945,18 +1962,8 @@ whep_rebase(whep_session_t *ws, int64_t headroom)
   }
   ws->ws_lat_valid = 0;
   ws->ws_gate = 0;
-  /* timeline event: from the timeline position "from_tl" (90 kHz) on, the timeline is
-   * pts0 + ... : source time (90 kHz) = pts0 + timeline * rate/100 * dir (see the WHEP doc) */
-  {
-    char ev[256];
-
-    snprintf(ev, sizeof(ev), "{\"type\":\"timeline\",\"epoch\":%u,\"from_tl\":%"PRId64","
-             "\"pts0\":%"PRId64",\"rate\":%d,\"dir\":%d}", ws->ws_epoch, ws->ws_tl_base,
-             ws->ws_base_pts - ws->ws_dir * ws->ws_tl_base * ws->ws_rate / 100,
-             ws->ws_rate, ws->ws_dir);
-    whep_dc_send_str(ws, ev);
-    ws->ws_hold_until = getmonoclock() + WHEP_TL_HOLD;
-  }
+  whep_timeline_event(ws, ws->ws_tl_base);
+  ws->ws_hold_until = getmonoclock() + WHEP_TL_HOLD;
 }
 
 static uint32_t
@@ -2639,8 +2646,13 @@ whep_ts_speed(whep_session_t *ws, int speed)
   int64_t id;
   char out[96];
   htsmsg_t *r;
+  /*
+   * A change of the recording reader's own (the end of a trick play) while a command still waits in
+   * its slot is not the answer: the reader takes the command (and empties the slot) before it answers.
+   */
+  int own = ws->ws_cur && ws->ws_cur->su_rec && whep_rec_cmd_busy(ws->ws_cur->su_rec, 0);
 
-  if (whep_pend_take(ws, WHEP_PEND_SPEED, &id)) {
+  if (!own && whep_pend_take(ws, WHEP_PEND_SPEED, &id)) {
     r = whep_ctl_reply_new(id, 1, 1, NULL);
     htsmsg_add_s32(r, "speed", speed);
     whep_dc_send_msg(ws, r);
@@ -2677,6 +2689,8 @@ whep_ts_skip(whep_session_t *ws, const streaming_skip_t *skip)
   }
   whep_queue_free(&ws->ws_video);
   whep_audio_queues_free(ws);
+  /* an end of the recording at the old position (it may have come after the seek request) */
+  ws->ws_eof_pend = 0;
   whep_segment(ws, 1);
   ws->ws_in_burst = 0;
   ws->ws_pos = skip->time / 90;
@@ -3588,8 +3602,9 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
   /* the start event (hand-made JSON: tracks which are not sent are null) */
   {
     char vb[192] = "null", ab[400] = "null", tsb[1100] = "null";
-    char *out, *tr, *recj = NULL, recb[1200] = "";
+    char *out, *tr, *recj = NULL, recb[1200] = "", *proj;
     size_t osize = 1024 + 160 * ss->ss_num_components, tn = 0;
+    htsbuf_queue_t hq;
 
     if (ws->ws_video.es_index >= 0)
       snprintf(vb, sizeof(vb), "{\"codec\":\"%s\",\"passthrough\":%s,\"transcoded\":%s,"
@@ -3626,12 +3641,18 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
         snprintf(recb, sizeof(recb), ",\"recording\":%s", recj);
       free(recj);
     }
-    out = alloca(osize + 512 + sizeof(recb) + sizeof(tsb));
-    snprintf(out, osize + 512 + sizeof(recb) + sizeof(tsb),
-             "{\"type\":\"start\",\"epoch\":%u,\"channel\":\"%s\",\"profile\":\"%s\","
+    /* the profile name is the user's: a JSON string */
+    htsbuf_queue_init(&hq, 0);
+    htsbuf_append_and_escape_jsonstr(&hq, ws->ws_profile);
+    proj = htsbuf_to_string(&hq);
+    htsbuf_queue_flush(&hq);
+    out = alloca(osize + 512 + sizeof(recb) + sizeof(tsb) + strlen(proj));
+    snprintf(out, osize + 512 + sizeof(recb) + sizeof(tsb) + strlen(proj),
+             "{\"type\":\"start\",\"epoch\":%u,\"channel\":\"%s\",\"profile\":%s,"
              "\"video\":%s,\"audio\":%s,\"audio_tracks\":%s,\"mp2t\":%s,\"timeshift\":%s%s}",
-             ws->ws_epoch, ws->ws_chuuid, ws->ws_profile, vb, ab, tr, tsb,
+             ws->ws_epoch, ws->ws_chuuid, proj, vb, ab, tr, tsb,
              ws->ws_ts ? "true" : "false", recb);
+    free(proj);
     whep_dc_send_str(ws, out);
     /* the other fed audio m-lines (negotiated by renegotiation) */
     WHEP_FOREACH_ATR(ws, at, ai) {
@@ -4521,8 +4542,13 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   ws->ws_pick_explicit = explicit_pro != NULL;
   ws->ws_pick_atc_ok = 1;
   if (explicit_pro) {
-    /* the named stream profile decides about the video: transcoded when it has a video codec other than copy */
-    profile_t *xp = whep_profile_lookup(explicit_pro);
+    /*
+     * the stream profile decides about the video: transcoded when it has a video codec other than copy;
+     * the one the subscription gets, which the access rights may replace (whep_profile_allowed())
+     */
+    profile_t *xp = whep_profile_lookup(explicit_pro) == NULL ? NULL :
+                    profile_find_by_list(ws->ws_access->aa_profiles, explicit_pro,
+                                         "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
     const char *vc = xp ? idnode_get_str(&xp->pro_id, "pro_vcodec") : NULL;
     const char *ac = xp ? idnode_get_str(&xp->pro_id, "pro_acodec") : NULL;
 
@@ -4774,6 +4800,12 @@ whep_replay(whep_session_t *ws, whep_sub_t *su)
                      MAX(tl_now, ws->ws_tl_last + 3600 + 9000 + (int64_t)n * WHEP_REPLAY_STEP);
   ws->ws_tl_base = ws->ws_replay_tl - (nat_last - pts0);
   ws->ws_replay_n = n;
+  /*
+   * the mapping of the live packets (the cached pictures have a timing of their own, see
+   * whep_send_replay()): it holds from the last cached picture on, which it maps to "now" as well;
+   * sent before any packet (the hold of whep_rebase() covers it)
+   */
+  whep_timeline_event(ws, ws->ws_replay_tl);
   /*
    * The audio of the cache ends well before the last cached picture (audio muxed behind the video, or
    * a slower audio transcoder): a picture shown at once would run for that long without its audio, and
@@ -5164,7 +5196,7 @@ whep_rec_ev_busy(void *opaque)
   return de != NULL && de->de_sched_state == DVR_RECORDING;
 }
 
-/* no lock: the control channel of the session is open (connected, if the offer has none) */
+/* no lock: 2 the control channel of the session is open (connected, if the offer has none), 1 connected */
 static int
 whep_rec_ev_ready(void *opaque)
 {
@@ -5173,17 +5205,20 @@ whep_rec_ev_ready(void *opaque)
   int r;
 
   tvh_mutex_lock(&ws->ws_mutex);
-  r = ws->ws_closing ||
-      (ws->ws_connected && (ws->ws_dc >= 0 ? rtcIsOpen(ws->ws_dc) : !ws->ws_dc_offered));
+  if (ws->ws_closing ||
+      (ws->ws_connected && (ws->ws_dc >= 0 ? rtcIsOpen(ws->ws_dc) : !ws->ws_dc_offered)))
+    r = 2;
+  else
+    r = ws->ws_connected ? 1 : 0;
   tvh_mutex_unlock(&ws->ws_mutex);
   return r;
 }
 
-/* global_lock must be held */
+/* global_lock must be held; the profile resolved at the start (a seek rebuilds the chain with it) */
 static int
 whep_rec_chain(whep_session_t *ws, whep_sub_t *su, int *error)
 {
-  profile_t *pro = profile_find_by_list(ws->ws_access->aa_profiles, su->su_profile,
+  profile_t *pro = profile_find_by_list(ws->ws_access->aa_profiles, su->su_prouuid,
                                         "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
 
   if (pro == NULL)
@@ -5241,6 +5276,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   char uuid[UUID_HEX_SIZE], title[128];
   int src_audio, src_video, transcode, vtc, bdet, sync = 1;
   whep_sub_t *su;
+  profile_t *pro;
 
   strlcpy(uuid, htsmsg_get_str(ri, "uuid") ?: "", sizeof(uuid));
   strlcpy(title, htsmsg_get_str(ri, "title") ?: "", sizeof(title));
@@ -5255,6 +5291,10 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
   (void)ss;
+  /* by the full name (an unknown one is an error, like for a channel), before the playing one is replaced */
+  pro = whep_profile_allowed(ws, pname);
+  if (pro == NULL)
+    return -1;
 
   whep_demote_cur(ws, uuid, 0);
 
@@ -5265,7 +5305,8 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   TAILQ_INIT(&su->su_agop);
   strlcpy(su->su_chuuid, uuid, sizeof(su->su_chuuid));
   strlcpy(su->su_chname, title, sizeof(su->su_chname));
-  strlcpy(su->su_profile, pname, sizeof(su->su_profile));
+  strlcpy(su->su_profile, profile_get_name(pro), sizeof(su->su_profile));   /* the one in use (ACL fallback) */
+  idnode_uuid_as_str(&pro->pro_id, su->su_prouuid);
   su->su_src_audio = src_audio;
   su->su_transcode = transcode;
   su->su_vtc = vtc;
@@ -7409,9 +7450,10 @@ whep_ctl_audio(whep_session_t *ws, htsmsg_t *m, int64_t id)
 {
   const char *lang = htsmsg_get_str(m, "lang"), *err = NULL;
   int64_t idx = -1;
-  int has_idx = htsmsg_get_s64(m, "index", &idx) == 0, k, kind = -1, i;
+  int has_idx = htsmsg_get_s64(m, "index", &idx) == 0, k, kind = -1, i, ai;
   const streaming_start_component_t *ssc, *sel = NULL;
   streaming_start_t *ss;
+  whep_track_t *at;
   char buf[512];
   htsmsg_t *r, *a;
 
@@ -7445,6 +7487,16 @@ whep_ctl_audio(whep_session_t *ws, htsmsg_t *m, int64_t id)
     }
     if (sel == NULL && err == NULL)
       err = "no such audio stream";
+    /* a stream feeds one m-line only (the packets go to the first which has it) */
+    if (sel) {
+      WHEP_FOREACH_ATR(ws, at, ai) {
+        if (at != &ws->ws_audio && at->es_index == sel->es_index) {
+          sel = NULL;
+          err = "the audio stream is on another audio m-line";
+          break;
+        }
+      }
+    }
   }
   if (sel) {
     if (lang && lang[0])
@@ -7618,20 +7670,23 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
     err = "busy";             /* the reader takes one command of a kind at a time */
   if (err == NULL) {
     tvh_mutex_lock(&ws->ws_mutex);
-    if (whep_pend_add(ws, id, kind))
+    if (whep_pend_add(ws, id, kind)) {
       err = "busy";
-    else if (!isspeed)
-      ws->ws_eof_pend = 0;      /* a seek: the reader sends the end again when it gets there */
+    } else if (su->su_rec) {
+      /* with the reply waiting: whep_ts_speed() tells the answer by the command slot of the reader */
+      tvhdebug(LS_WEBRTC, "whep: session %s: timeshift %s", ws->ws_id, type);
+      if (isspeed) {
+        whep_rec_set_speed(su->su_rec, speed);
+      } else {
+        ws->ws_eof_pend = 0;    /* a seek: the reader sends the end again when it gets there */
+        whep_rec_seek(su->su_rec, skip.type == SMT_SKIP_REL_TIME, skip.time / 90);
+      }
+    }
     tvh_mutex_unlock(&ws->ws_mutex);
   }
-  if (err == NULL) {
+  if (err == NULL && su->su_rec == NULL) {
     tvhdebug(LS_WEBRTC, "whep: session %s: timeshift %s", ws->ws_id, type);
-    if (su->su_rec) {
-      if (isspeed)
-        whep_rec_set_speed(su->su_rec, speed);
-      else
-        whep_rec_seek(su->su_rec, skip.type == SMT_SKIP_REL_TIME, skip.time / 90);
-    } else if (isspeed)
+    if (isspeed)
       subscription_set_speed(su->su_sub, speed);
     else
       subscription_set_skip(su->su_sub, &skip);

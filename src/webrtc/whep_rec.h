@@ -37,8 +37,9 @@ typedef struct whep_rec_ops {
    */
   int (*busy)(void *opaque);
   /*
-   * the control channel is open, or the peer is connected and has none:
-   * nothing is sent before (called without locks)
+   * 2: the control channel is open, or the peer is connected and has none
+   * (nothing is sent before), 1: connected, the control channel is not open
+   * yet, 0: not connected (called without locks)
    */
   int (*ready)(void *opaque);
 } whep_rec_ops_t;
