@@ -147,6 +147,7 @@
 #define WHEP_PLI_MIN_INTERVAL    ms2mono(500)
 #define WHEP_MAX_EQ_DELAY        ms2mono(300)  /* A/V lag equalization limit (passed through) */
 #define WHEP_PACE_MAX            ms2mono(120)  /* largest arrival burst which is paced out */
+#define WHEP_NEXT_SETTLE         1300000       /* us: a new transcoder delivers steadily from then on (make before break) */
 #define WHEP_GATE_MAX            ms2mono(3000) /* the first track waits this long for the other (lag unknown until then) */
 #define WHEP_MAX_EQ_DELAY_TC     ms2mono(4000) /* the same for transcoded sessions: the tracks arrive
                                                 * seconds apart (DVB sends the video up to ~2 s before the audio,
@@ -167,7 +168,7 @@
 #define WHEP_PEND_SPEED          1
 #define WHEP_PEND_SKIP           2             /* seek */
 #define WHEP_PEND_LIVE           3
-#define WHEP_AGOP_MAX            64            /* cached audio packets of a prepared subscription */
+#define WHEP_AGOP_MAX            160           /* cached audio packets of a prepared subscription */
 #define WHEP_MAX_ATR             8             /* audio m-lines of a session (ws_audio + ws_aux) */
 #define WHEP_RENEG_TIMEOUT       sec2mono(3)   /* no answer to the offer: fast start behaviour continues */
 #define WHEP_RENEG_RETRY         sec2mono(5)   /* offer again after an unanswered one */
@@ -1055,6 +1056,7 @@ typedef struct whep_track {
   uint32_t an_off, an_clock;
   int64_t  an_lat;
   int64_t  last_arrival;  /* monotonic time of the last packet */
+  int64_t  last_tl;       /* timeline of the last packet accepted */
   int64_t  gap_max;
   whep_pend_t *q_head, *q_tail;
   int64_t  q_due_last;
@@ -1110,6 +1112,7 @@ typedef struct whep_sub {
   unsigned             su_gop_n;
   size_t               su_gop_bytes;
   int                  su_gop_key;         /* su_gop starts with a keyframe */
+  int64_t              su_key0;            /* when the first keyframe arrived (make before break: the pipeline settles) */
   int                  su_idr_seen;        /* IDR pictures in the stream */
   unsigned             su_i_noidr;         /* I pictures which are no IDR pictures */
 } whep_sub_t;
@@ -1270,11 +1273,17 @@ typedef struct whep_session {
   whep_sub_t          *ws_cur;           /* active subscription (feeds the tracks) */
   whep_sub_t          *ws_standby;       /* subscribed before the connection is up: activated then */
   int                  ws_activate_req;  /* connection is up: activate ws_standby */
+  whep_sub_t          *ws_next;          /* make before break: the new subscription runs next to ws_cur until its first keyframe */
+  int64_t              ws_next_since;
+  int                  ws_next_ready;    /* ws_next has a keyframe (and audio) cached: switch now */
+  int                  ws_next_sw;       /* ws_next replaces the passthrough video (switch_tc) */
   int                  ws_prep_work;     /* prepared subscription failed/expired */
   TAILQ_HEAD(, whep_sub) ws_preps;       /* prepared subscriptions (not active) */
   int                  ws_replay_n;      /* GOP replay in progress: packets, 0 if not */
   int                  ws_replay_i;
   int64_t              ws_replay_tl;     /* timeline of the last replayed packet */
+  int                  ws_mbb;           /* the subscription takes over from a running one (make before break) */
+  int                  ws_mbb_feed;      /* the cached packets of the new subscription are fed: no lag samples */
   int                  ws_vdelay_set;
 
   /* timeshift of the active subscription: pause, seek and trick play */
@@ -2043,15 +2052,27 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
    */
   if (t != &ws->ws_video && ws->ws_base_video && tl < ws->ws_tl_base)
     return;
+  /*
+   * A new transcoder starts with a burst of Opus silence frames (3 bytes) which run ahead of the real time:
+   * sent at once, they fill the receiver's audio buffer with up to a second which it then takes seconds to
+   * play out (audio late against the video, settling slowly). One frame is enough to set the lag; the
+   * rest of the burst is dropped, the receiver conceals the gap.
+   */
+  if (t != &ws->ws_video && tc && len <= 3 && t->lag_valid && t->last_arrival && now - ws->ws_mono0 < 500000 &&
+      now - t->last_arrival < 3000)
+    return;
   if (t->lag_valid && (int32_t)(ts - t->rtp_prev) < 0)
     return; /* would go back in time (audio before the video key frame) */
   t->rtp_prev = ts;
+  t->last_tl = tl;
   if (t->last_arrival && now - t->last_arrival > t->gap_max)
     t->gap_max = now - t->last_arrival;
   t->last_arrival = now;
 
   sample = now - (ws->ws_mono0 + tl * 100 / 9);
-  if (!t->lag_valid) {
+  if (ws->ws_mbb_feed && t->lag_valid) {
+    /* cached packet of the new subscription: it says nothing about the lag */
+  } else if (!t->lag_valid) {
     t->lag = sample;
     t->lag_valid = 1;
     t->jit = 0;
@@ -2066,7 +2087,9 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
    * instead of being sent in the burst: the receiver sees an even stream and
    * keeps its jitter buffer (and, through A/V sync, the other track's) small.
    */
-  if (!tc)
+  if (ws->ws_mbb_feed) {
+    /* keep it */
+  } else if (!tc)
     t->jit = 0;
   else if (sample - t->lag > t->jit)
     t->jit = MIN(sample - t->lag, WHEP_PACE_MAX);
@@ -3109,10 +3132,12 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
   ws->ws_mp2t.es_index = -1;
   whep_audio_unassign(ws);
   ws->ws_video_key = 0;
-  ws->ws_have_base = 0;
   ws->ws_vdelay_set = 0;
-  whep_queue_free(&ws->ws_video);
-  whep_audio_queues_free(ws);
+  if (!ws->ws_mbb) {            /* make before break: the time base and the queues go on */
+    ws->ws_have_base = 0;
+    whep_queue_free(&ws->ws_video);
+    whep_audio_queues_free(ws);
+  }
   h264_idr_reset(ws->ws_idr);
   __atomic_store_n(&ws->ws_idr_need_key, 0, __ATOMIC_RELAXED);
 
@@ -3791,6 +3816,47 @@ whep_sub_set_start(whep_sub_t *su, streaming_start_t *ss)
 }
 
 /*
+ * Make before break: the subscription which replaces the active one is
+ * ready when it has the start message, a keyframe and some audio cached.
+ * Returns 1 when the housekeeping thread has to be woken. ws_mutex is held.
+ */
+static int
+whep_next_check(whep_sub_t *su)
+{
+  whep_session_t *ws = su->su_ws;
+
+  if (su != ws->ws_next || ws->ws_next_ready || su->su_ss == NULL || !su->su_gop_key)
+    return 0;
+  /*
+   * The pipeline of a new transcoder delivers its first pictures quickly (they come from the start
+   * burst) and settles at its normal delay after a moment, which leaves a hole of up to a second in the
+   * pictures: take over when it has settled.
+   */
+  if (!su->su_key0)
+    su->su_key0 = getmonoclock();
+  if (su->su_vtc && getmonoclock() - su->su_key0 < WHEP_NEXT_SETTLE)
+    return 0;
+  if (su->su_aidx >= 0 && su->su_agop_n < 2)
+    return 0;
+  if (su->su_aidx >= 0 && ws->ws_cur && !TAILQ_EMPTY(&su->su_gop)) {
+    /* the audio of the new subscription has to reach the audio sent so far (no gap at the switch):
+     * the keyframe will follow the last picture of the stream, the audio is where its PTS says */
+    whep_track_t *at = whep_audio_ref(ws);
+    th_pkt_t *kp = TAILQ_FIRST(&su->su_gop)->pr_pkt;
+    th_pktref_t *pr = TAILQ_LAST(&su->su_agop, th_pktref_queue);
+    th_pkt_t *ap = pr ? pr->pr_pkt : NULL;
+    int64_t kts = kp->pkt_pts != PTS_UNSET ? kp->pkt_pts : kp->pkt_dts;
+    int64_t apts = ap ? (ap->pkt_pts != PTS_UNSET ? ap->pkt_pts : ap->pkt_dts) : PTS_UNSET;
+
+    if (at && at->lag_valid && at->frames > 0 && ws->ws_video.frames > 0 &&
+        (apts == PTS_UNSET || kts == PTS_UNSET || ws->ws_tl_last + 3600 + (apts - kts) < at->last_tl))
+      return 0;
+  }
+  ws->ws_next_ready = 1;
+  return 1;
+}
+
+/*
  * Stream message of a subscription which is not (yet) active: remember the
  * start message and the video packets since the last keyframe. Returns 1
  * when the housekeeping thread has to be woken. ws_mutex is held.
@@ -3824,6 +3890,8 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
       pkt_ref_inc(pkt);
       pktref_enqueue(&su->su_agop, pkt);
       su->su_agop_n++;
+      if (whep_next_check(su))
+        return 1;
       break;
     }
     if (pkt->pkt_componentindex != su->su_vidx)
@@ -3833,7 +3901,8 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
       /* a prepared channel which needs the video transcoding: prepare it again */
       whep_bcache_set(su->su_chuuid, 1);
       su->su_redo = su->su_failed = 1;
-      su->su_ws->ws_prep_work = 1;
+      if (su != su->su_ws->ws_next)
+        su->su_ws->ws_prep_work = 1;
       strlcpy(su->su_fail_txt, "B frames", sizeof(su->su_fail_txt));
       return 1;
     }
@@ -3869,6 +3938,8 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
     pktref_enqueue(&su->su_gop, pkt);
     su->su_gop_n++;
     su->su_gop_bytes += len;
+    if (whep_next_check(su))
+      return 1;
     break;
   case SMT_STOP:
     whep_sub_gop_clear(su);
@@ -3883,7 +3954,8 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
     strlcpy(su->su_fail_txt, sm->sm_type == SMT_EXIT ? "exit" : streaming_code2txt(sm->sm_code),
             sizeof(su->su_fail_txt));
     su->su_failed = 1;
-    su->su_ws->ws_prep_work = 1;
+    if (su != su->su_ws->ws_next)
+        su->su_ws->ws_prep_work = 1;
     return 1;
   default:
     break;
@@ -4182,12 +4254,28 @@ whep_sub_destroy(whep_sub_t *su)
   free(su);
 }
 
+/* global_lock must be held: drop the subscription which was to replace the active one */
+static void
+whep_next_drop(whep_session_t *ws)
+{
+  whep_sub_t *su;
+
+  tvh_mutex_lock(&ws->ws_mutex);
+  su = ws->ws_next;
+  ws->ws_next = NULL;
+  ws->ws_next_ready = 0;
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (su)
+    whep_sub_destroy(su);
+}
+
 /* global_lock must be held: release the active subscription */
 static void
 whep_unsubscribe(whep_session_t *ws)
 {
   whep_sub_t *su;
 
+  whep_next_drop(ws);
   tvh_mutex_lock(&ws->ws_mutex);
   su = ws->ws_cur;
   ws->ws_cur = NULL;
@@ -4288,8 +4376,8 @@ whep_replay(whep_session_t *ws, whep_sub_t *su)
   whep_rebase(ws, 0);
   /* the last cached picture lands "now", live pictures follow naturally */
   tl_now = (getmonoclock() - ws->ws_mono0) * 9 / 100;
-  ws->ws_replay_tl = MAX(tl_now, ws->ws_tl_last + 3600 + 9000 +
-                                 (int64_t)n * WHEP_REPLAY_STEP);
+  ws->ws_replay_tl = ws->ws_mbb ? ws->ws_tl_last + 3600 + (int64_t)n * WHEP_REPLAY_STEP :
+                     MAX(tl_now, ws->ws_tl_last + 3600 + 9000 + (int64_t)n * WHEP_REPLAY_STEP);
   ws->ws_tl_base = ws->ws_replay_tl - (nat_last - pts0);
   ws->ws_replay_n = n;
   i = 0;
@@ -4328,6 +4416,62 @@ whep_replay(whep_session_t *ws, whep_sub_t *su)
 }
 
 /*
+ * Make before break: the cached pictures of the new subscription (from its keyframe) and its cached
+ * audio continue the stream: the timeline is the one of the running stream (the keyframe follows the
+ * last picture accepted, the timestamps of the subscriptions are not comparable), the lags of the
+ * tracks stay (the audio comes from the same source), the pictures and audio packets queued for the
+ * equalization of the old stream go out as scheduled, the new ones are queued behind them. Pictures
+ * in front of the keyframe in the cache do not exist, the audio before it is sent when it is newer
+ * than the last audio sent.
+ * Returns 0 if it is not possible (the cached GOP is replayed then). ws_mutex held.
+ */
+static int
+whep_mbb_feed(whep_session_t *ws, whep_sub_t *su)
+{
+  th_pktref_t *pr;
+  th_pkt_t *first = NULL;
+  whep_track_t *vt = &ws->ws_video, *at;
+  int64_t pts0, vdelay, vts0, tl_idr;
+  char ev[256];
+
+  at = whep_audio_ref(ws);
+  if (!vt->lag_valid || !ws->ws_have_base || vt->frames == 0 || ws->ws_vmpv || ws->ws_trick ||
+      (whep_audio_active(ws) && !at->lag_valid))
+    return 0;
+  TAILQ_FOREACH(pr, &su->su_gop, pr_link) {
+    first = pr->pr_pkt;
+    break;
+  }
+  if (first == NULL || !su->su_gop_key)
+    return 0;
+  pts0 = first->pkt_pts != PTS_UNSET ? first->pkt_pts : first->pkt_dts;
+  if (pts0 == PTS_UNSET)
+    return 0;
+  vdelay = (first->pkt_dts != PTS_UNSET && pts0 > first->pkt_dts) ? pts0 - first->pkt_dts : 0;
+  vts0 = first->pkt_dts != PTS_UNSET ? first->pkt_dts + vdelay : pts0;
+  tl_idr = ws->ws_tl_last + 3600;
+  ws->ws_have_base = 1;
+  ws->ws_base_video = 0;            /* the audio before the keyframe is needed as well */
+  ws->ws_base_pts = vts0;
+  ws->ws_tl_base = tl_idr;
+  ws->ws_vdelay_set = 0;
+  snprintf(ev, sizeof(ev), "{\"type\":\"timeline\",\"epoch\":%u,\"from_tl\":%"PRId64","
+           "\"pts0\":%"PRId64",\"rate\":%d,\"dir\":%d}", ws->ws_epoch, ws->ws_tl_base,
+           ws->ws_base_pts - ws->ws_dir * ws->ws_tl_base * ws->ws_rate / 100, ws->ws_rate, ws->ws_dir);
+  whep_dc_send_str(ws, ev);
+  ws->ws_hold_until = getmonoclock() + WHEP_TL_HOLD;
+  ws->ws_mbb_feed = 1;
+  TAILQ_FOREACH(pr, &su->su_gop, pr_link)
+    whep_packet(ws, pr->pr_pkt);
+  TAILQ_FOREACH(pr, &su->su_agop, pr_link)
+    whep_packet(ws, pr->pr_pkt);
+  ws->ws_mbb_feed = 0;
+  tvhinfo(LS_WEBRTC, "whep: session %s: switched: keyframe pts %"PRId64" at timeline %"PRId64" (%d pictures, %d audio packets)",
+          ws->ws_id, vts0, tl_idr, su->su_gop_n, su->su_agop_n);
+  return 1;
+}
+
+/*
  * The subscription feeds the tracks from now on (a new epoch). With a
  * prepared subscription the start message and the cached GOP are processed
  * here, otherwise the first live messages do it. No global_lock needed.
@@ -4361,13 +4505,16 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
   strlcpy(ws->ws_chuuid, su->su_chuuid, sizeof(ws->ws_chuuid));
   free(ws->ws_channel);
   ws->ws_channel = tvh_strdup(su->su_chname);
-  whep_queue_free(&ws->ws_video);
-  whep_audio_queues_free(ws);
+  if (!ws->ws_mbb) {
+    whep_queue_free(&ws->ws_video);   /* make before break: the packets queued go out as scheduled */
+    whep_audio_queues_free(ws);
+  }
   ws->ws_video.es_index = -1;
   ws->ws_mp2t.es_index = -1;
   whep_audio_unassign(ws);
   ws->ws_video_key = 0;
-  ws->ws_have_base = 0;
+  if (!ws->ws_mbb)
+    ws->ws_have_base = 0;
   ws->ws_vdelay_set = 0;
   tvhinfo(LS_WEBRTC, "whep: session %s: epoch %u: channel '%s', profile '%s'%s",
           ws->ws_id, ws->ws_epoch, su->su_chname, su->su_profile,
@@ -4378,7 +4525,8 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
     wake = 1;
   } else if (su->su_ss) {
     whep_start(ws, su->su_ss);
-    whep_replay(ws, su);
+    if (!ws->ws_mbb || !whep_mbb_feed(ws, su))
+      whep_replay(ws, su);
   }
   whep_sub_gop_clear(su);
   tvh_mutex_unlock(&ws->ws_mutex);
@@ -4472,6 +4620,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
 /* ------------------------------------------------------------------ */
 
 static void whep_demote_cur(whep_session_t *ws, const char *newch, int keep);
+static int whep_next_due(whep_session_t *ws, int64_t now);
 
 static int
 whep_rec_src_video(whep_rec_t *rec)
@@ -4810,6 +4959,7 @@ whep_demote_cur(whep_session_t *ws, const char *newch, int keep)
   int64_t now = getmonoclock();
   int shifted;
 
+  whep_next_drop(ws);
   tvh_mutex_lock(&ws->ws_mutex);
   su = ws->ws_cur;
   shifted = ws->ws_ts && (ws->ws_speed != 100 || whep_ts_shift(ws) > 1000);
@@ -5191,7 +5341,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
   if (now - ws->ws_bwe_evt >= (est != ws->ws_bwe.est_bps ? 1000000 : 3000000))
     whep_bwe_event(ws, est, now);
   if (mode == 0 || !age_ok || ws->ws_bwe_req || ws->ws_cur == NULL || ws->ws_cur->su_rec ||
-      ws->ws_closing || ws->ws_ctl_busy || ws->ws_standby)
+      ws->ws_closing || ws->ws_ctl_busy || ws->ws_standby || ws->ws_next)
     return;
 
   /* audio */
@@ -5388,7 +5538,7 @@ whep_thread(void *aux)
       TAILQ_FOREACH(ws, &whep_sessions, ws_link) {
         tvh_mutex_lock(&ws->ws_mutex);
         if (!ws->ws_closing && (ws->ws_ctl_n || ws->ws_sub_failed || ws->ws_switch_tc || ws->ws_bwe_req ||
-                                ws->ws_activate_req || ws->ws_prep_work ||
+                                ws->ws_activate_req || ws->ws_prep_work || whep_next_due(ws, getmonoclock()) ||
                                 whep_reneg_due(ws) || (ws->ws_retune && ws->ws_cur) ||
                                 whep_pend_due(ws, getmonoclock()) ||
                                 whep_prep_due(ws, getmonoclock()))) {
@@ -6889,13 +7039,149 @@ whep_ctl_message(whep_session_t *ws, const char *text)
   htsmsg_destroy(m);
 }
 
+/*
+ * Make before break. A change of the profile (passthrough <-> transcoding, the size, QP or bitrate
+ * of the VAAPI encoder, the audio codec) starts the new subscription next to the active one, which
+ * keeps sending. When the new one has a keyframe (and audio) it takes over at that picture: no
+ * stop of the stream, no wait for a keyframe, the RTP timeline goes on (see whep_rebase()).
+ */
+#define WHEP_NEXT_TIMEOUT  10000000   /* us: the new subscription gets no keyframe: the old way */
+
+/* ws_mutex held */
+static int
+whep_next_due_locked(whep_session_t *ws, int64_t now)
+{
+  return ws->ws_next && (ws->ws_next_ready || ws->ws_next->su_failed ||
+                         now - ws->ws_next_since > WHEP_NEXT_TIMEOUT);
+}
+
+static int
+whep_next_due(whep_session_t *ws, int64_t now)
+{
+  return whep_next_due_locked(ws, now);
+}
+
+/* global_lock held: the old way, the active subscription is replaced after a stop */
+static void
+whep_switch_hard(whep_session_t *ws, int sw)
+{
+  channel_t *ch;
+  int error = 0, prepared;
+
+  tvh_mutex_lock(&ws->ws_mutex);
+  if (sw)
+    whep_dc_event_stop(ws, "codec-change", "switching to video transcoding");
+  else
+    whep_dc_event_stop(ws, "bandwidth", "adapting to the bandwidth of the client");
+  ws->ws_force_new = 1;
+  tvh_mutex_unlock(&ws->ws_mutex);
+  ch = ws->ws_cur ? channel_find_by_uuid(ws->ws_chuuid) : NULL;
+  if (!ch || whep_do_tune(ws, ch, NULL, sw, 0, 0, &prepared, &error)) {
+    if (ch) {
+      tvh_mutex_lock(&ws->ws_mutex);
+      whep_dc_event_stop(ws, "error", "unable to switch to video transcoding");
+      tvh_mutex_unlock(&ws->ws_mutex);
+    }
+  }
+}
+
+/* global_lock held: start the new subscription. Returns 0 if it runs, -1: do it the old way */
+static int
+whep_next_start(whep_session_t *ws, int sw)
+{
+  const char *mode, *vmode, *pname;
+  char chuuid[UUID_HEX_SIZE];
+  int src_audio, src_video, transcode, vtc, bdet, rc, error = 0;
+  uint32_t ts_period;
+  whep_sub_t *su = NULL;
+  channel_t *ch;
+
+  tvh_mutex_lock(&ws->ws_mutex);
+  rc = ws->ws_cur == NULL || ws->ws_cur->su_rec || (ws->ws_ts && (ws->ws_speed != 100 || whep_ts_shift(ws) > 4000)) || ws->ws_next || ws->ws_trick || ws->ws_connected == 0;
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (rc) {
+    return -1;
+  }
+  ch = channel_find_by_uuid(ws->ws_chuuid);
+  if (ch == NULL)
+    return -1;
+  idnode_uuid_as_str(&ch->ch_id, chuuid);
+  src_audio = whep_best_audio_type(ws, ch);
+  src_video = whep_source_video(ch);
+  pname = whep_pick_profile(ws, chuuid, src_audio, src_video, NULL, sw, &transcode, &vtc, &bdet, &mode, &vmode);
+  tvhinfo(LS_WEBRTC, "whep: session %s: channel '%s': source audio %s video %s, %s, %s, profile '%s' (make before break)",
+          ws->ws_id, channel_get_name(ch, channel_blank_name),
+          src_audio == SCT_NONE ? "unknown" : streaming_component_type2txt(src_audio),
+          src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
+          mode, vmode, pname);
+  ts_period = ws->ws_ts_on ? whep_ts_period() : 0;
+  if (whep_sub_create(ws, ch, pname, src_audio, transcode, vtc, bdet, 0, ts_period, &su, &error))
+    return -1;
+  tvh_mutex_lock(&ws->ws_mutex);
+  ws->ws_next = su;
+  ws->ws_next_since = getmonoclock();
+  ws->ws_next_ready = 0;
+  ws->ws_next_sw = sw;
+  tvh_mutex_unlock(&ws->ws_mutex);
+  return 0;
+}
+
+/* housekeeping thread, global_lock held, ws_next is due */
+static void
+whep_next_finish(whep_session_t *ws)
+{
+  whep_sub_t *next, *old;
+  int ready, sw;
+  int64_t since;
+
+  tvh_mutex_lock(&ws->ws_mutex);
+  next = ws->ws_next;
+  ready = ws->ws_next_ready;
+  sw = ws->ws_next_sw;
+  since = ws->ws_next_since;
+  old = ws->ws_cur;
+  if (next == NULL || ws->ws_closing || old == NULL) {
+    tvh_mutex_unlock(&ws->ws_mutex);
+    if (next)
+      whep_next_drop(ws);
+    return;
+  }
+  if (ready)
+    ws->ws_next = NULL;
+  ws->ws_next_ready = 0;
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (!ready && next->su_redo) {
+    /* B frames found in the passthrough video: the profile is chosen again (now with the transcoder) */
+    whep_next_drop(ws);
+    if (whep_next_start(ws, sw) == 0)
+      return;
+    whep_switch_hard(ws, sw);
+    return;
+  }
+  if (!ready) {
+    tvhinfo(LS_WEBRTC, "whep: session %s: the new subscription did not start (%s): switching the old way",
+            ws->ws_id, next->su_failed ? next->su_fail_txt : "no keyframe");
+    whep_next_drop(ws);
+    whep_switch_hard(ws, sw);
+    return;
+  }
+  tvhinfo(LS_WEBRTC, "whep: session %s: make before break: profile '%s' takes over after %"PRId64" ms (%u cached pictures)",
+          ws->ws_id, next->su_profile, (getmonoclock() - since) / 1000, next->su_gop_n);
+  next->su_expire = 0;
+  next->su_listed = 0;
+  ws->ws_mbb = 1;
+  whep_activate(ws, next);
+  ws->ws_mbb = 0;
+  whep_sub_destroy(old);
+}
+
 /* housekeeping thread, ws_ctl_busy is set */
 static void
 whep_ctl_run(whep_session_t *ws)
 {
   whep_ctl_msg_t *cm;
   whep_sub_t *standby = NULL;
-  int failed, sw, bw, prep_work, retune;
+  int failed, sw, bw, prep_work, retune, nextdue;
 
   tvh_mutex_lock(&ws->ws_mutex);
   failed = ws->ws_sub_failed;
@@ -6925,28 +7211,18 @@ whep_ctl_run(whep_session_t *ws)
   if (bw && !sw && ws->ws_cur && ws->ws_cur->su_rec)
     bw = 0;
   if ((sw || bw) && !failed) {
-    channel_t *ch;
-    int error = 0, prepared;
-
-    tvh_mutex_lock(&ws->ws_mutex);
-    if (bw && !sw)
-      whep_dc_event_stop(ws, "bandwidth", "adapting to the bandwidth of the client");
-    else
-      whep_dc_event_stop(ws, "codec-change", "switching to video transcoding");
-    ws->ws_force_new = 1;
-    tvh_mutex_unlock(&ws->ws_mutex);
     tvh_mutex_lock(&global_lock);
-    ch = ws->ws_cur ? channel_find_by_uuid(ws->ws_chuuid) : NULL;
-    if (ch && !whep_do_tune(ws, ch, NULL, sw, 0, 0, &prepared, &error)) {
-      tvh_mutex_unlock(&global_lock);
-    } else {
-      tvh_mutex_unlock(&global_lock);
-      if (ch) {
-        tvh_mutex_lock(&ws->ws_mutex);
-        whep_dc_event_stop(ws, "error", "unable to switch to video transcoding");
-        tvh_mutex_unlock(&ws->ws_mutex);
-      }
-    }
+    if (whep_next_start(ws, sw))
+      whep_switch_hard(ws, sw);
+    tvh_mutex_unlock(&global_lock);
+  }
+  tvh_mutex_lock(&ws->ws_mutex);
+  nextdue = whep_next_due_locked(ws, getmonoclock());
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (nextdue && !failed) {
+    tvh_mutex_lock(&global_lock);
+    whep_next_finish(ws);
+    tvh_mutex_unlock(&global_lock);
   }
   if (failed) {
     tvh_mutex_lock(&global_lock);
