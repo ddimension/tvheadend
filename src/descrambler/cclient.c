@@ -606,9 +606,18 @@ static void
 cc_flush_services(cclient_t *cc)
 {
   cc_service_t *ct;
+  cc_ecm_pid_t *ep;
+  cc_ecm_section_t *es;
 
-  LIST_FOREACH(ct, &cc->cc_services, cs_link)
+  LIST_FOREACH(ct, &cc->cc_services, cs_link) {
+    /* a new session: no request of the old one is answered any more */
+    LIST_FOREACH(ep, &ct->cs_ecm_pids, ep_link)
+      LIST_FOREACH(es, &ep->ep_sections, es_link) {
+        es->es_pending = 0;
+        es->es_data_len = 0;    /* sent again, not a duplicate */
+      }
     descrambler_flush_table_data(ct->td_service);
+  }
 }
 
 /**
