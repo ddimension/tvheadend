@@ -38,8 +38,10 @@
  * thread, which continues behind the end of recordings in progress.
  *
  * A recording in several files (tvheadend was restarted while recording) is
- * read as one byte stream, the files one after the other: the PTS jump at a
- * file boundary is removed like the one of an ad break.
+ * read as one byte stream, the files one after the other. The index removes
+ * the PTS jump at a file boundary like the one of an ad break; the reader
+ * shifts the timestamps of a file after such a jump by the same amount, so
+ * that playback runs on the time axis of the index (no wait for the gap).
  */
 
 #include "tvheadend.h"
@@ -73,6 +75,8 @@
 #define REC_COARSE_WIN      (192 * 1024)
 #define REC_SCAN_BLOCK      (4 * 1024 * 1024)
 #define REC_WAIT_SCAN_MAX   2600000             /* us a seek waits for the index scan */
+#define REC_SEEK_DEADLINE   4500000             /* us a seek may take to move the reader (the session
+                                                   answers "timeout" after 5 s) */
 #define REC_NOAV_CHUNKS     1024                /* chunks fed without a picture or sound out (~64 MB) */
 #define REC_DISC_BACK       90000               /* same limits as tsfix */
 #define REC_DISC_FWD        (2 * 90000)
@@ -81,6 +85,8 @@ typedef struct rec_file {
   char                 *path;
   int64_t               base;         /* offset of its first byte in the joined byte stream */
   int64_t               size;         /* whole TS packets of the file; the last one: -1 (it may grow) */
+  int64_t               adj;          /* added to its timestamps (90 kHz, 33 bit): it continues the file
+                                         before on the time axis of the index (the gap of a restart removed) */
 } rec_file_t;
 
 typedef struct rec_idx {
@@ -114,6 +120,8 @@ struct whep_rec {
   int                   r_idx_pid;    /* PID the index is built from (video, else the first audio) */
   int                   r_idx_video;
   int                   r_naudio;
+  int                   r_adj;        /* a file has timestamps to shift */
+  uint8_t               r_es_pids[8192 / 8]; /* PES PIDs (bit set) */
 
   const whep_rec_ops_t *r_ops;
   void                 *r_opaque;
@@ -158,7 +166,9 @@ struct whep_rec {
   int                   r_cmd_speed;  /* new speed, INT_MIN none */
   int                   r_cmd_seek;   /* 1 abs, 2 rel, 0 none */
   int64_t               r_cmd_seek_ms;
+  int64_t               r_cmd_seek_at; /* when the seek command came */
   int                   r_seeking;    /* the reader works on a seek command (its answer not sent yet) */
+  int64_t               r_seek_until; /* reader only: the seek must move it before this, 0 none */
   int64_t               r_start_ms;   /* position the reader starts at */
 
   /* pacer */
@@ -482,16 +492,173 @@ rec_probe_pmt(const char *path, elementary_set_t *set)
   return pr.got_pmt;
 }
 
-/* the same streams (PIDs and types, in PMT order) */
+static int64_t rec_probe_pts(whep_rec_t *r, const uint8_t *buf, size_t n, int64_t base, int64_t *off);
+
+/* the same streams, in any PMT order: by PID the type, language and subtitle pages */
 static int
 rec_same_streams(const elementary_set_t *a, const elementary_set_t *b)
 {
-  const elementary_stream_t *x = TAILQ_FIRST(&a->set_all), *y = TAILQ_FIRST(&b->set_all);
+  const elementary_stream_t *x, *y;
+  int na = 0, nb = 0;
 
-  for (; x && y; x = TAILQ_NEXT(x, es_link), y = TAILQ_NEXT(y, es_link))
-    if (x->es_pid != y->es_pid || x->es_type != y->es_type)
+  if (a->set_pcr_pid != b->set_pcr_pid)
+    return 0;
+  TAILQ_FOREACH(y, &b->set_all, es_link)
+    nb++;
+  TAILQ_FOREACH(x, &a->set_all, es_link) {
+    na++;
+    TAILQ_FOREACH(y, &b->set_all, es_link)
+      if (y->es_pid == x->es_pid)
+        break;
+    if (y == NULL || x->es_type != y->es_type || strcmp(x->es_lang, y->es_lang) ||
+        x->es_composition_id != y->es_composition_id || x->es_ancillary_id != y->es_ancillary_id)
       return 0;
-  return x == NULL && y == NULL && a->set_pcr_pid == b->set_pcr_pid;
+  }
+  return na == nb;
+}
+
+/* the last PTS of the index PID in the tail of the complete file i and the last regular step
+   before it (as the index scan sees them); 0 found */
+static int
+rec_tail_pts(whep_rec_t *r, int i, uint8_t *buf, int64_t *last, int64_t *step)
+{
+  const rec_file_t *f = &r->r_files[i];
+  int64_t len = MIN(f->size, (int64_t)(REC_PROBE_BYTES / 188) * 188), prev = PTS_UNSET, st = 0;
+  ssize_t n;
+  size_t k;
+  int fd;
+
+  if (len < 188 || (fd = tvh_open(f->path, O_RDONLY, 0)) < 0)
+    return -1;
+  n = pread(fd, buf, len, f->size - len);
+  close(fd);
+  for (k = 0; n > 0 && k + 188 <= (size_t)n; k += 188) {
+    const uint8_t *tsb = buf + k, *pl, *data;
+    int pusi, pid, plen, rai, dlen;
+    int64_t pcr, pts, d;
+
+    if (tsb[0] != 0x47 || (((tsb[1] & 0x1f) << 8) | tsb[2]) != r->r_idx_pid)
+      continue;
+    rec_pes_info(tsb, &pusi, &pid, &pl, &plen, &rai, &pcr);
+    if (!pusi || pl == NULL || (pts = rec_pes_pts(pl, plen, &data, &dlen)) == PTS_UNSET)
+      continue;
+    if (prev != PTS_UNSET) {
+      d = rec_fold(pts - prev);
+      if (d > 0 && d <= REC_DISC_FWD)
+        st = d;
+    }
+    prev = pts;
+  }
+  if (prev == PTS_UNSET)
+    return -1;
+  *last = prev;
+  *step = st > 0 ? st : 1800;
+  return 0;
+}
+
+/*
+ * The timestamp shift of each further file: where the index scan sees a jump at the start of a
+ * file (the recorder was stopped, the broadcast went on), the file continues the one before by
+ * the last regular step, as on the time axis of the index.
+ */
+static void
+rec_file_adjust(whep_rec_t *r)
+{
+  uint8_t *buf;
+  int i, fd;
+
+  if (r->r_nfiles < 2 || (buf = malloc(REC_PROBE_BYTES)) == NULL)
+    return;
+  for (i = 1; i < r->r_nfiles; i++) {
+    int64_t last = 0, step = 0, first = PTS_UNSET, po = 0, d;
+    ssize_t n = -1;
+
+    r->r_files[i].adj = r->r_files[i - 1].adj;
+    if ((fd = tvh_open(r->r_files[i].path, O_RDONLY, 0)) >= 0) {
+      n = read(fd, buf, REC_PROBE_BYTES);
+      close(fd);
+    }
+    if (n > 0)
+      first = rec_probe_pts(r, buf, n, 0, &po);
+    if (first == PTS_UNSET || rec_tail_pts(r, i - 1, buf, &last, &step))
+      continue;
+    d = rec_fold(first - last);
+    if (d >= -REC_DISC_BACK && d <= REC_DISC_FWD)
+      continue;
+    r->r_files[i].adj = (r->r_files[i - 1].adj + last + step - first) & PTS_MASK;
+    r->r_adj = 1;
+    tvhinfo(LS_WEBRTC, "whep: recording %s: file %d continues the one before (%"PRId64" ms gap removed)",
+            r->r_uuid, i + 1, (d - step) / 90);
+  }
+  free(buf);
+}
+
+static void
+rec_put_ts(uint8_t *p, int64_t ts)
+{
+  p[0] = (p[0] & 0xf0) | ((ts >> 29) & 0x0e) | 1;
+  p[1] = (ts >> 22) & 0xff;
+  p[2] = ((ts >> 14) & 0xfe) | 1;
+  p[3] = (ts >> 7) & 0xff;
+  p[4] = ((ts << 1) & 0xfe) | 1;
+}
+
+/* shifts the PCR and the PES timestamps of a TS packet by adj */
+static void
+rec_adjust_pkt(const whep_rec_t *r, uint8_t *tsb, int64_t adj)
+{
+  int afc = (tsb[3] >> 4) & 3, off = 4, pid = ((tsb[1] & 0x1f) << 8) | tsb[2];
+  uint8_t *p;
+
+  if (tsb[0] != 0x47)
+    return;
+  if (afc & 2) {
+    int al = tsb[4];
+
+    if (al > 183)
+      return;
+    if (al >= 7 && (tsb[5] & 0x10) && pid == r->r_pcr_pid) {
+      int64_t pcr = ((int64_t)tsb[6] << 25) | ((int64_t)tsb[7] << 17) | ((int64_t)tsb[8] << 9) |
+                    ((int64_t)tsb[9] << 1) | (tsb[10] >> 7);
+
+      pcr = (pcr + adj) & PTS_MASK;
+      tsb[6] = (pcr >> 25) & 0xff;
+      tsb[7] = (pcr >> 17) & 0xff;
+      tsb[8] = (pcr >> 9) & 0xff;
+      tsb[9] = (pcr >> 1) & 0xff;
+      tsb[10] = (tsb[10] & 0x7f) | ((pcr & 1) << 7);
+    }
+    off += 1 + al;
+  }
+  if (!(afc & 1) || !(tsb[1] & 0x40) || off + 14 > 188 || !(r->r_es_pids[pid >> 3] & (1 << (pid & 7))))
+    return;
+  p = tsb + off;
+  /* a PES header with the optional part (not padding, private 2, ECM, EMM, DSM-CC, H.222.1 E) */
+  if (p[0] || p[1] || p[2] != 1 || (p[6] & 0xc0) != 0x80 || p[3] == 0xbc || p[3] == 0xbe ||
+      p[3] == 0xbf || p[3] == 0xf0 || p[3] == 0xf1 || p[3] == 0xf2 || p[3] == 0xf8 || p[3] == 0xff)
+    return;
+  if ((p[7] & 0x80) && p[8] >= 5)
+    rec_put_ts(p + 9, (getpts(p + 9) + adj) & PTS_MASK);
+  if ((p[7] & 0xc0) == 0xc0 && p[8] >= 10 && off + 19 <= 188)
+    rec_put_ts(p + 14, (getpts(p + 14) + adj) & PTS_MASK);
+}
+
+/* the timestamp shifts of the files on len bytes read at the byte off of the joined stream */
+static void
+rec_adjust(const whep_rec_t *r, uint8_t *buf, size_t len, int64_t off)
+{
+  size_t i = 0;
+
+  if (!r->r_adj)
+    return;
+  while (i + 188 <= len) {
+    int f = rec_file_at(r, off + (int64_t)i);
+    int64_t end = f + 1 < r->r_nfiles ? r->r_files[f + 1].base : INT64_MAX, adj = r->r_files[f].adj;
+
+    for (; i + 188 <= len && off + (int64_t)i < end; i += 188)
+      if (adj)
+        rec_adjust_pkt(r, buf + i, adj);
+  }
 }
 
 whep_rec_t *
@@ -560,6 +727,8 @@ whep_rec_probe(const char * const *paths, int npaths, const char *uuid, int id, 
   TAILQ_INIT(&r->r_svc->s_components.set_filter);
   TAILQ_FOREACH(es, &r->r_svc->s_components.set_all, es_link) {
     TAILQ_INSERT_TAIL(&r->r_svc->s_components.set_filter, es, es_filter_link);
+    if (es->es_pid > 0 && es->es_pid < 8192)
+      r->r_es_pids[es->es_pid >> 3] |= 1 << (es->es_pid & 7);
     if (SCT_ISVIDEO(es->es_type) && !vpid) {
       vpid = es->es_pid;
       vtype = es->es_type;
@@ -584,6 +753,7 @@ whep_rec_probe(const char * const *paths, int npaths, const char *uuid, int id, 
     *err = "no audio or video stream in the recording";
     goto fail;
   }
+  rec_file_adjust(r);
   r->r_ss = elementary_stream_build_start(&r->r_svc->s_components);
   tvh_mutex_init(&r->r_mutex, NULL);
   tvh_cond_init(&r->r_cond, 1);
@@ -908,7 +1078,7 @@ rec_idx_floor(whep_rec_t *r, int64_t t_ms)
   return res;
 }
 
-/* the first index entry behind the byte off (r_mutex held), -1 none (yet) */
+/* the first index entry whose keyframe is at or behind the byte off (r_mutex held), -1 none (yet) */
 static int
 rec_idx_after(whep_rec_t *r, int64_t off)
 {
@@ -916,7 +1086,7 @@ rec_idx_after(whep_rec_t *r, int64_t off)
 
   while (lo <= hi) {
     mid = (lo + hi) / 2;
-    if (r->r_idx[mid].off > off) {
+    if (r->r_idx[mid].koff >= off) {
       res = mid;
       hi = mid - 1;
     } else {
@@ -1171,6 +1341,13 @@ rec_known_max(whep_rec_t *r)
   return tmax;
 }
 
+/* reader: the seek it works on is too late to move it (its answer would come after the timeout) */
+static int
+rec_seek_late(const whep_rec_t *r)
+{
+  return r->r_seek_until && getmonoclock() >= r->r_seek_until;
+}
+
 /*
  * Keyframe at or before t_ms found directly in the file: from the coarse probe k (time
  * known) forward to the next one. The offset of a keyframe is that of the last PCR
@@ -1195,7 +1372,7 @@ rec_locate_in(whep_rec_t *r, const int *fd, int k, int64_t t_ms, rec_idx_t *e)
   from = (from / 188) * 188;
   pos = from;
   prev = pts_k;
-  while (!stop && pos < to && r->r_run) {
+  while (!stop && pos < to && r->r_run && !rec_seek_late(r)) {
     size_t i, whole;
 
     n = rec_pread(r, fd, buf + have, REC_SCAN_BLOCK, pos + have);
@@ -1665,6 +1842,15 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
   end = rec_end(r);
   tvh_mutex_unlock(&r->r_mutex);
 
+  if (send_skip && rec_seek_late(r)) {
+    /* the session has answered "timeout" (or is about to): the reader stays where it is */
+    streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
+
+    tvhwarn(LS_WEBRTC, "whep: recording %s: the seek took too long, it is not done", r->r_uuid);
+    sk->type = SMT_SKIP_ERROR;
+    rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
+    return -1;
+  }
   if (!r->r_sync_chain && r->r_ops && r->r_ops->rebuild && r->r_sent_start) {
     /* asynchronous chain (transcoder): a new one, so that no old picture is left in it */
     int tries = 0;
@@ -1698,7 +1884,7 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
         }
         break;
       }
-      if (++tries > 5000 || !r->r_run) {
+      if (++tries > 5000 || !r->r_run || (send_skip && rec_seek_late(r))) {
         /* not rebuilt: the old chain and position stay; a teardown needs no answer */
         if (r->r_run) {
           tvhwarn(LS_WEBRTC, "whep: recording %s: the profile chain is busy, the seek is not done", r->r_uuid);
@@ -1794,6 +1980,7 @@ rec_trick_frame(whep_rec_t *r, const int *fd, const rec_idx_t *e)
           out = nout;
         }
         memcpy(out + on, tsb, 188);
+        rec_adjust(r, out + on, 188, pos + i);
         on += 188;
       }
     }
@@ -1824,6 +2011,7 @@ rec_read_chunk(whep_rec_t *r, const int *fd, int64_t *fpos, uint8_t *buf)
   whole = (n / 188) * 188;
   if (whole == 0)
     return 0;
+  rec_adjust(r, buf, whole, *fpos);
   *fpos += whole;
   rec_feed(r, buf, whole);
   return 1;
@@ -1979,6 +2167,7 @@ rec_reader_thread(void *aux)
         t += r->r_pos_ms;
       r->r_cmd_seek = 0;
       r->r_seeking = 1;
+      r->r_seek_until = r->r_cmd_seek_at + REC_SEEK_DEADLINE;
       if (t < 0)
         t = 0;
       {
@@ -1996,6 +2185,7 @@ rec_reader_thread(void *aux)
       }
       tvh_mutex_lock(&r->r_mutex);
       r->r_seeking = 0;
+      r->r_seek_until = 0;
       continue;
     }
 
@@ -2131,9 +2321,15 @@ trick_wait:
                     " (scrambled?), on to %"PRId64" ms", r->r_uuid, fpos, e.t_ms);
             rec_goto_e(r, &e, ni, fd, &fpos, 0, 0);
             tvh_mutex_lock(&r->r_mutex);
-          } else if (r->r_scan_done) {
+          } else if (r->r_scan_full) {
             at_eof = 1;                     /* nothing decodable up to the end */
             drain_until = 0;
+          } else if (r->r_scan_done) {
+            /* the index stopped at a read error: where the rest is, is not known */
+            tvherror(LS_WEBRTC, "whep: recording %s: no picture or sound behind byte %"PRId64
+                     " and the index is incomplete", r->r_uuid, fpos);
+            read_err = 1;
+            break;
           } else {
             tvh_cond_timedwait(&r->r_cond, &r->r_mutex, getmonoclock() + REC_EOF_POLL);
           }
@@ -2202,6 +2398,12 @@ trick_wait:
         (drain_until == 0 || r->r_drained || now >= drain_until)) {
       int64_t pos = r->r_pos_ms;
 
+      if (!r->r_sent_start) {
+        /* the profile chain kept all of it (a stream it waits for never came): nothing was played */
+        tvhwarn(LS_WEBRTC, "whep: recording %s: nothing playable came out of the profile", r->r_uuid);
+        read_err = 1;
+        break;
+      }
       eof_sent = 1;
       tvh_mutex_unlock(&r->r_mutex);
       rec_status(r);
@@ -2314,6 +2516,7 @@ whep_rec_seek(whep_rec_t *r, int rel, int64_t ms)
   tvh_mutex_lock(&r->r_mutex);
   r->r_cmd_seek = rel ? 2 : 1;
   r->r_cmd_seek_ms = ms;
+  r->r_cmd_seek_at = getmonoclock();
   tvh_cond_signal(&r->r_cond, 1);
   tvh_mutex_unlock(&r->r_mutex);
 }

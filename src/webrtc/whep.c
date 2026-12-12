@@ -1274,6 +1274,8 @@ typedef struct whep_session {
                                            channel which is not there yet (ws_mutex) */
   int64_t              ws_start_pend_since; /* the media waits for them until WHEP_EV_HOLD after this (the
                                                start, or the connection if it comes later) */
+  int64_t              ws_connected_at;  /* the first connection: an offered control channel which is not
+                                            open WHEP_EV_HOLD after it is not waited for any more (ws_mutex) */
   int                  ws_in_list;
 
   tvh_mutex_t          ws_mutex;          /* protects everything below */
@@ -1624,6 +1626,8 @@ whep_cb_state(int pc, rtcState state, void *ptr)
   tvhtrace(LS_WEBRTC, "whep: session %s: state %s", ws->ws_id, whep_state2str(state));
   switch (state) {
   case RTC_CONNECTED:
+    if (!ws->ws_connected)
+      ws->ws_connected_at = getmonoclock();
     ws->ws_connected = 1;
     ws->ws_disconnected = 0;
     if (ws->ws_start_pend)
@@ -1701,11 +1705,20 @@ whep_dc_send_start(whep_session_t *ws, const char *str, int first)
 
 static int whep_queued(whep_session_t *ws);
 
+/* ws_mutex must be held: the offered control channel is not open WHEP_EV_HOLD after the connection,
+   the client is taken as one which does not use it (its events stay queued for a late open) */
+static int
+whep_dc_given_up(const whep_session_t *ws, int64_t now)
+{
+  return ws->ws_connected && now - ws->ws_connected_at >= WHEP_EV_HOLD;
+}
+
 /* ws_mutex must be held: the media waits for the start / timeline events queued for the control channel */
 static int
 whep_ev_pending(const whep_session_t *ws, int64_t now)
 {
-  return ws->ws_start_pend && now - ws->ws_start_pend_since < WHEP_EV_HOLD;
+  return ws->ws_start_pend && now - ws->ws_start_pend_since < WHEP_EV_HOLD &&
+         !whep_dc_given_up(ws, now);
 }
 
 /* ws_mutex must be held */
@@ -5560,9 +5573,12 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
   if (pro == NULL || pro == want || ws->ws_pick_explicit)
     return pro;
-  if (vtc) {
+  if (vtc || ws->ws_have_video_pt || ws->ws_pick_mpv) {
+    /* also when the profile asked for passes the video through: the fallback may convert it */
     conv = whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video);
-    if (conv ? whep_profile_out(pro, "pro_vcodec") != ws->ws_pick_vcodec : ws->ws_pick_vneed) {
+    if (conv ? whep_profile_out(pro, "pro_vcodec") !=
+               (ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec) :
+               vtc && ws->ws_pick_vneed) {
       whep_profile_refused(ws, profile_get_name(pro), pname, "video");
       return NULL;
     }
@@ -5834,7 +5850,8 @@ whep_rec_ev_busy(void *opaque)
   return de != NULL && de->de_sched_state == DVR_RECORDING;
 }
 
-/* no lock: 2 the control channel of the session is open (connected, if the offer has none), 1 connected */
+/* no lock: 2 the control channel of the session is open (connected, if the offer has none; or not
+   opened WHEP_EV_HOLD after the connection: not used), 1 connected */
 static int
 whep_rec_ev_ready(void *opaque)
 {
@@ -5844,7 +5861,8 @@ whep_rec_ev_ready(void *opaque)
 
   tvh_mutex_lock(&ws->ws_mutex);
   if (ws->ws_closing ||
-      (ws->ws_connected && (ws->ws_dc >= 0 ? rtcIsOpen(ws->ws_dc) : !ws->ws_dc_offered)))
+      (ws->ws_connected && (ws->ws_dc >= 0 ? rtcIsOpen(ws->ws_dc) : !ws->ws_dc_offered)) ||
+      whep_dc_given_up(ws, getmonoclock()))
     r = 2;
   else
     r = ws->ws_connected ? 1 : 0;
