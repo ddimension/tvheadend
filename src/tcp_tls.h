@@ -63,6 +63,7 @@ int     tls_conn_write(tls_conn_t *c, const void *buf, size_t len);
 ssize_t tls_conn_send_nb(tls_conn_t *c, const void *buf, size_t len);
 ssize_t tls_conn_sendfile(tls_conn_t *c, int infd, size_t count);
 int     tls_conn_dead(tls_conn_t *c);
+int     tls_conn_ktls(tls_conn_t *c);
 
 /* Certificate information for the GUI */
 const char *tls_info_subject(void);

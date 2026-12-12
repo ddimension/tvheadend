@@ -32,6 +32,8 @@
 
 tls_conn_t *volatile tls_conn_table[TLS_MAXFD];
 
+static int64_t tls_now_ms(void);
+
 #ifndef POLLRDHUP
 #define POLLRDHUP 0x2000
 #endif
@@ -43,7 +45,68 @@ struct tls_conn {
   SSL           *ssl;
   tvh_mutex_t lock;   /* serialises SSL_* calls (SSL is not thread safe) */
   tvh_mutex_t wlock;  /* keeps whole writes together */
+  int            ktls_tx;
+  int            users;    /* operations in flight (atomic) */
+  int            closing;  /* tls_close() has run (atomic) */
+  int64_t        retired;  /* time of tls_close(), for deferred free */
+  struct tls_conn *next;   /* retired list */
 };
+
+/*
+ * Lifetime: tls_conn_lookup() hands out a bare pointer without a
+ * reference. Every I/O operation therefore takes a "user" reference
+ * (tls_use) and fails with EBADF once tls_close() has started. tls_close()
+ * removes the table entry, waits for the operations in flight and parks the
+ * structure on a retired list for a few seconds, so a thread that did the
+ * lookup just before the close never touches freed memory.
+ */
+#define TLS_RETIRE_MS 3000
+static tvh_mutex_t tls_retire_mutex = TVH_THREAD_MUTEX_INITIALIZER;
+static tls_conn_t *tls_retired;
+
+static int
+tls_use(tls_conn_t *c)
+{
+  __atomic_add_fetch(&c->users, 1, __ATOMIC_ACQ_REL);
+  if (__atomic_load_n(&c->closing, __ATOMIC_ACQUIRE)) {
+    __atomic_sub_fetch(&c->users, 1, __ATOMIC_ACQ_REL);
+    errno = EBADF;
+    return 0;
+  }
+  return 1;
+}
+
+static void
+tls_unuse(tls_conn_t *c)
+{
+  __atomic_sub_fetch(&c->users, 1, __ATOMIC_ACQ_REL);
+}
+
+static void
+tls_conn_free(tls_conn_t *c)
+{
+  SSL_free(c->ssl);
+  tvh_mutex_destroy(&c->lock);
+  tvh_mutex_destroy(&c->wlock);
+  free(c);
+}
+
+static void
+tls_retire_sweep(int all)
+{
+  tls_conn_t *c, **pp;
+  int64_t now = tls_now_ms();
+
+  tvh_mutex_lock(&tls_retire_mutex);
+  for (pp = &tls_retired; (c = *pp) != NULL; ) {
+    if (all || now - c->retired >= TLS_RETIRE_MS) {
+      *pp = c->next;
+      tls_conn_free(c);
+    } else
+      pp = &c->next;
+  }
+  tvh_mutex_unlock(&tls_retire_mutex);
+}
 
 /* ------------------------------------------------------------------ *
  * Certificate context, reloaded when the files change
@@ -64,6 +127,7 @@ static off_t tls_cert_size, tls_key_size;
 static int64_t tls_last_check;
 static char tls_subject[512], tls_issuer[512], tls_notafter[64];
 static char tls_sans[1024], tls_status[512];
+static int tls_ktls_logged_on, tls_ktls_logged_off;
 
 static const char *
 tls_cert_path(void)
@@ -238,6 +302,10 @@ tls_ctx_create(const char *cert, const char *key, char *err, size_t errlen)
   }
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
   opts = SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION;
+#ifdef SSL_OP_ENABLE_KTLS
+  if (getenv("TVH_TLS_NO_KTLS") == NULL)   /* testing / troubleshooting aid */
+    opts |= SSL_OP_ENABLE_KTLS;
+#endif
   SSL_CTX_set_options(ctx, opts);
   SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -262,7 +330,7 @@ tls_stat(const char *path, struct timespec *mt, off_t *sz)
   struct stat st;
   if (path == NULL || stat(path, &st))
     return -1;
-  *mt = st.st_mtim;
+  *mt = st.st_ctim;   /* also changes with chmod/chown and replaced files */
   *sz = st.st_size;
   return 0;
 }
@@ -309,6 +377,11 @@ tls_reload(int force)
              cert, key, err, tls_ctx ? " (keeping the previous certificate)" : "");
     if (tls_ctx == NULL)
       snprintf(tls_status, sizeof(tls_status), "ERROR: %s", err);
+    else
+      snprintf(tls_status, sizeof(tls_status),
+               "WARNING: cannot reload the certificate (%s), still serving "
+               "the previous one; the files must stay readable by the "
+               "tvheadend user after the privilege drop", err);
     r = -1;
     goto out;
   }
@@ -339,12 +412,19 @@ tls_init(void)
 {
   tvh_mutex_init(&tls_ctx_mutex, NULL);
   tls_reload(1);
-  tvhinfo(LS_TCP, "TLS: %s", OpenSSL_version(OPENSSL_VERSION));
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+  tvhinfo(LS_TCP, "TLS: %s, kernel TLS offload supported by this OpenSSL build",
+          OpenSSL_version(OPENSSL_VERSION));
+#else
+  tvhinfo(LS_TCP, "TLS: %s, built without kernel TLS support",
+          OpenSSL_version(OPENSSL_VERSION));
+#endif
 }
 
 void
 tls_done(void)
 {
+  tls_retire_sweep(1);
   tvh_mutex_lock(&tls_ctx_mutex);
   if (tls_ctx)
     SSL_CTX_free(tls_ctx);
@@ -412,6 +492,16 @@ tls_wait(int fd, short ev, int timeout_ms)
   return r;
 }
 
+/*
+ * Handshake on an accepted socket. On success the socket stays
+ * O_NONBLOCK for the rest of its life: tls_conn_read/write/send_nb wait
+ * with poll() themselves (timeouts, never blocking inside SSL_* while the
+ * per-connection lock is held), and every I/O path on a TLS fd goes through
+ * the TLS aware helpers of tcp.c (tcp_read*, tvh_write, tcp_send_nb,
+ * tcp_sendfile). Code that would use read()/write() on the raw fd of a TLS
+ * connection is wrong anyway (it would bypass the encryption). On failure
+ * the original flags are restored and the caller closes the socket.
+ */
 int
 tls_accept(int fd, int http, int timeout_ms)
 {
@@ -458,17 +548,33 @@ tls_accept(int fd, int http, int timeout_ms)
   }
 
   c = calloc(1, sizeof(*c));
+  if (c == NULL)
+    goto fail;
   c->fd  = fd;
   c->ssl = ssl;
   tvh_mutex_init(&c->lock, NULL);
   tvh_mutex_init(&c->wlock, NULL);
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+  c->ktls_tx = BIO_get_ktls_send(SSL_get_wbio(ssl)) ? 1 : 0;
+#endif
+  if (c->ktls_tx) {
+    if (!__atomic_exchange_n(&tls_ktls_logged_on, 1, __ATOMIC_RELAXED))
+      tvhinfo(LS_TCP, "TLS: kernel TLS transmit active (%s, %s): "
+              "sendfile() is offloaded", SSL_get_version(ssl),
+              SSL_get_cipher_name(ssl));
+  } else {
+    if (!__atomic_exchange_n(&tls_ktls_logged_off, 1, __ATOMIC_RELAXED))
+      tvhinfo(LS_TCP, "TLS: kernel TLS not used for this connection (%s, %s): "
+              "userspace encryption with read()+SSL_write() fallback",
+              SSL_get_version(ssl), SSL_get_cipher_name(ssl));
+  }
   __atomic_store_n(&tls_conn_table[fd], c, __ATOMIC_RELEASE);
   return 0;
 
 fail:
   ERR_clear_error();
   SSL_free(ssl);
-  fcntl(fd, F_SETFL, flags);
+  fcntl(fd, F_SETFL, flags);   /* the caller closes the socket */
   return -1;
 }
 
@@ -476,22 +582,40 @@ void
 tls_close(int fd)
 {
   tls_conn_t *c;
+  int64_t end;
 
   if (fd < 0 || fd >= TLS_MAXFD)
     return;
   c = __atomic_exchange_n(&tls_conn_table[fd], NULL, __ATOMIC_ACQ_REL);
   if (c == NULL)
     return;
+  __atomic_store_n(&c->closing, 1, __ATOMIC_RELEASE);
   tvh_mutex_lock(&c->lock);
   SSL_set_shutdown(c->ssl, SSL_get_shutdown(c->ssl));
   ERR_clear_error();
   SSL_shutdown(c->ssl);       /* best effort close_notify, never wait */
   tvh_mutex_unlock(&c->lock);
-  SSL_free(c->ssl);
-  tvh_mutex_destroy(&c->lock);
-  tvh_mutex_destroy(&c->wlock);
-  free(c);
   ERR_clear_error();
+  /* wake threads waiting in poll() and let operations in flight finish */
+  shutdown(fd, SHUT_RDWR);
+  end = tls_now_ms() + 5000;
+  while (__atomic_load_n(&c->users, __ATOMIC_ACQUIRE) > 0 &&
+         tls_now_ms() < end)
+    usleep(1000);
+
+  /* free later: a thread may still hold the pointer from its lookup */
+  c->retired = tls_now_ms();
+  tvh_mutex_lock(&tls_retire_mutex);
+  c->next = tls_retired;
+  tls_retired = c;
+  tvh_mutex_unlock(&tls_retire_mutex);
+  tls_retire_sweep(0);
+}
+
+int
+tls_conn_ktls(tls_conn_t *c)
+{
+  return c->ktls_tx;
 }
 
 /* Which direction to wait for after an SSL error; 0 = fatal */
@@ -519,11 +643,11 @@ tls_send_timeout(int fd)
 /*
  * Read at least one byte. 0 = orderly close, -1 = error (errno set).
  */
-ssize_t
-tls_conn_read(tls_conn_t *c, void *buf, size_t len, int timeout_ms)
+static ssize_t
+tls_conn_read_i(tls_conn_t *c, void *buf, size_t len, int timeout_ms)
 {
   int64_t end = timeout_ms < 0 ? 0 : tls_now_ms() + timeout_ms;
-  int r, e;
+  int r, e, se;
   short ev;
 
   if (len == 0)
@@ -531,7 +655,9 @@ tls_conn_read(tls_conn_t *c, void *buf, size_t len, int timeout_ms)
   for (;;) {
     tvh_mutex_lock(&c->lock);
     ERR_clear_error();
+    errno = 0;
     r = SSL_read(c->ssl, buf, len > INT_MAX ? INT_MAX : (int)len);
+    se = errno;                         /* before anything can change it */
     e = r > 0 ? 0 : SSL_get_error(c->ssl, r);
     tvh_mutex_unlock(&c->lock);
     if (r > 0)
@@ -540,12 +666,13 @@ tls_conn_read(tls_conn_t *c, void *buf, size_t len, int timeout_ms)
       return 0;
     ev = tls_want(e);
     if (ev == 0) {
-      if (e == SSL_ERROR_SYSCALL && errno == 0)
+      if (e == SSL_ERROR_SYSCALL && se == 0)
         return 0;                       /* peer closed without close_notify */
-      if (e == SSL_ERROR_SYSCALL && errno != EINTR)
+      if (e == SSL_ERROR_SYSCALL) {
+        errno = se;
         return -1;
-      if (e == SSL_ERROR_SSL)
-        errno = ECONNRESET;
+      }
+      errno = ECONNRESET;               /* SSL_ERROR_SSL and the rest */
       return -1;
     }
     {
@@ -563,20 +690,37 @@ tls_conn_read(tls_conn_t *c, void *buf, size_t len, int timeout_ms)
   }
 }
 
+ssize_t
+tls_conn_read(tls_conn_t *c, void *buf, size_t len, int timeout_ms)
+{
+  ssize_t r;
+  int se;
+
+  if (!tls_use(c))
+    return -1;
+  r = tls_conn_read_i(c, buf, len, timeout_ms);
+  se = errno;
+  tls_unuse(c);
+  errno = se;
+  return r;
+}
+
 /* Write everything. 0 = ok, 1 = failure (like tvh_write). */
-int
-tls_conn_write(tls_conn_t *c, const void *buf, size_t len)
+static int
+tls_conn_write_i(tls_conn_t *c, const void *buf, size_t len)
 {
   size_t off = 0;
-  int r, e, tmo = tls_send_timeout(c->fd), rv = 0;
+  int r, e, se, tmo = tls_send_timeout(c->fd), rv = 0;
   short ev;
 
   tvh_mutex_lock(&c->wlock);
   while (off < len) {
     tvh_mutex_lock(&c->lock);
     ERR_clear_error();
+    errno = 0;
     r = SSL_write(c->ssl, (const char *)buf + off,
                   len - off > INT_MAX ? INT_MAX : (int)(len - off));
+    se = errno;
     e = r > 0 ? 0 : SSL_get_error(c->ssl, r);
     tvh_mutex_unlock(&c->lock);
     if (r > 0) {
@@ -585,8 +729,7 @@ tls_conn_write(tls_conn_t *c, const void *buf, size_t len)
     }
     ev = tls_want(e);
     if (ev == 0) {
-      if (e != SSL_ERROR_SYSCALL)
-        errno = EPIPE;
+      errno = (e == SSL_ERROR_SYSCALL && se) ? se : EPIPE;
       rv = 1;
       break;
     }
@@ -598,26 +741,47 @@ tls_conn_write(tls_conn_t *c, const void *buf, size_t len)
       break;
     }
   }
+  se = errno;
   tvh_mutex_unlock(&c->wlock);
+  errno = se;
   return rv;
+}
+
+int
+tls_conn_write(tls_conn_t *c, const void *buf, size_t len)
+{
+  int r, se;
+
+  if (!tls_use(c))
+    return 1;
+  r = tls_conn_write_i(c, buf, len);
+  se = errno;
+  tls_unuse(c);
+  errno = se;
+  return r;
 }
 
 /* Non-blocking write: like send(MSG_DONTWAIT) */
 ssize_t
 tls_conn_send_nb(tls_conn_t *c, const void *buf, size_t len)
 {
-  int r, e;
+  int r, e, se;
 
+  if (!tls_use(c))
+    return -1;
   tvh_mutex_lock(&c->wlock);
   tvh_mutex_lock(&c->lock);
   ERR_clear_error();
+  errno = 0;
   r = SSL_write(c->ssl, buf, len > INT_MAX ? INT_MAX : (int)len);
+  se = errno;
   e = r > 0 ? 0 : SSL_get_error(c->ssl, r);
   tvh_mutex_unlock(&c->lock);
   tvh_mutex_unlock(&c->wlock);
+  tls_unuse(c);
   if (r > 0)
     return r;
-  errno = tls_want(e) ? EAGAIN : (e == SSL_ERROR_SYSCALL && errno ? errno : EPIPE);
+  errno = tls_want(e) ? EAGAIN : (e == SSL_ERROR_SYSCALL && se ? se : EPIPE);
   return -1;
 }
 
@@ -625,12 +789,49 @@ tls_conn_send_nb(tls_conn_t *c, const void *buf, size_t len)
  * Send up to 'count' bytes of the file at its current position.
  * Returns the number of bytes sent (> 0) or -1.
  */
-ssize_t
-tls_conn_sendfile(tls_conn_t *c, int infd, size_t count)
+static ssize_t
+tls_conn_sendfile_i(tls_conn_t *c, int infd, size_t count)
 {
   size_t total = 0;
   char *buf;
   ssize_t n;
+
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS) && \
+    OPENSSL_VERSION_NUMBER >= 0x30000000L
+  if (c->ktls_tx) {
+    off_t off = lseek(infd, 0, SEEK_CUR);
+    int tmo = tls_send_timeout(c->fd), e, se;
+    ssize_t r;
+    short ev;
+
+    if (off < 0)
+      return -1;
+    tvh_mutex_lock(&c->wlock);
+    for (;;) {
+      tvh_mutex_lock(&c->lock);
+      ERR_clear_error();
+      errno = 0;
+      r = SSL_sendfile(c->ssl, infd, off, count, 0);
+      se = errno;
+      e = r > 0 ? 0 : SSL_get_error(c->ssl, (int)r);
+      tvh_mutex_unlock(&c->lock);
+      if (r > 0) {
+        lseek(infd, off + r, SEEK_SET);
+        tvh_mutex_unlock(&c->wlock);
+        return r;
+      }
+      ev = tls_want(e);
+      if (ev == 0 || tls_wait(c->fd, ev, tmo) <= 0) {
+        if (ev == 0)
+          errno = (e == SSL_ERROR_SYSCALL && se) ? se : EPIPE;
+        se = errno;
+        tvh_mutex_unlock(&c->wlock);
+        errno = se;
+        return -1;
+      }
+    }
+  }
+#endif
 
   /* userspace fallback */
   buf = malloc(65536);
@@ -655,17 +856,35 @@ tls_conn_sendfile(tls_conn_t *c, int infd, size_t count)
   return total;
 }
 
+ssize_t
+tls_conn_sendfile(tls_conn_t *c, int infd, size_t count)
+{
+  ssize_t r;
+  int se;
+
+  if (!tls_use(c))
+    return -1;
+  r = tls_conn_sendfile_i(c, infd, count);
+  se = errno;
+  tls_unuse(c);
+  errno = se;
+  return r;
+}
+
 /* 1 when the peer has gone away (FIN/RST), 0 otherwise */
 int
 tls_conn_dead(tls_conn_t *c)
 {
   struct pollfd p = { .fd = c->fd, .events = POLLRDHUP };
-  int err = 0;
+  int err = 0, r = 0;
   socklen_t l = sizeof(err);
 
+  if (!tls_use(c))
+    return 1;
   if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &l) || err)
-    return 1;
-  if (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)))
-    return 1;
-  return 0;
+    r = 1;
+  else if (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)))
+    r = 1;
+  tls_unuse(c);
+  return r;
 }
