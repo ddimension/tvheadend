@@ -159,7 +159,9 @@
 #define WHEP_GOP_MAX_PKTS        400
 #define WHEP_GOP_MAX_BYTES       (6 * 1024 * 1024)
 #define WHEP_TL_HOLD             15000  /* us the first packets of a segment are held back after its timeline event */
-#define WHEP_REPLAY_STEP         90            /* timeline (90 kHz) between replayed frames: 1 ms */
+#define WHEP_REPLAY_AHOLD_MIN    27000         /* audio of the cached GOP behind its video by more than this (300 ms): wait for it */
+#define WHEP_REPLAY_AHOLD_MAX    ms2mono(3000)
+#define WHEP_REPLAY_STEP         90           /* timeline (90 kHz) between replayed frames: 1 ms */
 #define WHEP_TS_PLAY_BUF         50000         /* us the timeshift reader delivers ahead of the play time */
 #define WHEP_TS_PEND_MAX         4             /* control requests waiting for the answer of the timeshift reader */
 #define WHEP_TS_PEND_TIMEOUT     sec2mono(5)
@@ -1201,6 +1203,7 @@ typedef struct whep_session {
   int                  ws_playout_max;    /* playout-delay maximum of the video (ms) */
   int                  ws_noanchor;       /* test: SRs of libdatachannel (last sent packet) */
   int                  ws_noeq;           /* test: no A/V delay equalization */
+  int                  ws_noahold;        /* test: no wait for the audio of the cached GOP */
   int                  ws_early;          /* early start (globalheaders): first video + first audio only */
   int                  ws_audio_first;    /* audio may start before the first video keyframe */
   int                  ws_standby_ok;     /* subscribe before the connection is up, cache the GOP */
@@ -4380,6 +4383,19 @@ whep_replay(whep_session_t *ws, whep_sub_t *su)
                      MAX(tl_now, ws->ws_tl_last + 3600 + 9000 + (int64_t)n * WHEP_REPLAY_STEP);
   ws->ws_tl_base = ws->ws_replay_tl - (nat_last - pts0);
   ws->ws_replay_n = n;
+  /*
+   * The audio of the cache ends well before the last cached picture (audio muxed behind the video, or
+   * a slower audio transcoder): a picture shown at once would run for that long without its audio, and
+   * the receiver's lip sync has to pull the tracks together from there (it settles slowly, in the
+   * wrong direction for seconds). Picture and audio start together after the difference instead.
+   */
+  if (!ws->ws_noahold && whep_audio_active(ws) && (pr = TAILQ_LAST(&su->su_agop, th_pktref_queue)) != NULL) {
+    int64_t apts = pr->pr_pkt->pkt_pts != PTS_UNSET ? pr->pr_pkt->pkt_pts : pr->pr_pkt->pkt_dts;
+
+    if (apts != PTS_UNSET && nat_last - apts > WHEP_REPLAY_AHOLD_MIN)
+      ws->ws_hold_until = MAX(ws->ws_hold_until,
+                              getmonoclock() + MIN((nat_last - apts) * 100 / 9, WHEP_REPLAY_AHOLD_MAX));
+  }
   i = 0;
   TAILQ_FOREACH(pr, &su->su_gop, pr_link) {
     ws->ws_replay_i = i++;
@@ -7401,6 +7417,9 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     a = http_arg_get(&hc->hc_req_args, "test_noeq");
     if (a && a[0])
       ws->ws_noeq = atoi(a) != 0;
+    a = http_arg_get(&hc->hc_req_args, "test_noahold");
+    if (a && a[0])
+      ws->ws_noahold = atoi(a) != 0;
     a = http_arg_get(&hc->hc_req_args, "lang");
     if (a && a[0])
       strlcpy(ws->ws_alang, a, sizeof(ws->ws_alang));
