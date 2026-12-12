@@ -1422,26 +1422,21 @@ rec_seek_late(const whep_rec_t *r)
 }
 
 /*
- * Keyframe at or before t_ms found directly in the file: from the coarse probe k (time
- * known) forward to the next one. The offset of a keyframe is that of the last PCR
- * packet before it, like in the index. 0 when found.
+ * Keyframe at or before t_ms (after: the first one at or after it) found directly in the
+ * file between the bytes from and to, from a point of known time t_k and PTS pts_k. The
+ * offset of a keyframe is that of the last PCR packet before it, like in the index. 0 when found.
  */
 static int
-rec_locate_in(whep_rec_t *r, const int *fd, int k, int64_t t_ms, rec_idx_t *e)
+rec_locate_from(whep_rec_t *r, const int *fd, int64_t from, int64_t to, int64_t t_k, int64_t pts_k,
+                int64_t t_ms, int after, rec_idx_t *e)
 {
   uint8_t *buf = malloc(REC_SCAN_BLOCK + 188);
-  int64_t t_k, pts_k, from, to, pos, pcr_off = -1, have = 0, prev, t90 = 0, last_step = 0;
+  int64_t pos, pcr_off = -1, have = 0, prev, t90 = 0, last_step = 0;
   int found = 0, stop = 0;
   ssize_t n;
 
   if (buf == NULL)
     return -1;
-  tvh_mutex_lock(&r->r_mutex);
-  t_k = rec_cp_ms(r, k);
-  pts_k = r->r_cp[k].pts;
-  from = r->r_cp[k].off;
-  to = k + 1 < r->r_ncp ? r->r_cp[k + 1].off : r->r_fsize;
-  tvh_mutex_unlock(&r->r_mutex);
   from = (from / 188) * 188;
   pos = from;
   prev = pts_k;
@@ -1484,17 +1479,21 @@ rec_locate_in(whep_rec_t *r, const int *fd, int k, int64_t t_ms, rec_idx_t *e)
         prev = pts;
       }
       t = t_k + t90 / 90;
-      if (t > t_ms) {
+      if (t > t_ms && !after) {
         stop = 1;
         break;
       }
-      if (pcr_off >= 0 && off - pcr_off < 4 * 1024 * 1024 &&
+      if ((!after || t >= t_ms) && pcr_off >= 0 && off - pcr_off < 4 * 1024 * 1024 &&
           (r->r_idx_video ? (rai || (data && rec_is_key(r->r_vtype, data, dlen))) : 1)) {
         e->off = pcr_off;
         e->koff = off;
         e->t_ms = t;
         e->pts = pts;
         found = 1;
+        if (after) {
+          stop = 1;
+          break;
+        }
       }
     }
     have = n - whole;
@@ -1504,6 +1503,21 @@ rec_locate_in(whep_rec_t *r, const int *fd, int k, int64_t t_ms, rec_idx_t *e)
   }
   free(buf);
   return found ? 0 : -1;
+}
+
+/* keyframe at or before t_ms from the coarse probe k (time known) forward to the next one */
+static int
+rec_locate_in(whep_rec_t *r, const int *fd, int k, int64_t t_ms, rec_idx_t *e)
+{
+  int64_t t_k, pts_k, from, to;
+
+  tvh_mutex_lock(&r->r_mutex);
+  t_k = rec_cp_ms(r, k);
+  pts_k = r->r_cp[k].pts;
+  from = r->r_cp[k].off;
+  to = k + 1 < r->r_ncp ? r->r_cp[k + 1].off : r->r_fsize;
+  tvh_mutex_unlock(&r->r_mutex);
+  return rec_locate_from(r, fd, from, to, t_k, pts_k, t_ms, 0, e);
 }
 
 /*
@@ -1983,18 +1997,28 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
     /* the keyframe at or after the playback position, where the index reaches it; else by the map */
     k = rec_idx_floor(r, r->r_pos_ms);
     if (k >= 0 && r->r_idx[k].t_ms < r->r_pos_ms)
-      k = k + 1 < r->r_nidx ? k + 1 : (r->r_scan_full ? k : -1);
+      k = k + 1 < r->r_nidx ? k + 1 : -1;
     if (k >= 0) {
       e = r->r_idx[k];
       i = k;
     } else {
       rec_idx_t c;
-      int64_t pos_ms = r->r_pos_ms;
+      int64_t pos_ms = r->r_pos_ms, fsize = r->r_fsize;
 
       tvh_mutex_unlock(&r->r_mutex);
       r->r_seek_until = 0;          /* already answered: the locate may take its time */
-      if (rec_resolve(r, fd, pos_ms, &c) == 0)
+      /* rec_resolve() lands at or before: on from there to the keyframe at or after */
+      if (rec_resolve(r, fd, pos_ms, &c) == 0 &&
+          (c.t_ms >= pos_ms ||
+           rec_locate_from(r, fd, c.off, MIN(fsize, c.off + 2 * REC_COARSE_STEP),
+                           c.t_ms, c.pts, pos_ms, 1, &c) == 0)) {
         e = c;
+      } else {
+        /* not found: on from the read position, the new chain starts at the next keyframe */
+        e.off = e.koff = *fpos;
+        e.t_ms = pos_ms;
+        e.pts = PTS_UNSET;
+      }
       tvh_mutex_lock(&r->r_mutex);
       i = rec_idx_floor(r, e.t_ms);
     }
