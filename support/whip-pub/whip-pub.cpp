@@ -2,6 +2,7 @@
 //   whip-pub <url> --video <fifo.h264> [--audio <fifo.ogg>|--pcmu <fifo.ulaw>] [--token T] [--seconds N]
 // video: Annex B H.264 with access unit delimiters (ffmpeg -bsf:v h264_metadata=aud=insert -f h264),
 // audio: Ogg Opus (ffmpeg -c:a libopus -f ogg) or raw G.711 mu-law 8 kHz mono (-f mulaw).
+// Build: g++ -std=c++17 -DRTC_STATIC -I<libdatachannel>/include whip-pub.cpp -o whip-pub <libdatachannel.a libjuice.a libsrtp2.a libusrsctp.a> -lssl -lcrypto -lpthread
 // Pace with ffmpeg -re. Timestamps are taken from the arrival time of the data.
 #include <rtc/rtc.hpp>
 #include <chrono>

@@ -35,7 +35,7 @@ audio is converted to AAC (Opus and G.711 are decoded and encoded again).
 ### Test publisher
 
 `support/whip-pub` contains a small publisher based on libdatachannel for
-tests (`build.sh`); with ffmpeg feeding it through FIFOs (H.264 Annex B with
+tests (build line in its header); with ffmpeg feeding it through FIFOs (H.264 Annex B with
 AUD, Ogg Opus or raw mu-law).
 
 ### Limitations
