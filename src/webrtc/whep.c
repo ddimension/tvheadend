@@ -7345,8 +7345,10 @@ whep_ctl_run(whep_session_t *ws)
  * is one):
  *  - the profiles are fixed when the PeerConnection is created, before ICE
  *    has selected a candidate pair, so NULL is only put in the list when the
- *    offer carries at least one ICE candidate and every candidate address is
- *    private (an mDNS name or a hostname counts as not private);
+ *    offer has a candidate on the server's own network (the other candidates
+ *    are then removed from the offer, see whep_sdp_keep_onlink()), or when
+ *    every candidate address is private (an mDNS name or a hostname counts
+ *    as not private);
  *  - when the connection is up and the NULL profile was selected, the remote
  *    address of the selected candidate pair is checked once more and the
  *    session is closed if it is not private (see whep_cb_state()).
@@ -7476,11 +7478,92 @@ whep_sdp_candidates_private(const char *sdp)
   return n > 0;
 }
 
+/* the address of the candidate is in a subnet of one of the server's interfaces */
 static int
-whep_null_srtp_ok(const char *offer_sdp)
+whep_candidate_onlink(const char *cand)
+{
+  char ip[INET6_ADDRSTRLEN + 8];
+  struct sockaddr_storage ss;
+  const char *p = strstr(cand, "candidate:");
+  int i;
+
+  if (p == NULL)
+    return 0;
+  p += 10;
+  for (i = 0; i < 4; i++) {
+    p = strchr(p, ' ');
+    if (p == NULL)
+      return 0;
+    while (*p == ' ')
+      p++;
+  }
+  for (i = 0; p[i] && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' && i < (int)sizeof(ip) - 1; i++)
+    ip[i] = p[i];
+  ip[i] = '\0';
+  memset(&ss, 0, sizeof(ss));
+  if (inet_pton(AF_INET, ip, &((struct sockaddr_in *)&ss)->sin_addr) == 1)
+    ss.ss_family = AF_INET;
+  else if (inet_pton(AF_INET6, ip, &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1)
+    ss.ss_family = AF_INET6;
+  else
+    return 0;
+  return whep_addr_onlink(&ss);
+}
+
+/*
+ * When the offer has a candidate on the server's own network, drop all other
+ * candidates (in place): ICE can then only pair with the local network, which
+ * makes the SRTP NULL profile safe for a client that also has public (e.g.
+ * global IPv6) or relay candidates. Returns the number of candidates kept,
+ * 0 (offer unchanged) when there is no on-link candidate.
+ */
+static int
+whep_sdp_keep_onlink(char *sdp, unsigned int *len)
+{
+  char *p, *e, *line;
+  int onlink = 0;
+  char buf[256];
+
+  for (p = sdp; (p = strstr(p, "a=candidate:")) != NULL; p += 12) {
+    size_t l = strcspn(p, "\r\n");
+    if (l < sizeof(buf)) {
+      strlcpy(buf, p, l + 1);
+      onlink += whep_candidate_onlink(buf);
+    }
+  }
+  if (onlink == 0)
+    return 0;
+  for (p = sdp; (line = strstr(p, "a=candidate:")) != NULL; ) {
+    size_t l = strcspn(line, "\r\n");
+    int keep = 0;
+    if (l < sizeof(buf)) {
+      strlcpy(buf, line, l + 1);
+      keep = whep_candidate_onlink(buf);
+    }
+    e = line + l;
+    while (*e == '\r' || *e == '\n')
+      e++;
+    if (keep) {
+      p = e;
+      continue;
+    }
+    memmove(line, e, strlen(e) + 1);
+    p = line;
+  }
+  if (len)
+    *len = strlen(sdp);
+  return onlink;
+}
+
+static int
+whep_null_srtp_ok(char *offer_sdp, unsigned int *len)
 {
   int mode = config.webrtc_allow_null_srtp;
-  return mode >= 2 || (mode == 1 && whep_sdp_candidates_private(offer_sdp));
+  if (mode >= 2)
+    return 1;
+  if (mode != 1)
+    return 0;
+  return whep_sdp_keep_onlink(offer_sdp, len) > 0 || whep_sdp_candidates_private(offer_sdp);
 }
 
 /* limits ---------------------------------------------------------------- */
@@ -7689,7 +7772,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   cfg.disableAutoNegotiation = true;   /* the answer is made below, offers only by whep_reneg_offer() */
   /* encrypted profiles first (the DTLS server takes the first match of its
    * own preference list, browsers never offer NULL anyway) */
-  ws->ws_null_offered = whep_null_srtp_ok(hc->hc_post_data);
+  ws->ws_null_offered = whep_null_srtp_ok(hc->hc_post_data, &hc->hc_post_len);
   tvhdebug(LS_WEBRTC, "whep: session %s: SRTP NULL profile %s (mode %d)", ws->ws_id,
            ws->ws_null_offered ? "offered" : "not offered", config.webrtc_allow_null_srtp);
   cfg.srtpProfiles = ws->ws_null_offered ?
