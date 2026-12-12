@@ -694,6 +694,7 @@ static int
 tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 {
   int64_t now = mclk(), step, alt, elapsed;
+  int jump, shared;
 
   if (!config.tsfix_correct_discontinuities)
     return 0;                     /* switched off: timestamps pass unchanged */
@@ -707,19 +708,23 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     step = tsfix_ts_fold(in - (tfs->tfs_disc_skip ? tfs->tfs_disc_in :
                                                     tfs->tfs_disc_last));
     elapsed = (now - tfs->tfs_last_in_time) * 9 / 100; /* us -> 90 kHz */
-    if (step < -TSFIX_DISC_BACK ||
-        (step > TSFIX_DISC_FWD && step - elapsed > TSFIX_DISC_FWD)) {
+    jump = step < -TSFIX_DISC_BACK ||
+           (step > TSFIX_DISC_FWD && step - elapsed > TSFIX_DISC_FWD);
+    shared = tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
+             tfs->tfs_disc_adj != tf->tf_disc_adj;
+    /* a packet gap can hide the jump: a step back that the shared
+     * correction turns into a step forward is the same splice */
+    if (jump || (shared && step < 0)) {
       alt = tsfix_ts_fold(tsfix_adj(pkt->pkt_dts, tf->tf_disc_adj) -
                           tfs->tfs_disc_last);
-      if (tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
-          tfs->tfs_disc_adj != tf->tf_disc_adj &&
+      if (shared && (jump || alt >= 0) &&
           alt > -TSFIX_DISC_JOIN && alt - elapsed < TSFIX_DISC_JOIN) {
         /* keep the shared correction, drop the overlap (video up to the next I frame) */
         tfs->tfs_disc_adj = tf->tf_disc_adj;
         tfs->tfs_disc_skip = alt < 0;
         tvhwarn(LS_TSFIX, "%s: timestamp discontinuity (joined), step %"PRId64" ms",
                 streaming_component_type2txt(tfs->tfs_type), step / 90);
-      } else if (!tsfix_disc_resync(tf, tfs, in)) {
+      } else if (jump && !tsfix_disc_resync(tf, tfs, in)) {
         int64_t exp = tfs->tfs_video ? (pkt->pkt_duration >> pkt->v.pkt_field)
                                      : pkt->pkt_duration;
         if (exp < 0 || exp > 90000)
@@ -740,6 +745,9 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 
 apply:
   if (tfs->tfs_disc_skip && pkt->pkt_dts != PTS_UNSET) {
+    /* an errored DTS neither ends the overlap nor is measured against */
+    if (pkt->pkt_err)
+      return 1;
     tfs->tfs_disc_in = tsfix_adj(pkt->pkt_dts, tfs->tfs_disc_adj);
     if (tsfix_ts_fold(tfs->tfs_disc_in - tfs->tfs_disc_last) < 0 ||
         (tfs->tfs_video && pkt->v.pkt_frametype != PKT_I_FRAME))
