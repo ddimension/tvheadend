@@ -1,0 +1,87 @@
+# Debian trixie amd64 package of tvheadend with WebRTC/WHEP (static libdatachannel + static ffmpeg).
+# Uses the repository's own Autobuild (target trixie-x86_64); the Vue UI dist comes from the reusable
+# webui-vue-build.yml workflow like in build-cloudsmith.yml. On a tag release-* the .deb is attached to a GitHub Release.
+# Requires in the repository: support/patches/libdatachannel-rtp-extension.patch (note: *.patch is in .gitignore,
+# add it with `git add -f`).
+name: Debian package (trixie amd64)
+
+on:
+  push:
+    branches: [whep]
+    tags: ['release-*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vue:
+    uses: ./.github/workflows/webui-vue-build.yml
+    secrets: inherit
+
+  deb:
+    needs: vue
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - name: Base packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates build-essential lsb-release curl nodejs
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0      # support/version uses git describe
+
+      - name: Mark the workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.vue.outputs.artifact_name }}
+          path: .vuecache
+
+      - name: Build dependencies
+        run: |
+          # Build-Depends of debian/control (through Autobuild) plus what the optional features and the
+          # static ffmpeg / hdhomerun / libdatachannel builds need
+          apt-get install -y --no-install-recommends cmake pkg-config gettext debhelper dh-exec python3 python3-requests \
+            nasm yasm autoconf automake libtool patch wget bzip2 xz-utils unzip file \
+            libva-dev libsystemd-dev libssl-dev libavahi-client-dev zlib1g-dev liburiparser-dev libpcre2-dev libdvbcsa-dev
+          ./Autobuild.sh -t trixie-x86_64 -o deps
+
+      - name: Build the package
+        env:
+          VUE_FILE_CACHE: ${{ github.workspace }}/.vuecache
+        run: |
+          export AUTOBUILD_CONFIGURE_EXTRA="--python=python3 --enable-vaapi --enable-libsystemd_daemon --disable-ccache --enable-ffmpeg_static --enable-hdhomerun_static --enable-libdatachannel_static --enable-webrtc --cflags='-DOPENSSL_API_COMPAT=0x10100000L' --enable-vue_cache --disable-vue_build"
+          ./Autobuild.sh -t trixie-x86_64 -j"$(nproc)"
+          mkdir -p out && cp ../tvheadend*.deb out/
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tvheadend-trixie-amd64-deb
+          path: out/*.deb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/release-')
+    needs: deb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tvheadend-trixie-amd64-deb
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.deb --repo "$GITHUB_REPOSITORY" \
+            --title "tvheadend $GITHUB_REF_NAME (Debian trixie amd64, WebRTC/WHEP)" \
+            --notes "Debian trixie amd64 package with WHEP (WebRTC) support."
