@@ -4556,7 +4556,10 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
  * -1 profile not allowed, -2 profile chain, -3 subscribe failed (*error)
  */
 static int whep_bwe_nominal(const char *pname, int *vaapi, int *cqp, int *roi);
+#define WHEP_QP_MIN 18
+#define WHEP_QP_MAX 45
 static int whep_bwe_qp_start(whep_session_t *ws, int kbps);
+static int whep_bwe_start_boost = 4;     /* QP steps added at the start after a bandwidth switch (env WHEP_BWE_BOOST) */
 
 static int
 whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
@@ -4605,8 +4608,16 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
       if (ws->ws_bwe_vkbps > ws->ws_bwe_nom)
         ws->ws_bwe_vkbps = ws->ws_bwe_nom;
     }
-    if (vtc && ws->ws_bwe_cqp && ws->ws_bwe_qp <= 0)
+    if (vtc && ws->ws_bwe_cqp && ws->ws_bwe_qp <= 0) {
       ws->ws_bwe_qp = whep_bwe_qp_start(ws, ws->ws_bwe_vkbps ? ws->ws_bwe_vkbps : ws->ws_bwe_nom);
+      /*
+       * The switch to transcoding is made on a congested link: the first picture (a key frame) and the
+       * first second must not overshoot the target, the QP controller lifts the quality afterwards
+       * (3 QP per second) - an overshoot fills the queue of the link and the picture freezes.
+       */
+      if (ws->ws_bwe_tc && whep_bwe_start_boost > 0)
+        ws->ws_bwe_qp = MIN(ws->ws_bwe_qp + whep_bwe_start_boost, WHEP_QP_MAX);
+    }
     transcoder_set_rc(su->su_prch.prch_sharer->prsh_transcoder, vtc ? ws->ws_bwe_vkbps : 0,
                       ws->ws_bwe_atc ? 64 : 0, vtc && ws->ws_bwe_cqp ? ws->ws_bwe_qp : 0, vtc ? ws->ws_bwe_h : 0);
   }
@@ -5172,8 +5183,6 @@ whep_bwe_nominal(const char *pname, int *vaapi, int *cqp, int *roi)
   return 5000;
 }
 
-#define WHEP_QP_MIN 18
-#define WHEP_QP_MAX 45
 
 /* height of the video of the session (0: not known) */
 static int
@@ -7761,6 +7770,9 @@ void
 whep_init(void)
 {
   http_path_t *hp;
+
+  if (getenv("WHEP_BWE_BOOST"))
+    whep_bwe_start_boost = atoi(getenv("WHEP_BWE_BOOST"));
 
   tvh_mutex_init(&whep_mutex, NULL);
   tvh_mutex_init(&whep_bcache_mutex, NULL);
