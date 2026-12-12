@@ -3348,7 +3348,9 @@ const idclass_t config_class = {
       .desc   = N_("Remove jumps of the DTS/PTS/PCR clock of a service "
                    "(splice points, ad breaks, a restarted source: a step "
                    "back of more than 1 s or a step forward of more than 2 s "
-                   "beyond the elapsed time) so that the timeline of all "
+                   "beyond the elapsed time; a step that leaves a stream "
+                   "within 2 s of the other audio/video streams is not "
+                   "corrected) so that the timeline of all "
                    "clients (HTSP, HTTP, SAT>IP, DVR, WebRTC) continues "
                    "smoothly. Switch it off to pass the timestamps of the "
                    "source on unchanged (the behaviour of older versions)."),
