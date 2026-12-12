@@ -842,7 +842,7 @@ tcp_server_start(void *aux)
 {
   tcp_server_launch_t *tsl = aux;
   struct timeval to;
-  int val;
+  int val, handshake_ok;
   char c = 'J';
 
   val = 1;
@@ -873,21 +873,27 @@ tcp_server_start(void *aux)
   /* TLS handshake: done here, in the connection's own thread and before
    * the global lock is taken, so a slow or hostile client cannot stall
    * anything but its own thread. */
-  if (tsl->ops.tls && tls_accept(tsl->fd, tsl->ops.tls_http, 10000)) {
-    close(tsl->fd);
-    tsl->ops.start = NULL;
-  }
+  handshake_ok = 1;
+  if (tsl->ops.tls && tls_accept(tsl->fd, tsl->ops.tls_http, 10000))
+    handshake_ok = 0;
 
   /* Start */
   time(&tsl->started);
   tvh_mutex_lock(&global_lock);
   tsl->id = ++tcp_server_launch_id;
   if (!tsl->id) tsl->id = ++tcp_server_launch_id;
-  if (tsl->ops.start)
+  if (!handshake_ok) {
+    /* close under the lock and forget the descriptor: the number can be
+     * reused at once, and the lookups by fd (tcp_connection_launch(),
+     * tcp_server_done()) must not match this entry any more */
+    close(tsl->fd);
+    tsl->fd = -1;
+  } else {
     tsl->ops.start(tsl->fd, &tsl->opaque, &tsl->peer, &tsl->self);
-
-  /* Stop */
-  if (tsl->ops.start && tsl->ops.stop) tsl->ops.stop(tsl->opaque);
+    /* the handler has closed the socket (tcp_close()) */
+    tsl->fd = -1;
+    if (tsl->ops.stop) tsl->ops.stop(tsl->opaque);
+  }
   LIST_REMOVE(tsl, alink);
   LIST_INSERT_HEAD(&tcp_server_join, tsl, jlink);
   tvh_mutex_unlock(&global_lock);

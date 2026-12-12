@@ -52,6 +52,7 @@
 
 #include "tvheadend.h"
 #include "avahi.h"
+#include "tcp_tls.h"
 #include "config.h"
 
 static AvahiEntryGroup *group = NULL;
@@ -65,7 +66,7 @@ static void create_services(AvahiClient *c);
 static inline int
 avahi_required(void)
 {
-  return tvheadend_webui_port > 0 || tvheadend_htsp_port > 0;
+  return tls_web_port(NULL) > 0 || tls_htsp_port() > 0;
 }
 
 static void
@@ -120,6 +121,7 @@ create_services(AvahiClient *c)
 {
   char *n;
   char *path = NULL;
+  const char *scheme = "http";
   int ret;
   assert(c);
 
@@ -141,11 +143,11 @@ create_services(AvahiClient *c)
      tvhdebug(LS_AVAHI, "Adding service '%s'", name);
 
     /* Add the service for HTSP */
-    if (tvheadend_htsp_port > 0) {
+    if (tls_htsp_port() > 0) {
       if ((ret = avahi_entry_group_add_service(group, AVAHI_IF_UNSPEC,
                                                AVAHI_PROTO_UNSPEC, 0, name,
                                                "_htsp._tcp", NULL, NULL,
-                                               tvheadend_htsp_port,
+                                               tls_htsp_port(),
                                                NULL)) < 0) {
 
         if (ret == AVAHI_ERR_COLLISION)
@@ -159,7 +161,7 @@ create_services(AvahiClient *c)
     }
 
     /* Add the service for HTTP */
-    if (tvheadend_webui_port > 0) {
+    if (tls_web_port(&scheme) > 0) {
       if (tvheadend_webroot) {
         path = tvh_malloc(strlen(tvheadend_webroot) + 6);
         sprintf(path, "path=%s", tvheadend_webroot);
@@ -169,7 +171,8 @@ create_services(AvahiClient *c)
 
       if ((ret = avahi_entry_group_add_service(group, AVAHI_IF_UNSPEC,
                                                AVAHI_PROTO_UNSPEC, 0, name,
-                                               "_http._tcp", NULL, NULL, tvheadend_webui_port,
+                                               strcmp(scheme, "https") ? "_http._tcp" : "_https._tcp",
+                                               NULL, NULL, tls_web_port(NULL),
                                                path,
                                                NULL)) < 0) {
 

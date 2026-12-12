@@ -2082,7 +2082,7 @@ config_class_save(idnode_t *self, char *filename, size_t fsize)
 #endif
   if (filename)
     snprintf(filename, fsize, "config");
-  tls_reload(1);
+  tls_reload(0);   /* reloads only when the paths or the files changed */
   return c;
 }
 

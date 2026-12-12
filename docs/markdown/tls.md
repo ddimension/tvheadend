@@ -20,6 +20,12 @@ plain HTTP and HTSP ports keep working unless you ask otherwise.
 3. Optionally set *TLS only* (`--tls_only`) to not open the plain HTTP/HTSP
    ports at all.
 
+In TLS only mode the plain ports are not announced either: Avahi/Bonjour
+announce the web interface as `_https._tcp` with the TLS port, the HDHomeRun
+emulation hands out `https://` URLs, HTSP is not announced (there is no TLS
+service type) and the SAT>IP server is not started (SAT>IP clients need the
+plain HTTP port for the device description and playlists).
+
 Changing the port numbers needs a restart. A TLS port is only opened when a
 certificate could be loaded at start-up.
 
@@ -44,16 +50,20 @@ days (the same warning is logged).
 
 ## Certificate renewal
 
-The certificate and key files are checked (modification time and size) when
+The certificate and key files are checked (change time and size) when
 new connections arrive, at most once per second, and again whenever the
-configuration is saved. A changed pair is loaded without a restart and used by
+configuration is saved; saving the configuration does not reload anything
+when neither the configured paths nor the files changed. A changed pair is loaded without a restart and used by
 all new connections; existing connections continue with the old certificate.
 If the new files cannot be loaded (for example while a renewal is half way
 written), the previous certificate stays in service and an error is logged.
 This works with Let's Encrypt (`certbot renew`) without a deploy hook.
 
-The files must stay readable by the Tvheadend user after start-up, when
-privileges have been dropped.
+The certificate is first loaded at start-up, before privileges are dropped
+(so a root-only key works for the first load). Renewal happens later, as the
+Tvheadend user: the files must stay readable by that user, otherwise the
+reload fails, the previous certificate stays in use and the certificate status
+in the GUI shows a warning (the error is logged on every changed file state).
 
 ## Protocol and ciphers
 
