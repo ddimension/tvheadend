@@ -27,7 +27,7 @@
 typedef struct whep_ice_server {
   char url[200];           /* stun:host[:port] / turn[s]:host[:port][?transport=..] (RFC 7064, 7065) */
   char user[160];          /* TURN only */
-  char cred[96];
+  char cred[160];
   int  turn;
 } whep_ice_server_t;
 

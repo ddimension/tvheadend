@@ -139,6 +139,7 @@ struct whep_rec {
   int                   r_cmd_speed;  /* new speed, INT_MIN none */
   int                   r_cmd_seek;   /* 1 abs, 2 rel, 0 none */
   int64_t               r_cmd_seek_ms;
+  int64_t               r_start_ms;   /* position the reader starts at */
 
   /* pacer */
   struct rec_q_head     r_q;
@@ -560,6 +561,17 @@ rec_scan_packets(whep_rec_t *r, rec_scan_t *s, const uint8_t *buf, size_t n, int
   }
 }
 
+static void
+rec_background(int nice)
+{
+#ifdef SYS_gettid
+  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice);
+#endif
+#ifdef SYS_ioprio_set
+  syscall(SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+#endif
+}
+
 static void *
 rec_scan_thread(void *aux)
 {
@@ -574,8 +586,7 @@ rec_scan_thread(void *aux)
 
   /* background work: low CPU and I/O priority (best effort, lowest level), so it does not
      disturb recordings and live streams */
-  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 15);
-  syscall(SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+  rec_background(15);
   if (fd >= 0)
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
   memset(&s, 0, sizeof(s));
@@ -796,8 +807,7 @@ rec_coarse_thread(void *aux)
   int64_t step;
   int nseg = 0;
 
-  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
-  syscall(SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+  rec_background(10);
   if (fd < 0 || buf == NULL || fstat(fd, &st))
     goto done;
   size = st.st_size;
@@ -1315,7 +1325,7 @@ rec_release(whep_rec_t *r, int64_t now)
       n->pkt_dts += off;
     sm = streaming_msg_create_pkt(n);
     pkt_ref_dec(n);
-    if (ri->ri_video) {
+    if (ri->ri_video || !r->r_idx_video) {
       int64_t t = (n->pkt_pts != PTS_UNSET ? n->pkt_pts : n->pkt_dts) / 90;
       tvh_mutex_lock(&r->r_mutex);
       r->r_pos_ms = t;
@@ -1495,7 +1505,7 @@ rec_reader_thread(void *aux)
   int64_t tpos = 0, trick_last = -1;
   int at_eof = 0, eof_sent = 0, busy = 1, i;
   int64_t cur_t = -1;
-  int64_t start_ms = r->r_cmd_seek_ms;
+  int64_t start_ms = r->r_start_ms;
 
   if (fd < 0 || buf == NULL)
     goto out;
@@ -1518,7 +1528,6 @@ rec_reader_thread(void *aux)
            getmonoclock() - t0 < 15000000)
       tvh_usleep(10000);
   }
-  r->r_cmd_seek_ms = 0;
   i = rec_goto_t(r, fd, start_ms, &fpos, 0, 0);
   (void)i;
   rec_status(r);
@@ -1534,7 +1543,7 @@ rec_reader_thread(void *aux)
 
       r->r_cmd_speed = INT_MIN;
       trick = ns < 0 || ns > 400;
-      if (trick && !r->r_sync_chain) {
+      if (trick && (!r->r_sync_chain || !r->r_idx_video)) {
         /* the transcoder chain cannot be reset for every picture: no reverse and no keyframe play */
         if (ns < 0)
           ns = os;
@@ -1701,16 +1710,16 @@ trick_wait:
 
     /* normal play: read ahead of the play clock */
     if (r->r_speed != 0 && !at_eof) {
-      int64_t ahead;
+      int64_t ahead, qmax = r->r_idx_video ? r->r_q_vmax : r->r_q_amax;
       int more;
 
       if (!r->r_have_key)
         ahead = 0;
       else if (!r->r_clock)
-        ahead = r->r_q_vmax != PTS_UNSET ? (r->r_q_vmax - r->r_d0) * 100 / 9 : 0;
+        ahead = qmax != PTS_UNSET ? (qmax - r->r_d0) * 100 / 9 : 0;
       else
-        ahead = r->r_q_vmax != PTS_UNSET ?
-                (r->r_q_vmax - rec_clock_dts(r, now)) * 100 / 9 * 100 / MAX(r->r_speed, 100) : 0;
+        ahead = qmax != PTS_UNSET ?
+                (qmax - rec_clock_dts(r, now)) * 100 / 9 * 100 / MAX(r->r_speed, 100) : 0;
       if (ahead < REC_AHEAD_MAX) {
         tvh_mutex_unlock(&r->r_mutex);
         more = rec_read_chunk(r, fd, &fpos, buf);
@@ -1795,7 +1804,7 @@ whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *chain,
   r->r_ops = ops;
   r->r_opaque = opaque;
   r->r_parser = parser_create(chain, &r->r_sub);
-  r->r_cmd_seek_ms = start_ms;     /* read once by the reader at the start */
+  r->r_start_ms = start_ms;
   r->r_cmd_seek = 0;
   r->r_cmd_speed = INT_MIN;
   r->r_speed = 100;

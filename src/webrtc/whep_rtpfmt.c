@@ -46,7 +46,7 @@ whep_mpv_packetize(const uint8_t *data, size_t len, size_t maxpl,
 {
   size_t starts[2048], ns = 0, cur = 0, end, i;
   ssize_t p = 0;
-  int tr = 0, pic = 0, r = 0;
+  int tr = 0, pic = 0, mv = 0, r = 0;
 
   if (maxpl <= 4 || len < 4)
     return -1;
@@ -57,6 +57,12 @@ whep_mpv_packetize(const uint8_t *data, size_t len, size_t maxpl,
     if (data[p + 3] == 0x00 && p + 6 <= (ssize_t)len && pic == 0) {
       tr = (data[p + 4] << 2) | (data[p + 5] >> 6);
       pic = (data[p + 5] >> 3) & 7;
+      if ((pic == 2 || pic == 3) && p + 9 <= (ssize_t)len) {
+        /* forward vector fields of P and B, backward ones of B */
+        mv = ((data[p + 7] >> 2) & 1) << 3 | (((data[p + 7] & 3) << 1) | (data[p + 8] >> 7));
+        if (pic == 3)
+          mv |= ((data[p + 8] >> 6) & 1) << 7 | ((data[p + 8] >> 3) & 7) << 4;
+      }
     }
     starts[ns++] = p;
     p += 3;
@@ -98,7 +104,7 @@ whep_mpv_packetize(const uint8_t *data, size_t len, size_t maxpl,
     h[0] = (tr >> 8) & 3;
     h[1] = tr & 0xff;
     h[2] = (seq ? 0x20 : 0) | (beg ? 0x10 : 0) | (e_flag ? 0x08 : 0) | pic;
-    h[3] = 0;
+    h[3] = mv;
     r = fn(arg, end == len, h, 4, data + cur, end - cur);
     if (r < 0)
       return r;

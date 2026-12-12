@@ -168,8 +168,8 @@ index da33cb4..0c634d8 100644
 +							else
 +								mTokens = rate * 0.1;
 +							mTokenUs = nowUs;
-+							if (mTokens > rate * 0.2)
-+								mTokens = rate * 0.2;
++							double cap = rate * 0.2 > double(packet->size()) ? rate * 0.2 : double(packet->size());
++							if (mTokens > cap) mTokens = cap;
 +							if (mTokens < double(packet->size()))
 +								continue;
 +							mTokens -= double(packet->size());

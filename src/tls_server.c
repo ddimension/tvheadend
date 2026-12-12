@@ -824,8 +824,10 @@ tls_conn_sendfile(tls_conn_t *tc, int infd, size_t count)
     n = read(infd, buf, MIN(sizeof(buf), count - total));
     if (n < 0 && ERRNO_AGAIN(errno))
       continue;
-    if (n <= 0 || tls_conn_write(tc, buf, n))
+    if (n <= 0)
       break;
+    if (tls_conn_write(tc, buf, n))
+      return -1;
     total += n;
   }
   return total ? (ssize_t)total : -1;

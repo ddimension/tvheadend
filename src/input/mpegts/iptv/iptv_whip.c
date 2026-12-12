@@ -55,6 +55,7 @@ typedef struct {
   AVFormatContext *octx;
   uint8_t         *iobuf;
   AVStream        *vst, *ast;
+  int              hdr;          /* the header is written */
   AVPacket        *pkt;
   /* audio: decoder -> resampler -> fifo -> AAC encoder */
   AVCodecContext  *adec, *aenc;
@@ -102,8 +103,9 @@ static void
 iptv_whip_close_mux(iptv_whip_priv_t *w)
 {
   if (w->octx) {
-    if (w->vst || w->ast)
+    if (w->hdr)
       av_write_trailer(w->octx);
+    w->hdr = 0;
     if (w->octx->pb) {
       av_freep(&w->octx->pb->buffer);
       avio_context_free(&w->octx->pb);
@@ -264,9 +266,9 @@ iptv_whip_start(void *opaque, const whip_stream_info_t *info)
   }
   if ((ret = avformat_write_header(w->octx, NULL)) < 0) {
     tvherror(LS_IPTV, "whip: %s: unable to write the header: %s", w->name, av_err2str(ret));
-    w->vst = w->ast = NULL;
     goto fail;
   }
+  w->hdr = 1;
   tvhinfo(LS_IPTV, "whip: %s: publisher started (video %s, audio %s -> AAC)", w->name,
           info->vcodec == WHIP_V_H265 ? "H265" : info->vcodec ? "H264" : "none",
           info->acodec == WHIP_A_OPUS ? "Opus" : info->acodec == WHIP_A_PCMU ? "PCMU" :

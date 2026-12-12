@@ -55,11 +55,13 @@ build: $(LIB_ROOT)/.tvh_build
 # Build Rules
 # ###########################################################################
 
+LIBDC_CLONE = git clone --depth 1 --branch $(LIBDC_VERSION) --recurse-submodules \
+		--shallow-submodules $(LIBDC_URL) $(LIBDC_SRC)
+
 $(LIB_ROOT)/.tvh_download:
 	@mkdir -p $(LIB_ROOT)
 	rm -rf $(LIBDC_SRC)
-	git clone --depth 1 --branch $(LIBDC_VERSION) --recurse-submodules \
-		--shallow-submodules $(LIBDC_URL) $(LIBDC_SRC)
+	$(LIBDC_CLONE)
 	@touch $@
 
 # local patch: generic RTP header extension (PTS offset), payload type and marker control of the WHEP server
@@ -68,6 +70,8 @@ LIBDC_PATCH     = $(ROOTDIR)/support/patches/libdatachannel-rtp-extension.patch
 LIBDC_PATCH2    = $(ROOTDIR)/support/patches/libdatachannel-rtp-seq.patch
 
 $(LIB_ROOT)/.tvh_patched: $(LIB_ROOT)/.tvh_download $(LIBDC_PATCH) $(LIBDC_PATCH2)
+	@# a restored cache has the stamps, but not the source
+	@test -d $(LIBDC_SRC) || $(LIBDC_CLONE)
 	cd $(LIBDC_SRC) && git checkout -- src include
 	cd $(LIBDC_SRC) && git apply $(LIBDC_PATCH)
 	cd $(LIBDC_SRC) && git apply $(LIBDC_PATCH2)

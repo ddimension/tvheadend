@@ -470,6 +470,8 @@ whip_http_options(http_connection_t *hc)
   }
   whip_reply(hc, HTTP_STATUS_OK, NULL, NULL, link);
   free(link);
+  access_destroy(hc->hc_access);
+  hc->hc_access = NULL;
   return 0;
 }
 
@@ -496,7 +498,7 @@ whip_post(http_connection_t *hc, const char *name)
   whip_entry_t *e;
   rtcConfiguration cfg;
   whep_ice_server_t srv[WHEP_ICE_MAX];
-  static __thread char ice_buf[WHEP_ICE_MAX][420];
+  static __thread char ice_buf[WHEP_ICE_MAX][1200];
   const char *ice[WHEP_ICE_MAX], *ct;
   char *sdp = NULL, *answer = NULL, *link = NULL, err[160] = "";
   char location[160], mid0[32];
@@ -646,10 +648,6 @@ whip_post(http_connection_t *hc, const char *name)
     goto fail;
   }
 
-  tvh_mutex_lock(&whip_mutex);
-  ws->ws_negotiating = 0;
-  tvh_mutex_unlock(&whip_mutex);
-
   tvhinfo(LS_WEBRTC, "whip: session %s: '%s' published by '%s' from %s: video %s audio %s",
           ws->ws_id, name, ws->ws_user, hc->hc_peer_ipstr,
           ws->ws_info.vcodec == WHIP_V_H265 ? "H265" : ws->ws_info.vcodec ? "H264" : "no",
@@ -657,6 +655,9 @@ whip_post(http_connection_t *hc, const char *name)
           ws->ws_info.acodec == WHIP_A_PCMA ? "PCMA" : "no");
 
   snprintf(location, sizeof(location), "%s/whip/%s/%s", tvheadend_webroot ?: "", name, ws->ws_id);
+  tvh_mutex_lock(&whip_mutex);
+  ws->ws_negotiating = 0;
+  tvh_mutex_unlock(&whip_mutex);
   htsbuf_append_str(&hc->hc_reply, answer);
   n = whep_ice_current("whip", srv, WHEP_ICE_MAX);
   link = n > 0 ? whep_ice_link(srv, n) : NULL;
@@ -852,6 +853,10 @@ whip_done(void)
   tvh_mutex_lock(&whip_mutex);
   whip_running = 0;
   while ((ws = TAILQ_FIRST(&whip_sessions)) != NULL) {
+    if (ws->ws_negotiating) {          /* the POST handler still uses it */
+      tvh_cond_timedwait(&whip_cond, &whip_mutex, getmonoclock() + 50000);
+      continue;
+    }
     TAILQ_REMOVE(&whip_sessions, ws, ws_link);
     tvh_mutex_unlock(&whip_mutex);
     whip_session_destroy(ws);

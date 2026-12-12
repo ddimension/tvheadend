@@ -112,7 +112,10 @@
 #include "plumbing/globalheaders.h"
 #include "timeshift.h"
 #include "config.h"
-#if !ENABLE_TIMESHIFT
+#if ENABLE_TIMESHIFT
+#define whep_prch_timeshift(prch)        ((prch)->prch_timeshift)
+#else
+#define whep_prch_timeshift(prch)        ((streaming_target_t *)NULL)
 #define timeshift_flushing(st)           0
 #define timeshift_set_play_buf(st, us)   do { } while (0)
 #endif
@@ -123,8 +126,8 @@
 #include "webrtc/whep_rtpfmt.h"
 #include "webrtc/whep_bwe.h"
 #include "webrtc/whep_ice.h"
-#if ENABLE_LIBAV
 #include "lang_codes.h"
+#if ENABLE_LIBAV
 #include "transcoding/codec.h"
 #include "transcoding/transcode.h"
 #include "transcoding/codec/vainfo.h"
@@ -1236,6 +1239,7 @@ typedef struct whep_session {
   int                  ws_idr_logged;
   int                  ws_idr_off;        /* gave up, plain passthrough */
   unsigned             ws_idr_failed;
+  unsigned             ws_idr_conv0;      /* conversions before the current channel */
   int                  ws_drop_b;         /* h264_drop_b: no B pictures (decoders without reordering) */
 
   /* video transcoding for clients which cannot decode B frames */
@@ -3702,8 +3706,8 @@ whep_packet(whep_session_t *ws, th_pkt_t *pkt)
 
   /* the rest of the timeshift buffer after the return to live: a video burst */
   {
-    int fl = ws->ws_cur && ws->ws_cur->su_prch.prch_timeshift &&
-             timeshift_flushing(ws->ws_cur->su_prch.prch_timeshift);
+    int fl = ws->ws_cur && whep_prch_timeshift(&ws->ws_cur->su_prch) &&
+             timeshift_flushing(whep_prch_timeshift(&ws->ws_cur->su_prch));
 
     if (fl && !ws->ws_in_burst) {
       ws->ws_in_burst = 1;
@@ -3788,7 +3792,7 @@ whep_packet(whep_session_t *ws, th_pkt_t *pkt)
         if (is_i && !ws->ws_idr_failed++)
           tvhwarn(LS_WEBRTC, "whep: session %s: H.264 IDR rewrite failed "
                   "(unsupported stream?)", ws->ws_id);
-        if (h264_idr_converted(ws->ws_idr)) {
+        if (h264_idr_converted(ws->ws_idr) > ws->ws_idr_conv0) {
           ws->ws_video_key = 0;             /* resync at the next I picture */
           goto done_video;
         }
@@ -4688,7 +4692,7 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
   ws->ws_transcode = su->su_transcode;
   ws->ws_aindex = -1;
   whep_pend_fail(ws, "stream changed");
-  ws->ws_ts = su->su_prch.prch_timeshift != NULL || su->su_rec != NULL;
+  ws->ws_ts = whep_prch_timeshift(&su->su_prch) != NULL || su->su_rec != NULL;
   ws->ws_speed = ws->ws_rate = 100;
   ws->ws_dir = 1;
   ws->ws_trick = ws->ws_in_burst = ws->ws_seg_video = 0;
@@ -4698,6 +4702,10 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
   ws->ws_bdet = su->su_bdet;
   ws->ws_bdet_aus = ws->ws_bdet_i = 0;
   strlcpy(ws->ws_profile, su->su_profile, sizeof(ws->ws_profile));
+  if (strcmp(ws->ws_chuuid, su->su_chuuid)) {
+    ws->ws_idr_off = 0;
+    ws->ws_idr_conv0 = h264_idr_converted(ws->ws_idr);
+  }
   strlcpy(ws->ws_chuuid, su->su_chuuid, sizeof(ws->ws_chuuid));
   free(ws->ws_channel);
   ws->ws_channel = tvh_strdup(su->su_chname);
@@ -4776,12 +4784,14 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
 
   profile_chain_init(&su->su_prch, pro, ch, 1);
+  su->su_prch.prch_exclusive = 1;   /* the transcoder takes the settings of this session */
   su->su_prch_open = 1;
   if (profile_chain_work(&su->su_prch, &su->su_input, ts_period)) {
     tvherror(LS_WEBRTC, "whep: unable to create profile chain '%s'", profile_get_name(pro));
     whep_sub_destroy(su);
     return -2;
   }
+#if ENABLE_LIBAV
   if (su->su_prch.prch_sharer && su->su_prch.prch_sharer->prsh_transcoder) {
     transcoder_set_audio_select(su->su_prch.prch_sharer->prsh_transcoder,
                                 whep_xcode_audio_select, ws);
@@ -4804,8 +4814,9 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
     transcoder_set_rc(su->su_prch.prch_sharer->prsh_transcoder, vtc ? ws->ws_bwe_vkbps : 0,
                       ws->ws_bwe_atc ? 64 : 0, vtc && ws->ws_bwe_cqp ? ws->ws_bwe_qp : 0, vtc ? ws->ws_bwe_h : 0);
   }
-  if (su->su_prch.prch_timeshift)   /* no big read ahead: the RTP timeline follows the delivery */
-    timeshift_set_play_buf(su->su_prch.prch_timeshift, WHEP_TS_PLAY_BUF);
+#endif
+  if (whep_prch_timeshift(&su->su_prch))   /* no big read ahead: the RTP timeline follows the delivery */
+    timeshift_set_play_buf(whep_prch_timeshift(&su->su_prch), WHEP_TS_PLAY_BUF);
   if (ws->ws_early && su->su_prch.prch_gh) {
     globalheaders_set_early(su->su_prch.prch_gh, 1);
     su->su_early = 1;
@@ -4917,6 +4928,7 @@ whep_rec_chain(whep_session_t *ws, whep_sub_t *su, int *error)
   if (pro == NULL)
     return -1;
   profile_chain_init(&su->su_prch, pro, su->su_rec, 1);
+  su->su_prch.prch_exclusive = 1;
   su->su_prch_open = 1;
   if (profile_chain_work(&su->su_prch, whep_rec_sink(su->su_rec), 0)) {
     tvherror(LS_WEBRTC, "whep: unable to create profile chain '%s'", profile_get_name(pro));
@@ -5928,10 +5940,10 @@ whep_video_handlers(whep_session_t *ws, whep_track_t *t, int vcodec, int seq)
       rtcSetMessageCallback(t->tr, whep_cb_rtcp);
       if (t->twcc_id > 0 && rtcSetTrackTwcc(t->tr, t->twcc_id) == 0) {
         ws->ws_twcc_tr = t->tr;
-        ws->ws_bwe_on = 1;
+        ws->ws_bwe_on = config.webrtc_bwe_mode > 0;
       } else if (ws->ws_vremb) {
         ws->ws_remb_ok = 1;
-        ws->ws_bwe_on = 1;
+        ws->ws_bwe_on = config.webrtc_bwe_mode > 0;
       }
     }
   }
@@ -6723,6 +6735,8 @@ whep_http_options(http_connection_t *hc)
   }
   whep_reply_link(hc, HTTP_STATUS_OK, NULL, NULL, link);
   free(link);
+  access_destroy(hc->hc_access);
+  hc->hc_access = NULL;
   return 0;
 }
 
@@ -6860,7 +6874,7 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
   fresh = switch_tc || ws->ws_force_new;
   ws->ws_force_new = 0;
   su = (explicit_pro || fresh || standby) ? NULL : whep_prep_find(ws, chuuid, pname);
-  if (su && want_ts > 0 && ts_period && su->su_prch.prch_timeshift == NULL)
+  if (su && want_ts > 0 && ts_period && whep_prch_timeshift(&su->su_prch) == NULL)
     su = NULL;                  /* a timeshift buffer is required: this one has none */
   if (su)
     TAILQ_REMOVE(&ws->ws_preps, su, su_link);
@@ -6927,7 +6941,7 @@ whep_ctl_tune(whep_session_t *ws, htsmsg_t *m, int64_t id, int has_id)
       had_sub = ws->ws_cur != NULL;
       tvh_mutex_lock(&ws->ws_mutex);
       same = want_ts > 0 && !explicit_pro && ws->ws_cur && !ws->ws_cur->su_failed &&
-             ws->ws_cur->su_prch.prch_timeshift && !strcmp(ws->ws_chuuid, chuuid);
+             whep_prch_timeshift(&ws->ws_cur->su_prch) && !strcmp(ws->ws_chuuid, chuuid);
       tvh_mutex_unlock(&ws->ws_mutex);
       if (same)
         rc = 0;                 /* the running subscription has the timeshift already: keep it */
@@ -7180,7 +7194,7 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
   if (err == NULL && su && su->su_rec && kind == WHEP_PEND_LIVE)
     err = "a recording has no live position";
   if (err == NULL && (su == NULL || (su->su_rec == NULL &&
-                                     (su->su_sub == NULL || su->su_prch.prch_timeshift == NULL))))
+                                     (su->su_sub == NULL || whep_prch_timeshift(&su->su_prch) == NULL))))
     err = ws->ws_ts_on ? "no timeshift in this tune" : "timeshift is off";
   if (err == NULL) {
     tvh_mutex_lock(&ws->ws_mutex);
@@ -7646,7 +7660,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   channel_t *ch = NULL;
   rtcConfiguration cfg;
   char *chid = NULL, *sdp = NULL, chname[256] = "", chuuid[UUID_HEX_SIZE] = "", cname[40];
-  char location[128];
+  char location[128], wsid[WHEP_ID_SIZE];
   const char *explicit_pro;
   int rc = HTTP_STATUS_SERVICE, r, gathered, error = 0, i, prepared;
   char alist[96] = "";
@@ -7781,7 +7795,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   {
     /* STUN/TURN servers of the configuration for the server side (libdatachannel notation) */
     whep_ice_server_t srv[WHEP_ICE_MAX];
-    static __thread char ice_buf[WHEP_ICE_MAX][420];
+    static __thread char ice_buf[WHEP_ICE_MAX][1200];
     const char *ice[WHEP_ICE_MAX];
     int n = whep_ice_current("tvh", srv, WHEP_ICE_MAX), k;
 
@@ -7901,6 +7915,9 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     goto fail;
   }
 
+  /* once published, the session may be destroyed at any time */
+  strlcpy(wsid, ws->ws_id, sizeof(wsid));
+
   /* publish the session (unless it died in the meantime) */
   tvh_mutex_lock(&whep_mutex);
   tvh_mutex_lock(&ws->ws_mutex);
@@ -7920,20 +7937,20 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
 
   tvhinfo(LS_WEBRTC, "whep: session %s started: user '%s' %s '%s' from %s, "
           "offered video=%s%s%s audio=%s data=%s",
-          ws->ws_id, ws->ws_username, rec ? "recording" : "channel",
+          wsid, whep_user(hc), rec ? "recording" : "channel",
           chid_in || rec ? chname : "(none, tune over DataChannel)",
           hc->hc_peer_ipstr, video.found ? (video.pt264 > 0 && video.pt265 > 0 ? "H264+H265" : (video.vcodec == SCT_HEVC ? "H265" : "H264")) : "no",
           mpv.found ? "+MPV" : "", mp2t.found ? "+MP2T" : "", audio.found ? alist : "no",
           strstr(hc->hc_post_data, "m=application") ? "yes" : "no");
 
   snprintf(location, sizeof(location), "%s/whep/session/%s",
-           tvheadend_webroot ?: "", ws->ws_id);
+           tvheadend_webroot ?: "", wsid);
   htsbuf_append_str(&hc->hc_reply, sdp);
   free(sdp);
   {
     whep_ice_server_t srv[WHEP_ICE_MAX];
     char *link = NULL;
-    int n = whep_ice_current(ws->ws_id, srv, WHEP_ICE_MAX);
+    int n = whep_ice_current(wsid, srv, WHEP_ICE_MAX);
 
     if (n > 0)
       link = whep_ice_link(srv, n);

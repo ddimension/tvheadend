@@ -311,11 +311,18 @@ headers_complete_early(globalheaders_t *gh)
   }
 
   for(i = 0; i < 2; i++)
-    if (w[i]) {
+    if (w[i])
       qd[i] = gh_queue_delay(gh, w[i]->es_index);
-      if (qd[i] > qd_max)
-        qd_max = qd[i];
+  /* the time reference are all streams: the two do not have to deliver */
+  for(i = 0; i < ss->ss_num_components; i++) {
+    ssc = &ss->ss_components[i];
+    if (gh_is_audiovideo(ssc->es_type)) {
+      int64_t d = gh_queue_delay(gh, ssc->es_index);
+
+      if (d > qd_max)
+        qd_max = d;
     }
+  }
   if (qd_max <= 0)
     return 0;
 
@@ -326,10 +333,15 @@ headers_complete_early(globalheaders_t *gh)
     if (header_complete(w[i], 1)) {
       w[i]->ssc_disabled = 0;
     } else if (threshold || (qd[i] <= 0 && qd_max > (MAX_NOPKT_TIME * 90))) {
-      w[i]->ssc_disabled = 1;
-      tvhdebug(LS_GLOBALHEADERS, "gh early: disable stream %d %s (PID %i) qd %"PRId64" qd_max %"PRId64,
+      /* a stream does not deliver: the normal mode decides over all streams */
+      tvhdebug(LS_GLOBALHEADERS, "gh early: stream %d %s (PID %i) qd %"PRId64" qd_max %"PRId64
+               ", normal mode",
                w[i]->es_index, streaming_component_type2txt(w[i]->es_type),
                w[i]->es_pid, qd[i], qd_max);
+      for(i = 0; i < ss->ss_num_components; i++)
+        ss->ss_components[i].ssc_disabled = 0;
+      gh->gh_early = 0;
+      return headers_complete(gh);
     } else {
       return 0;
     }

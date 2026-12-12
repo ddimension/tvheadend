@@ -2647,6 +2647,8 @@ profile_transcode_can_share(profile_chain_t *prch,
 {
   profile_transcode_t *pro1 = (profile_transcode_t *)prch->prch_pro;
   profile_transcode_t *pro2 = (profile_transcode_t *)joiner->prch_pro;
+  if (prch->prch_exclusive || joiner->prch_exclusive)
+    return 0;
   if (pro1 == pro2)
     return 1;
   if (!idnode_is_instance(&pro2->pro_id, &profile_transcode_class))
