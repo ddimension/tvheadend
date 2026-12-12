@@ -898,8 +898,11 @@ whip_init(void)
     return;
   }
   whip_exit = 0;
+  if (tvh_thread_create(&whip_tid, NULL, whip_thread, NULL, "whip")) {
+    tvherror(LS_WEBRTC, "whip: unable to start the housekeeping thread, ingest disabled");
+    return;
+  }
   whip_running = 1;
-  tvh_thread_create(&whip_tid, NULL, whip_thread, NULL, "whip");
   hp = http_path_add("/whip", NULL, whip_request, ACCESS_WHIP_PUBLISH);
   hp->hp_flags |= HTTP_PATH_QUERY_ARGS | HTTP_PATH_BEARER;
 }

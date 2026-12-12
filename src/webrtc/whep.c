@@ -1432,7 +1432,6 @@ typedef struct whep_session {
   int64_t              ws_next_since;
   int                  ws_next_ready;    /* ws_next has a keyframe (and audio) cached: switch now */
   int                  ws_next_sw;       /* ws_next replaces the passthrough video (switch_tc) */
-  int                  ws_prep_work;     /* prepared subscription failed/expired */
   TAILQ_HEAD(, whep_sub) ws_preps;       /* prepared subscriptions (not active) */
   int                  ws_replay_n;      /* GOP replay in progress: packets, 0 if not */
   int                  ws_replay_i;
@@ -3429,6 +3428,18 @@ whep_video_select(whep_session_t *ws, int mpv)
   ws->ws_vmpv = !!mpv;
 }
 
+/* a PID of the mini transport stream taken by one of its streams */
+static int
+whep_ts_pid_used(const whep_tsmux_t *m, int pid)
+{
+  int j;
+
+  for (j = 0; j < m->n; j++)
+    if (m->s[j].pid == pid)
+      return 1;
+  return 0;
+}
+
 /*
  * The streams without an RTP payload format of their own (DVB subtitles,
  * teletext) go into the mini transport stream of the MP2T track.
@@ -3455,12 +3466,13 @@ whep_ts_assign(whep_session_t *ws, const streaming_start_t *ss)
     if (c->ssc_disabled || (c->es_type != SCT_DVBSUB && c->es_type != SCT_TELETEXT && c->es_type != SCT_HBBTV))
       continue;
     pid = c->es_pid;
-    ok = pid >= 0x20 && pid < 0x1ff0 && pid != WHEP_TS_PMT_PID && pid != WHEP_TS_PCR_PID;
-    for (j = 0; ok && j < m->n; j++)
-      if (m->s[j].pid == pid)
-        ok = 0;
-    if (!ok)
-      pid = 0x200 + m->n;
+    ok = pid >= 0x20 && pid < 0x1ff0 && pid != WHEP_TS_PMT_PID && pid != WHEP_TS_PCR_PID &&
+         !whep_ts_pid_used(m, pid);
+    if (!ok) {
+      pid = 0x200;                      /* a free one: at most m->n are taken */
+      while (whep_ts_pid_used(m, pid))
+        pid++;
+    }
     memset(&m->s[m->n], 0, sizeof(m->s[0]));
     m->s[m->n].es_index = c->es_index;
     m->s[m->n].sct = c->es_type;
@@ -4447,8 +4459,6 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
       /* a prepared channel which needs the video transcoding: prepare it again */
       whep_bcache_set(su->su_chuuid, 1);
       su->su_redo = su->su_failed = 1;
-      if (su != su->su_ws->ws_next)
-        su->su_ws->ws_prep_work = 1;
       strlcpy(su->su_fail_txt, "B frames", sizeof(su->su_fail_txt));
       return 1;
     }
@@ -4502,10 +4512,8 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
     strlcpy(su->su_fail_txt, sm->sm_type == SMT_EXIT ? "exit" : streaming_code2txt(sm->sm_code),
             sizeof(su->su_fail_txt));
     su->su_failed = 1;
-    /* a prepared one is released by whep_prep_trim(); the next, the standby and the activating one
-     * are not listed there (the activation reports the failure) */
-    if (su != su->su_ws->ws_next && su != su->su_ws->ws_standby && su != su->su_ws->ws_activating)
-      su->su_ws->ws_prep_work = 1;
+    /* a listed one is released by whep_prep_trim() (whep_prep_due()); the next, the standby and the
+     * activating one are not listed (the activation reports the failure) */
     return 1;
   default:
     break;
@@ -5389,7 +5397,10 @@ whep_rec_eof_send(whep_session_t *ws, int64_t pos)
   whep_dc_send_str(ws, out);
 }
 
-/* ws_mutex held: a seek in progress (its success drops an end of the old position, a failure keeps it) */
+/*
+ * ws_mutex held: a seek in progress (its success drops an end of the old position, a failure keeps it);
+ * the recording reader may still work on it after the request timed out
+ */
 static int
 whep_pend_seek(whep_session_t *ws)
 {
@@ -5398,7 +5409,7 @@ whep_pend_seek(whep_session_t *ws)
   for (i = 0; i < ws->ws_npend; i++)
     if (ws->ws_pend[i].kind == WHEP_PEND_SKIP)
       return 1;
-  return 0;
+  return ws->ws_cur && ws->ws_cur->su_rec && whep_rec_cmd_busy(ws->ws_cur->su_rec, 1, 0);
 }
 
 /* ws_mutex held, whep_thread: the end waits for the packets held back by the pacing (whep_flush()) */
@@ -5692,10 +5703,6 @@ whep_prep_trim(whep_session_t *ws, int64_t now)
     }
     if (victim)
       TAILQ_REMOVE(&ws->ws_preps, victim, su_link);
-    ws->ws_prep_work = 0;
-    TAILQ_FOREACH(su, &ws->ws_preps, su_link)
-      if (su->su_failed)
-        ws->ws_prep_work = 1;
     tvh_mutex_unlock(&ws->ws_mutex);
     if (victim == NULL)
       break;
@@ -6350,7 +6357,7 @@ whep_thread(void *aux)
       TAILQ_FOREACH(ws, &whep_sessions, ws_link) {
         tvh_mutex_lock(&ws->ws_mutex);
         if (!ws->ws_closing && (ws->ws_ctl_n || ws->ws_sub_failed || ws->ws_switch_tc || ws->ws_bwe_req ||
-                                ws->ws_activate_req || ws->ws_prep_work || whep_next_due(ws, getmonoclock()) ||
+                                ws->ws_activate_req || whep_next_due(ws, getmonoclock()) ||
                                 whep_reneg_due(ws) || (ws->ws_retune && ws->ws_cur) ||
                                 whep_pend_due(ws, getmonoclock()) ||
                                 whep_prep_due(ws, getmonoclock()))) {
@@ -7675,7 +7682,8 @@ whep_ctl_tune(whep_session_t *ws, htsmsg_t *m, int64_t id, int has_id)
       had_sub = ws->ws_cur != NULL;
       tvh_mutex_lock(&ws->ws_mutex);
       same = want_ts > 0 && !explicit_pro && ws->ws_cur && !ws->ws_cur->su_failed &&
-             whep_prch_timeshift(&ws->ws_cur->su_prch) && !strcmp(ws->ws_chuuid, chuuid);
+             !ws->ws_cur->su_explicit && whep_prch_timeshift(&ws->ws_cur->su_prch) &&
+             !strcmp(ws->ws_chuuid, chuuid);
       tvh_mutex_unlock(&ws->ws_mutex);
       if (same)
         rc = 0;                 /* the running subscription has the timeshift already: keep it */
@@ -7940,6 +7948,9 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
     kind = WHEP_PEND_LIVE;
     skip.type = SMT_SKIP_LIVE;
   }                                    /* resume: speed 100 */
+  /* the sound is sent at normal speed only: without a video m-line pause and resume only */
+  if (err == NULL && isspeed && speed != 0 && speed != 100 && ws->ws_video.tr < 0)
+    err = "no video: pause and resume only";
 
   tvh_mutex_lock(&global_lock);
   su = ws->ws_cur;
@@ -8964,8 +8975,11 @@ whep_init(void)
   tvh_cond_init(&whep_cond, 1);
   TAILQ_INIT(&whep_sessions);
   whep_exit = 0;
-  whep_running = 1;
-  tvh_thread_create(&whep_tid, NULL, whep_thread, NULL, "whep");
+  /* without the housekeeping thread no session is served: POST answers 503 */
+  if (tvh_thread_create(&whep_tid, NULL, whep_thread, NULL, "whep"))
+    tvherror(LS_WEBRTC, "whep: unable to start the housekeeping thread, WHEP is off");
+  else
+    whep_running = 1;
 #if ENABLE_LIBAV
   whep_create_profiles();
 #endif
