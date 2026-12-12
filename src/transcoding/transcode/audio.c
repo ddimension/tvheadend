@@ -384,7 +384,13 @@ tvh_audio_context_reconf(TVHContext *self, AVFrame *frame)
     avfilter_graph_free(&self->avfltgraph);
     self->iavfltctx = NULL;
     self->oavfltctx = NULL;
+#ifdef TVH_TEST_AUDIO_RECONF_FAIL
+    /* test build only: environment TVH_TEST_AUDIO_RECONF_FAIL forces a failed rebuild */
+    ret = getenv("TVH_TEST_AUDIO_RECONF_FAIL") ? AVERROR(EINVAL) :
+          tvh_audio_context_open_filters(self, NULL, frame);
+#else
     ret = tvh_audio_context_open_filters(self, NULL, frame);
+#endif
     if (ret < 0) {
         /*
          * No usable graph now. The error must not be one of those which
