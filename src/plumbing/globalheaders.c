@@ -32,6 +32,10 @@ typedef struct globalheaders {
 
   int gh_passthru;
 
+  int gh_early;      /* start with the first video and the first audio stream only */
+  int (*gh_asel)(void *opaque, const streaming_start_t *ss);  /* early: es_index of the audio stream to take */
+  void *gh_asel_opaque;
+
 } globalheaders_t;
 
 /* note: there up to 2.5 sec diffs in some sources! */
@@ -267,6 +271,73 @@ headers_complete(globalheaders_t *gh)
 
 
 /**
+ * Early start (opt-in): only the first video and the first audio stream
+ * decide when the start message goes out, all other audio/video streams are
+ * disabled up front. Video does not need the aspect ratio and the size
+ * (the consumer gets them from the SPS). The same limits as in the normal
+ * mode apply to the two streams when they do not deliver.
+ */
+static int
+headers_complete_early(globalheaders_t *gh)
+{
+  streaming_start_t *ss = gh->gh_ss;
+  streaming_start_component_t *ssc, *w[2] = { NULL, NULL };
+  int64_t qd[2] = { 0, 0 }, qd_max = 0;
+  int i, threshold, asel = gh->gh_asel ? gh->gh_asel(gh->gh_asel_opaque, ss) : -1;
+
+  for(i = 0; i < ss->ss_num_components; i++) {
+    ssc = &ss->ss_components[i];
+    if (!gh_is_audiovideo(ssc->es_type))
+      continue;
+    if (SCT_ISAUDIO(ssc->es_type) && asel >= 0) {
+      if (ssc->es_index == asel && w[1] == NULL) {
+        w[1] = ssc;
+        continue;
+      }
+      ssc->ssc_disabled = 1;
+      continue;
+    }
+    if (SCT_ISVIDEO(ssc->es_type)) {
+      if (w[0] == NULL || (w[0]->es_type != SCT_H264 && ssc->es_type == SCT_H264)) {
+        if (w[0]) w[0]->ssc_disabled = 1;
+        w[0] = ssc;
+        continue;
+      }
+    } else if (w[1] == NULL) {
+      w[1] = ssc;
+      continue;
+    }
+    ssc->ssc_disabled = 1;
+  }
+
+  for(i = 0; i < 2; i++)
+    if (w[i]) {
+      qd[i] = gh_queue_delay(gh, w[i]->es_index);
+      if (qd[i] > qd_max)
+        qd_max = qd[i];
+    }
+  if (qd_max <= 0)
+    return 0;
+
+  threshold = qd_max > MAX_SCAN_TIME * 90;
+  for(i = 0; i < 2; i++) {
+    if (w[i] == NULL)
+      continue;
+    if (header_complete(w[i], 1)) {
+      w[i]->ssc_disabled = 0;
+    } else if (threshold || (qd[i] <= 0 && qd_max > (MAX_NOPKT_TIME * 90))) {
+      w[i]->ssc_disabled = 1;
+      tvhdebug(LS_GLOBALHEADERS, "gh early: disable stream %d %s (PID %i) qd %"PRId64" qd_max %"PRId64,
+               w[i]->es_index, streaming_component_type2txt(w[i]->es_type),
+               w[i]->es_pid, qd[i], qd_max);
+    } else {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/**
  *
  */
 static void
@@ -311,7 +382,7 @@ gh_hold(globalheaders_t *gh, streaming_message_t *sm)
     if(!gh_is_audiovideo(ssc->es_type))
       break;
 
-    if(!headers_complete(gh))
+    if(!(gh->gh_early ? headers_complete_early(gh) : headers_complete(gh)))
       break;
 
     // Send our modified start
@@ -448,6 +519,17 @@ globalheaders_create(streaming_target_t *output)
 
 
 /**
+ * Opt-in: start as soon as the first video and the first audio stream are
+ * complete (see headers_complete_early). Call before the subscription starts.
+ */
+void
+globalheaders_set_early(streaming_target_t *pad, int early)
+{
+  ((globalheaders_t *)pad)->gh_early = early;
+}
+
+
+/**
  *
  */
 void
@@ -456,4 +538,13 @@ globalheaders_destroy(streaming_target_t *pad)
   globalheaders_t *gh = (globalheaders_t *)pad;
   gh_flush(gh);
   free(gh);
+}
+
+void
+globalheaders_set_early_audio_select(streaming_target_t *pad,
+                                     int (*cb)(void *opaque, const streaming_start_t *ss),
+                                     void *opaque)
+{
+  ((globalheaders_t *)pad)->gh_asel_opaque = opaque;
+  ((globalheaders_t *)pad)->gh_asel = cb;
 }

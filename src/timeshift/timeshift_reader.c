@@ -530,13 +530,17 @@ static int _timeshift_flush_to_live
 {
   streaming_message_t *sm;
 
+  ts->flushing = 1;
   while (seek->file) {
-    if (_timeshift_read(ts, seek, &sm, wait, 1) == -1)
+    if (_timeshift_read(ts, seek, &sm, wait, 1) == -1) {
+      ts->flushing = 0;
       return -1;
+    }
     if (!sm) break;
     timeshift_packet_log("ouf", ts, sm);
     streaming_target_deliver2(ts->output, sm);
   }
+  ts->flushing = 0;
   return 0;
 }
 
@@ -746,6 +750,9 @@ void *timeshift_reader ( void *p )
                 /* Find end */
                 skip_time = 0x7fffffffffffffffLL;
                 // TODO: change this sometime!
+              } else {
+                /* already live: answer with an error instead of no answer */
+                skip = NULL;
               }
               break;
 
@@ -848,7 +855,7 @@ void *timeshift_reader ( void *p )
     }
 
     /* Calculate delivery time */
-    deliver0 = (mono_now - mono_play_time) + TIMESHIFT_PLAY_BUF;
+    deliver0 = (mono_now - mono_play_time) + ts->play_buf;
     deliver = (deliver0 * cur_speed) / 100;
     deliver = (deliver + pause_time);
     tvhtrace(LS_TIMESHIFT, "speed %d now %"PRId64" play_time %"PRId64" deliver %"PRId64" deliver0 %"PRId64,

@@ -328,7 +328,28 @@ timeshift_packet( timeshift_t *ts, streaming_message_t *sm )
   if (pkt->pkt_pts != PTS_UNSET) {
     /* avoid to update last_wr_time for TELETEXT packets */
     if (pkt->pkt_type != SCT_TELETEXT) {
-      time = ts_rescale(pkt->pkt_pts, 1000000);
+      int64_t pts = pkt->pkt_pts;
+
+      /*
+       * The packet time paces the delivery of the reader and indexes the
+       * buffer (PTS domain). The PTS of video is not monotonic in decoding
+       * order (B frames): an I/P frame would raise the running maximum by
+       * the reordering delay and the following B frames would inherit it,
+       * so the reader released the frames in bursts in GOP rhythm. The DTS
+       * is monotonic: use DTS + the largest PTS - DTS seen (the reordering
+       * delay, constant in a stream) for video, which gives a smooth clock
+       * in the PTS domain.
+       */
+      if (SCT_ISVIDEO(pkt->pkt_type) && pkt->pkt_dts != PTS_UNSET) {
+        int64_t d = pkt->pkt_pts - pkt->pkt_dts;
+
+        if (d >= 0 && d < 2 * 90000) {
+          if (d > ts->pts_dts_delay)
+            ts->pts_dts_delay = d;
+          pts = pkt->pkt_dts + ts->pts_dts_delay;
+        }
+      }
+      time = ts_rescale(pts, 1000000);
       if (ts->last_wr_time < time)
         ts->last_wr_time = time;
     }
@@ -511,6 +532,22 @@ timeshift_destroy(streaming_target_t *pad)
   memoryinfo_free(&timeshift_memoryinfo, sizeof(timeshift_t));
 }
 
+void
+timeshift_set_play_buf(streaming_target_t *pad, int64_t us)
+{
+  timeshift_t *ts = (timeshift_t *)pad;
+
+  ts->play_buf = us;
+}
+
+int
+timeshift_flushing(streaming_target_t *pad)
+{
+  timeshift_t *ts = (timeshift_t *)pad;
+
+  return ts->flushing;
+}
+
 /**
  * Create timeshift buffer
  *
@@ -541,10 +578,12 @@ streaming_target_t *timeshift_create
   ts->dobuf      = ts->ondemand ? 0 : 1;
   ts->packet_mode= 1;
   ts->last_wr_time = 0;
+  ts->pts_dts_delay = 0;
   ts->buf_time   = 0;
   ts->start_pts  = 0;
   ts->pts_rebase_pending = 0;
   ts->ref_time   = 0;
+  ts->play_buf   = TIMESHIFT_PLAY_BUF;
   ts->seek.file  = NULL;
   ts->seek.frame = NULL;
   ts->ram_segments = 0;

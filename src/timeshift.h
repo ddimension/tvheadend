@@ -54,4 +54,11 @@ streaming_target_t *timeshift_create
 
 void timeshift_destroy(streaming_target_t *pad);
 
+/* us of data the reader delivers ahead of the play time (default 1 s); call
+ * right after timeshift_create() */
+void timeshift_set_play_buf(streaming_target_t *pad, int64_t us);
+
+/* 1 while the reader delivers the rest of the buffer after the return to live */
+int timeshift_flushing(streaming_target_t *pad);
+
 #endif /* __TVH_TIMESHIFT_H__ */
