@@ -196,6 +196,7 @@
 #define WHEP_PEND_SPEED          1
 #define WHEP_PEND_SKIP           2             /* seek */
 #define WHEP_PEND_LIVE           3
+#define WHEP_PEND_ANY            INT_MIN       /* a speed request whose answer is any speed */
 #define WHEP_AGOP_MAX            160           /* cached audio packets of a prepared subscription */
 #define WHEP_MAX_ATR             8             /* audio m-lines of a session (ws_audio + ws_aux) */
 #define WHEP_RENEG_TIMEOUT       sec2mono(3)   /* no answer to the offer: fast start behaviour continues */
@@ -1404,6 +1405,7 @@ typedef struct whep_session {
 
   whep_sub_t          *ws_cur;           /* active subscription (feeds the tracks) */
   whep_sub_t          *ws_standby;       /* subscribed before the connection is up: activated then */
+  whep_sub_t          *ws_activating;    /* a prepared one taken by whep_do_tune(), no longer listed, not yet active */
   int                  ws_activate_req;  /* connection is up: activate ws_standby */
   whep_sub_t          *ws_next;          /* make before break: the new subscription runs next to ws_cur until its first keyframe */
   int64_t              ws_next_since;
@@ -1440,6 +1442,7 @@ typedef struct whep_session {
   struct {
     int64_t            id;
     int                kind;              /* WHEP_PEND_* */
+    int                speed;             /* WHEP_PEND_SPEED: the speed asked for, or WHEP_PEND_ANY */
     int64_t            when;
   }                    ws_pend[WHEP_TS_PEND_MAX];
   int                  ws_npend;
@@ -2468,12 +2471,13 @@ whep_send_replay(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
 
 /* requests waiting for the answer of the timeshift reader; ws_mutex must be held */
 static int
-whep_pend_add(whep_session_t *ws, int64_t id, int kind)
+whep_pend_add(whep_session_t *ws, int64_t id, int kind, int speed)
 {
   if (ws->ws_npend >= WHEP_TS_PEND_MAX)
     return -1;
   ws->ws_pend[ws->ws_npend].id = id;
   ws->ws_pend[ws->ws_npend].kind = kind;
+  ws->ws_pend[ws->ws_npend].speed = speed;
   ws->ws_pend[ws->ws_npend].when = getmonoclock();
   ws->ws_npend++;
   return 0;
@@ -2486,14 +2490,24 @@ whep_pend_del(whep_session_t *ws, int i)
   ws->ws_npend--;
 }
 
-/* removes the oldest request of the kind; returns 1 if there was one */
+/*
+ * Removes the oldest speed request if the speed can be the answer to it; returns 1 if so.
+ * The timeshift reader answers each request with the speed asked for, with 100 for 1x and
+ * above while live, with 0 for a reverse without a buffer. Its own changes at the end or the
+ * start of the buffer are not marked: one which no answer can be (100 while a pause waits)
+ * answers no request.
+ */
 static int
-whep_pend_take(whep_session_t *ws, int kind, int64_t *id)
+whep_pend_take_speed(whep_session_t *ws, int speed, int64_t *id)
 {
-  int i;
+  int i, asked;
 
   for (i = 0; i < ws->ws_npend; i++)
-    if (ws->ws_pend[i].kind == kind) {
+    if (ws->ws_pend[i].kind == WHEP_PEND_SPEED) {
+      asked = ws->ws_pend[i].speed;
+      if (asked != WHEP_PEND_ANY && speed != asked &&
+          !(asked >= 100 && speed == 100) && !(asked < 0 && speed == 0))
+        return 0;
       *id = ws->ws_pend[i].id;
       whep_pend_del(ws, i);
       return 1;
@@ -2703,7 +2717,7 @@ whep_ts_speed(whep_session_t *ws, int speed)
 
   if (own)
     speed -= WHEP_REC_SPEED_AUTO;
-  else if (whep_pend_take(ws, WHEP_PEND_SPEED, &id)) {
+  else if (whep_pend_take_speed(ws, speed, &id)) {
     r = whep_ctl_reply_new(id, 1, 1, NULL);
     htsmsg_add_s32(r, "speed", speed);
     whep_dc_send_msg(ws, r);
@@ -3199,6 +3213,21 @@ whep_mdesc_set(whep_mdesc_t *d, const streaming_start_component_t *ssc)
 }
 
 /*
+ * Whether the component already feeds one of the audio m-lines.
+ */
+static int
+whep_audio_selected(const streaming_start_component_t * const *sel,
+                    const streaming_start_component_t *ssc)
+{
+  int i;
+
+  for (i = 0; i < WHEP_MAX_ATR; i++)
+    if (sel[i] == ssc)
+      return 1;
+  return 0;
+}
+
+/*
  * Feed the audio m-lines. ws_mutex must be held. Returns the number of
  * m-lines which are fed; with log set the choice is logged.
  */
@@ -3208,7 +3237,6 @@ whep_audio_assign(whep_session_t *ws, const streaming_start_t *ss, int log)
   const streaming_start_component_t *ssc, *sel[WHEP_MAX_ATR] = { NULL };
   int kinds[WHEP_MAX_ATR], oidx[WHEP_MAX_ATR] = { 0 }, okind[WHEP_MAX_ATR] = { 0 };
   whep_track_t *t;
-  unsigned used = 0;
   int i, j, pass, n = 0, kind;
 
   WHEP_FOREACH_ATR(ws, t, i) {
@@ -3230,7 +3258,7 @@ whep_audio_assign(whep_session_t *ws, const streaming_start_t *ss, int log)
         for (j = 0; j < ss->ss_num_components; j++) {
           ssc = &ss->ss_components[j];
           if (ssc->ssc_disabled || !SCT_ISAUDIO(ssc->es_type) || ssc->es_receiver_mix ||
-              (used & (1U << j)))
+              whep_audio_selected(sel, ssc))
             continue;
           kind = whep_akind_acked(ws, ssc->es_type, t->ack_mask);
           if (kind < 0 || !(t->ack_mask & (1U << kind)))
@@ -3245,7 +3273,6 @@ whep_audio_assign(whep_session_t *ws, const streaming_start_t *ss, int log)
             continue;
           sel[i] = ssc;
           kinds[i] = kind;
-          used |= 1U << j;
           break;
         }
       }
@@ -4217,7 +4244,8 @@ whep_sub_set_start(whep_sub_t *su, streaming_start_t *ss)
    * payload type: the source codec (not known at the tune, or it changed), or the codec of
    * the transcoder (an explicit profile may make the other one of H.264/H.265). MPEG-2 goes
    * as MPV when the client has that, like a source known to be MPEG-2 at the tune; and back
-   * to H.264/H.265 when the source changes again (a new PMT, the same subscription).
+   * to H.264/H.265 when the source changes again (a new PMT, the same subscription). A new
+   * codec the answer lacks ends MPV as well: whep_start() switches to transcoding.
    */
   for (i = 0; i < ss->ss_num_components; i++) {
     int pt = 0;
@@ -4232,8 +4260,8 @@ whep_sub_set_start(whep_sub_t *su, streaming_start_t *ss)
     if (ssc->es_type == SCT_MPEG2VIDEO && su->su_ws->ws_have_mpv) {
       su->su_vcodec = SCT_MPEG2VIDEO;
       su->su_bdet = 0;            /* MPV clients decode B frames */
-    } else if (ssc->es_type != su->su_vcodec && pt > 0) {
-      if (su->su_vcodec == SCT_MPEG2VIDEO && !su->su_vtc) {
+    } else if (ssc->es_type != su->su_vcodec && (pt > 0 || su->su_vcodec == SCT_MPEG2VIDEO)) {
+      if (su->su_vcodec == SCT_MPEG2VIDEO && !su->su_vtc && pt > 0) {
         /* passthrough again: B frames are looked for as at a tune of an unknown source */
         su->su_bdet = !su->su_ws->ws_bframes_ok;
         if (su == su->su_ws->ws_cur) {
@@ -4343,7 +4371,7 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
     if (pkt->pkt_componentindex != su->su_vidx)
       break;
     if (su->su_bdet && whep_pkt_is_b(su->su_vcodec, pkt) && !su->su_ws->ws_bframes_ok &&
-        su != su->su_ws->ws_standby) {
+        su != su->su_ws->ws_standby && su != su->su_ws->ws_activating) {
       /* a prepared channel which needs the video transcoding: prepare it again */
       whep_bcache_set(su->su_chuuid, 1);
       su->su_redo = su->su_failed = 1;
@@ -4402,8 +4430,9 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
     strlcpy(su->su_fail_txt, sm->sm_type == SMT_EXIT ? "exit" : streaming_code2txt(sm->sm_code),
             sizeof(su->su_fail_txt));
     su->su_failed = 1;
-    /* a prepared one is released by whep_prep_trim(); the next and the standby one are not listed there */
-    if (su != su->su_ws->ws_next && su != su->su_ws->ws_standby)
+    /* a prepared one is released by whep_prep_trim(); the next, the standby and the activating one
+     * are not listed there (the activation reports the failure) */
+    if (su != su->su_ws->ws_next && su != su->su_ws->ws_standby && su != su->su_ws->ws_activating)
       su->su_ws->ws_prep_work = 1;
     return 1;
   default:
@@ -7435,16 +7464,27 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
     su = NULL;                  /* a timeshift buffer is required: this one has none */
   if (su && want_ts < 0 && whep_prch_timeshift(&su->su_prch))
     su = NULL;                  /* no timeshift wanted: this one has a buffer (on-demand timeshift) */
-  if (su)
-    TAILQ_REMOVE(&ws->ws_preps, su, su_link);
-  tvh_mutex_unlock(&ws->ws_mutex);
-  whep_demote_cur(ws, chuuid, !fresh && !standby);
   if (su) {
+    /* off the list (whep_demote_cur() trims it), classified as activating until it is active:
+     * its stream messages meanwhile neither fail it as a prepared one nor leave work for the trim */
+    TAILQ_REMOVE(&ws->ws_preps, su, su_link);
     su->su_expire = 0;
     su->su_listed = 0;
     su->su_bdet = bdet;
+    ws->ws_activating = su;
+  }
+  tvh_mutex_unlock(&ws->ws_mutex);
+  whep_demote_cur(ws, chuuid, !fresh && !standby);
+  if (su) {
+    int wake;
+
     subscription_change_weight(su->su_sub, 0);   /* the weight of a normal viewer */
-    whep_activate(ws, su);
+    tvh_mutex_lock(&ws->ws_mutex);
+    ws->ws_activating = NULL;
+    wake = whep_activate_locked(ws, su);
+    tvh_mutex_unlock(&ws->ws_mutex);
+    if (wake)
+      whep_wakeup();
     *prepared = 1;
     return 0;
   }
@@ -7777,7 +7817,8 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
     err = "busy";             /* the reader takes one command of a kind at a time */
   if (err == NULL) {
     tvh_mutex_lock(&ws->ws_mutex);
-    if (whep_pend_add(ws, id, kind)) {
+    /* the recording reader marks its own changes: any speed answers a request to it */
+    if (whep_pend_add(ws, id, kind, su->su_rec ? WHEP_PEND_ANY : speed)) {
       err = "busy";
     } else if (su->su_rec) {
       /* with the reply waiting: the reader answers each command, its own changes are marked */
@@ -7852,8 +7893,11 @@ whep_ctl_message(whep_session_t *ws, const char *text)
         tvh_mutex_lock(&ws->ws_mutex);
         if (strcmp(cap, "bframes") == 0)
           ws->ws_bframes_ok = 1;
-        else if (strcmp(cap, "audio-tracks") == 0)
+        else if (strcmp(cap, "audio-tracks") == 0) {
           ws->ws_early = 0;     /* all audio streams in the start message (no early start) */
+          if (ws->ws_cur && ws->ws_cur->su_early)
+            ws->ws_retune = 1;  /* also for the channel the POST tuned */
+        }
         else if (strcmp(cap, "renegotiation") == 0 && ws->ws_naud > 0) {
           /* the server offers the audio streams as m-lines; it needs all of them in the start message */
           ws->ws_cap_reneg = 1;

@@ -963,6 +963,17 @@ rec_coarse_end(whep_rec_t *r)
   return rec_cp_ms(r, r->r_ncp - 1);
 }
 
+/* how far rec_resolve() locates without the scan: the index, then the trusted map (r_mutex held, r_nidx > 0) */
+static int64_t
+rec_known_max(whep_rec_t *r)
+{
+  int64_t tmax = r->r_idx[r->r_nidx - 1].t_ms;
+
+  if (r->r_coarse_use && r->r_first_set && r->r_ncp_ok > 1 && rec_cp_ms(r, r->r_ncp_ok - 2) > tmax)
+    tmax = rec_cp_ms(r, r->r_ncp_ok - 2);
+  return tmax;
+}
+
 /*
  * Keyframe at or before t_ms found directly in the file: from the coarse probe k (time
  * known) forward to the next one. The offset of a keyframe is that of the last PCR
@@ -1094,10 +1105,8 @@ rec_resolve(whep_rec_t *r, int fd, int64_t t_ms, rec_idx_t *e)
     }
     /* no way around the scan: wait for it (the client waits for the reply: not for long) */
     if (getmonoclock() - t0 > REC_WAIT_SCAN_MAX || !r->r_run || r->r_scan_done) {
-      int64_t tmax = r->r_idx[r->r_nidx - 1].t_ms;
+      int64_t tmax = rec_known_max(r);
 
-      if (r->r_coarse_use && r->r_first_set && r->r_ncp_ok > 1 && rec_cp_ms(r, r->r_ncp_ok - 2) > tmax)
-        tmax = rec_cp_ms(r, r->r_ncp_ok - 2);
       if (capped || t_ms <= tmax || !r->r_run) {
         *e = r->r_idx[rec_idx_floor(r, t_ms)];
         tvh_mutex_unlock(&r->r_mutex);
@@ -1737,10 +1746,11 @@ rec_reader_thread(void *aux)
       if (t < 0)
         t = 0;
       {
-        /* the final end is only known when the file is complete (scan done or the map trusted all through) */
+        /* the final end is only known when the file is complete (the scan read all of it or the map is
+         * trusted all through); after a partial scan rec_resolve() locates by the map and lands before */
         int64_t endm = rec_end(r);
 
-        if ((r->r_scan_done || rec_coarse_end(r)) && t > endm)
+        if ((r->r_scan_full || rec_coarse_end(r)) && t > endm)
           t = endm;
       }
       tvh_mutex_unlock(&r->r_mutex);
@@ -1776,8 +1786,9 @@ rec_reader_thread(void *aux)
         tpos += dir * step;
         if (tpos < 0)
           tpos = 0;
+        /* an index stopped by a read error covers its part only (as in rec_resolve()) */
         in_idx = r->r_nidx > 0 &&
-                 (r->r_scan_done || tpos < r->r_idx[r->r_nidx - 1].t_ms);
+                 (r->r_scan_full || tpos < r->r_idx[r->r_nidx - 1].t_ms);
         if (in_idx) {
           ni = rec_idx_floor(r, tpos);
           /* each direction ends at its own end (one entry only: both ends are the same) */
@@ -1786,22 +1797,30 @@ rec_reader_thread(void *aux)
             if (dir < 0)
               back_to_normal = 1;
           }
-          if (r->r_scan_done && ni >= r->r_nidx - 1) {
+          if (r->r_scan_full && ni >= r->r_nidx - 1) {
             ni = r->r_nidx - 1;
             if (dir > 0)
               back_to_normal = 1;
           }
           e = r->r_idx[ni];
         } else {
-          /* beyond the scanned index (just opened): locate directly in the file by the coarse map,
-             like a seek; the end is known by the map or the finished scan only */
+          /* beyond the scanned index (just opened, or the scan stopped by a read error): locate
+             directly in the file by the coarse map, like a seek; the end is known by the map or the
+             complete scan only. Where neither the index nor the map reaches after a partial scan,
+             play on at normal speed from the last place they know (reading goes on from there). */
           int64_t endm = rec_end(r);
-          int known_end = r->r_scan_done || rec_coarse_end(r) > 0;
-          int64_t tq = tpos;
+          int known_end = r->r_scan_full || rec_coarse_end(r) > 0;
+          int64_t tq = tpos, tmax;
 
           if (dir > 0 && known_end && tq >= endm) {
             tq = endm;
             back_to_normal = 1;
+          } else if (dir > 0 && !known_end && r->r_scan_done && r->r_nidx > 0) {
+            tmax = rec_known_max(r);
+            if (tq > tmax) {
+              tq = tmax;
+              back_to_normal = 1;
+            }
           }
           tvh_mutex_unlock(&r->r_mutex);
           if (rec_resolve(r, fd, tq, &e)) {
