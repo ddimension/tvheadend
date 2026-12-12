@@ -185,7 +185,8 @@
 #define WHEP_GOP_MAX_PKTS        400
 #define WHEP_GOP_MAX_BYTES       (6 * 1024 * 1024)
 #define WHEP_TL_HOLD             15000  /* us the first packets of a segment are held back after its timeline event */
-#define WHEP_EV_HOLD             1000000 /* us the media waits at most for the control channel of its start / timeline events */
+#define WHEP_EV_HOLD             15000000 /* us the media waits at most for the control channel of its start / timeline events
+                                           * (after the start and the connection, like the start of a recording) */
 #define WHEP_REPLAY_AHOLD_MIN    27000         /* audio of the cached GOP behind its video by more than this (300 ms): wait for it */
 #define WHEP_REPLAY_AHOLD_MAX    ms2mono(3000)
 #define WHEP_REPLAY_STEP         90           /* timeline (90 kHz) between replayed frames: 1 ms */
@@ -1271,7 +1272,8 @@ typedef struct whep_session {
   int                  ws_dc_offered;   /* the offer has a data m-line (set before the peer runs) */
   htsmsg_t            *ws_start_pend;   /* the last start event (its audio, timeline events) for a control
                                            channel which is not there yet (ws_mutex) */
-  int64_t              ws_start_pend_since; /* the media waits for them until WHEP_EV_HOLD after this */
+  int64_t              ws_start_pend_since; /* the media waits for them until WHEP_EV_HOLD after this (the
+                                               start, or the connection if it comes later) */
   int                  ws_in_list;
 
   tvh_mutex_t          ws_mutex;          /* protects everything below */
@@ -1624,6 +1626,8 @@ whep_cb_state(int pc, rtcState state, void *ptr)
   case RTC_CONNECTED:
     ws->ws_connected = 1;
     ws->ws_disconnected = 0;
+    if (ws->ws_start_pend)
+      ws->ws_start_pend_since = getmonoclock();   /* the control channel opens after the connection */
     if (ws->ws_standby) {
       /* the media of the standby subscription is cached: replay it */
       ws->ws_activate_req = 1;
@@ -2341,7 +2345,8 @@ whep_enqueue(whep_session_t *ws, whep_track_t *t, int64_t due, int64_t pts, int6
 {
   whep_pend_t *pp;
 
-  due = MAX(due, t->q_due_last);
+  if (t->q_tail)
+    due = MAX(due, t->q_due_last);   /* not behind the deadline of packets discarded already */
   t->q_due_last = due;
   if (tl > ws->ws_tl_last)
     ws->ws_tl_last = tl;     /* the burst and the next segment continue behind the queued packets */
@@ -5887,20 +5892,24 @@ whep_rec_ev_rebuild(void *opaque)
 
   profile_chain_close(&su->su_prch);
   su->su_prch_open = 0;
-  /* the profile now converts to codecs the session did not negotiate: the seek fails */
+  /* the profile now produces other codecs: the session keeps its tracks (the start of the new
+     chain is not delivered), so the seek fails */
   if (pro) {
+    uint32_t amask = whep_ss_audio_types(whep_rec_ss(su->su_rec));
+    int t, achg = 0;
+
     vout = whep_profile_out(pro, "pro_vcodec");
     aout = whep_profile_out(pro, "pro_acodec");
-    if ((vout != su->su_vout && vout != SCT_UNKNOWN &&
-         !(vout == SCT_H264 && ws->ws_vpt264 > 0) && !(vout == SCT_HEVC && ws->ws_vpt265 > 0)) ||
-        (aout != su->su_aout && aout != SCT_UNKNOWN && whep_akind_for(ws, aout) < 0 &&
-         (su->su_src_audio == SCT_NONE ||
-          !whep_profile_audio_reaches(ws, pro, SCT_MASK(su->su_src_audio))))) {
+    for (t = 0; t <= SCT_LAST; t++)
+      if ((amask & SCT_MASK(t)) &&
+          ((su->su_aconv & SCT_MASK(t)) ? su->su_aout : t) !=
+          (whep_profile_converts(pro, "pro_acodec", "src_acodec", t) ? aout : t))
+        achg = 1;
+    if (vout != su->su_vout || achg) {
       tvherror(LS_WEBRTC, "whep: session %s: profile '%s' changed its codecs", ws->ws_id,
                profile_get_name(pro));
       return NULL;
     }
-    su->su_vout = vout;
     whep_sub_audio_conv(su, pro, 0);
   }
   if (whep_rec_chain(ws, su, NULL))

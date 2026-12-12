@@ -292,15 +292,16 @@ rec_close(const whep_rec_t *r, int *fd)
 static int *
 rec_open(const whep_rec_t *r)
 {
-  int *fd = malloc(r->r_nfiles * sizeof(*fd)), i;
+  const int n = r->r_nfiles;
+  int *fd = calloc(n, sizeof(*fd)), i;
 
   if (fd == NULL)
     return NULL;
-  for (i = 0; i < r->r_nfiles; i++)
-    fd[i] = -1;
-  for (i = 0; i < r->r_nfiles; i++)
+  for (i = 0; i < n; i++)
     if ((fd[i] = tvh_open(r->r_files[i].path, O_RDONLY, 0)) < 0) {
-      rec_close(r, fd);
+      while (--i >= 0)
+        close(fd[i]);
+      free(fd);
       return NULL;
     }
   return fd;
