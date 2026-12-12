@@ -2983,6 +2983,21 @@ const idclass_t config_class = {
       .group  = 5
     },
     {
+      .type   = PT_BOOL,
+      .id     = "webrtc_realtime_start",
+      .name   = N_("WebRTC: real time start"),
+      .desc   = N_("WHEP: after a start, a channel switch or a seek the "
+                   "keyframe goes out at once and everything after it "
+                   "exactly in real time: a backlog (the cached GOP, a "
+                   "source which delivers ahead) is never caught up with "
+                   "faster than real time, the latency stays. Applies to "
+                   "new sessions; '?realtime=0/1' in the WHEP request "
+                   "overrides it per session."),
+      .off    = offsetof(config_t, webrtc_realtime_start),
+      .opts   = PO_EXPERT,
+      .group  = 5
+    },
+    {
       .type   = PT_U32,
       .intextra = INTEXTRA_RANGE(1, 0x7ff, 1),
       .id     = "cookie_expires",

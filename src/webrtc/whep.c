@@ -1325,6 +1325,17 @@ typedef struct whep_session {
   int64_t              ws_pace_peak;      /* deepest queue of the burst in progress (us) */
   int                  ws_spread_logged;  /* chunked source logged */
   int64_t              ws_gate;           /* mono time of the first packet held until the other track has arrived (0: none) */
+  /*
+   * Real time start (webrtc_realtime_start, ?realtime=): from the first packet of a segment (the
+   * keyframe) on, nothing leaves before ws_mono0 + tl + ws_rt_lat; ws_rt_lat only grows (to the
+   * due time the pacing above wants, never to a late send), so the stream never runs faster
+   * than real time after the start (no catch-up of a backlog; the latency stays).
+   */
+  int                  ws_rt;
+  int                  ws_rt_set;         /* ws_rt_lat set by the first packet of the segment */
+  int64_t              ws_rt_lat;         /* send time - timeline position (us) */
+  int64_t              ws_rt_lat0;        /* the same at the first packet of the segment */
+  int64_t              ws_tl_sent;        /* highest timeline value actually sent */
   uint8_t             *ws_vheader;        /* SPS/PPS from stream start */
   size_t               ws_vheader_len;
 
@@ -2068,6 +2079,7 @@ whep_rebase(whep_session_t *ws, int64_t headroom)
   }
   ws->ws_lat_valid = 0;
   ws->ws_gate = 0;
+  ws->ws_rt_set = 0;
   whep_timeline_event(ws, ws->ws_tl_base);
   ws->ws_hold_until = getmonoclock() + WHEP_TL_HOLD;
 }
@@ -2079,6 +2091,32 @@ whep_track_ts(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t *tl)
   *tl = ws->ws_tl_base + (ws->ws_rate == 100 ? (pts - ws->ws_base_pts) * ws->ws_dir :
                           (pts - ws->ws_base_pts) * ws->ws_dir * 100 / ws->ws_rate);
   return t->rtp_off + (uint32_t)(*tl * (int64_t)t->clock / 90000);
+}
+
+/*
+ * Real time start: the time a packet of timeline position tl may leave, given the time "due"
+ * the pacing wants it out; ws_rt_lat follows "due" upwards (never a send which is just late,
+ * that would add up). The first packet of a segment sets it.
+ */
+static int64_t
+whep_rt_due(whep_session_t *ws, int64_t tl, int64_t due)
+{
+  int64_t w = ws->ws_mono0 + tl * 100 / 9;
+
+  if (!ws->ws_rt)
+    return due;
+  if (!ws->ws_rt_set) {
+    ws->ws_rt_set = 1;
+    ws->ws_rt_lat = ws->ws_rt_lat0 = due - w;
+    tvhinfo(LS_WEBRTC, "whep: session %s: realtime start: keyframe sent, pacing at 1.0 "
+            "(timeline %"PRId64", offset %"PRId64" ms)", ws->ws_id, tl, ws->ws_rt_lat / 1000);
+  } else if (due - w > ws->ws_rt_lat) {
+    if (due - w - ws->ws_rt_lat > 20000)
+      tvhdebug(LS_WEBRTC, "whep: session %s: realtime: offset %"PRId64" -> %"PRId64" ms (+%"PRId64" ms since the start)",
+               ws->ws_id, ws->ws_rt_lat / 1000, (due - w) / 1000, (due - w - ws->ws_rt_lat0) / 1000);
+    ws->ws_rt_lat = due - w;
+  }
+  return w + ws->ws_rt_lat;
 }
 
 /*
@@ -2100,7 +2138,8 @@ whep_anchor(whep_session_t *ws, whep_track_t *t)
   int tc = ws->ws_transcode || ws->ws_vtc;
   uint32_t rtp;
 
-  lat = tc ? 0 : ws->ws_lat_valid ? ws->ws_lat : 0;
+  /* real time start: the lags drift for a while (the backlog is not caught up with), the SRs stay put */
+  lat = tc || ws->ws_rt ? 0 : ws->ws_lat_valid ? ws->ws_lat : 0;
   if (ws->ws_noanchor)
     return;
   if (t->an_valid && t->an_off == t->rtp_off && t->an_clock == t->clock && t->an_lat == lat)
@@ -2188,6 +2227,8 @@ whep_send_now(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t tl,
             (tl - pts) / 90, getmonoclock() / 1000, t->lag / 1000);
   if (tl > ws->ws_tl_last)
     ws->ws_tl_last = tl;
+  if (tl > ws->ws_tl_sent)
+    ws->ws_tl_sent = tl;
   if (t == &ws->ws_video || ws->ws_video.es_index < 0)
     ws->ws_pos = pts / 90;
   if ((t->frames & 127) == 0)
@@ -2231,6 +2272,16 @@ whep_flush(whep_session_t *ws)
     tt[n++] = whep_atr(ws, i);
   for (i = 0; i < n; i++)
     while ((pp = tt[i]->q_head) != NULL && pp->pp_due <= now) {
+      if (ws->ws_rt) {
+        /* real time start: the offset may have grown since the packet was queued */
+        int64_t due = whep_rt_due(ws, pp->pp_tl, pp->pp_due);
+
+        if (due - now >= 2000) {
+          pp->pp_due = due;
+          tt[i]->q_due_last = MAX(tt[i]->q_due_last, due);
+          break;
+        }
+      }
       tt[i]->q_head = pp->pp_next;
       if (tt[i]->q_head == NULL)
         tt[i]->q_tail = NULL;
@@ -2284,8 +2335,17 @@ static void
 whep_send_or_hold(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t tl,
                   uint32_t ts, int32_t off, const uint8_t *data, size_t len)
 {
-  int64_t now = getmonoclock();
+  int64_t now = getmonoclock(), due;
 
+  if (ws->ws_rt) {
+    due = whep_rt_due(ws, tl, MAX(now, ws->ws_hold_until));
+    if (due - now >= 2000 || t->q_head) {
+      whep_enqueue(ws, t, due, pts, tl, ts, off, data, len);
+      ws->ws_pace_q = 1;
+    } else
+      whep_send_now(ws, t, pts, tl, ts, off, data, len);
+    return;
+  }
   if (ws->ws_hold_until > now || t->q_head)
     whep_enqueue(ws, t, ws->ws_hold_until, pts, tl, ts, off, data, len);
   else
@@ -2450,8 +2510,9 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
     delay = MIN(MAX(ws->ws_mono0 + tl * 100 / 9 + MAX(t->lag + t->jit, o->lag + o->jit) - now, 0),
                 tc ? WHEP_MAX_EQ_DELAY_TC : WHEP_MAX_EQ_DELAY);
 
-  /* a bursty source: held to the media time, up to WHEP_PACE_DEEP_MAX behind the arrival (the other track on the same clock) */
-  if (t->pace) {
+  /* a bursty source: held to the media time, up to WHEP_PACE_DEEP_MAX behind the arrival (the other track on the same clock);
+   * real time start: the media time pacing below covers it (and it never drains the queue at line rate) */
+  if (t->pace && !ws->ws_rt) {
     int64_t lg = t->lag + t->jit, d;
 
     if (!ws->ws_noeq && o->tr >= 0 && o->es_index >= 0 && o->lag_valid &&
@@ -2495,6 +2556,8 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
   }
   if (ws->ws_hold_until > now)
     delay = MAX(delay, ws->ws_hold_until - now);
+  if (ws->ws_rt)
+    delay = whep_rt_due(ws, tl, now + delay) - now;
   if (delay < 2000 && t->q_head == NULL)
     whep_send_now(ws, t, pts, tl, ts, off, data, len);
   else {
@@ -4083,6 +4146,7 @@ whep_packet(whep_session_t *ws, th_pkt_t *pkt)
       ws->ws_in_burst = 1;
       ws->ws_burst_ev = 0;
       ws->ws_burst_tl = MAX((getmonoclock() - ws->ws_mono0) * 9 / 100, ws->ws_tl_last + 3600);
+      ws->ws_rt_set = 0;       /* real time start: from the first frame of the burst on */
     } else if (!fl && ws->ws_in_burst) {
       ws->ws_in_burst = 0;
       whep_segment(ws, 0);      /* the live frames get a new time base */
@@ -5006,6 +5070,22 @@ whep_replay(whep_session_t *ws, whep_sub_t *su)
   ws->ws_base_video = 1;
   ws->ws_base_pts = pts0;
   whep_rebase(ws, 0);
+  if (ws->ws_rt) {
+    /*
+     * Real time start: the cached pictures keep their own timing, the keyframe goes out now and
+     * the rest of the GOP (and the live pictures behind it) in real time; the latency is the age
+     * of the GOP. The audio of the cache from the keyframe on goes with it (the earlier audio
+     * is dropped by whep_send()), paced the same way.
+     */
+    TAILQ_FOREACH(pr, &su->su_gop, pr_link)
+      whep_packet(ws, pr->pr_pkt);
+    if (whep_audio_active(ws))
+      TAILQ_FOREACH(pr, &su->su_agop, pr_link)
+        whep_packet(ws, pr->pr_pkt);
+    tvhinfo(LS_WEBRTC, "whep: session %s: cached GOP of %d pictures (%"PRId64" ms) queued in real time",
+            ws->ws_id, n, (nat_last - pts0) / 90);
+    return;
+  }
   /* the last cached picture lands "now", live pictures follow naturally */
   tl_now = (getmonoclock() - ws->ws_mono0) * 9 / 100;
   ws->ws_replay_tl = ws->ws_mbb ? ws->ws_tl_last + 3600 + (int64_t)n * WHEP_REPLAY_STEP :
@@ -5101,6 +5181,25 @@ whep_mbb_feed(whep_session_t *ws, whep_sub_t *su)
   vdelay = (first->pkt_dts != PTS_UNSET && pts0 > first->pkt_dts) ? pts0 - first->pkt_dts : 0;
   vts0 = first->pkt_dts != PTS_UNSET ? first->pkt_dts + vdelay : pts0;
   tl_idr = ws->ws_tl_last + 3600;
+  if (ws->ws_rt && ws->ws_rt_set) {
+    /*
+     * Real time start: the old stream's packets still queued are dropped, the keyframe takes the
+     * place of the packet due now (the offset stays, no jump of the timestamps against the send
+     * time); queued behind them, every switch would add the age of the new GOP to the latency.
+     */
+    int ai;
+
+    whep_queue_free(vt);
+    whep_audio_queues_free(ws);
+    ws->ws_tl_last = ws->ws_tl_sent;
+    /* the RTP time of the dropped packets was never sent */
+    vt->rtp_prev = vt->rtp_off + (uint32_t)(ws->ws_tl_sent * (int64_t)vt->clock / 90000);
+    WHEP_FOREACH_ATR(ws, at, ai)
+      at->rtp_prev = at->rtp_off + (uint32_t)(ws->ws_tl_sent * (int64_t)at->clock / 90000);
+    at = whep_audio_ref(ws);
+    tl_idr = MAX(ws->ws_tl_sent + 3600,
+                 (getmonoclock() - ws->ws_mono0 - ws->ws_rt_lat) * 9 / 100);
+  }
   ws->ws_have_base = 1;
   ws->ws_base_video = 0;            /* the audio before the keyframe is needed as well */
   ws->ws_base_pts = vts0;
@@ -6487,6 +6586,7 @@ whep_session_alloc(const char *username, const char *channel)
   ws->ws_state = RTC_NEW;
   ws->ws_vcodec = SCT_H264;
   ws->ws_idr_rewrite = whep_idr_rewrite_default;
+  ws->ws_rt = config.webrtc_realtime_start;
   ws->ws_playout_max = 3000;   /* lip sync headroom of the receiver (video held back up to the A/V lead of the mux) */
   ws->ws_early = 1;
   ws->ws_audio_first = 1;
@@ -8577,6 +8677,9 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     a = http_arg_get(&hc->hc_req_args, "playout_max");
     if (a && a[0])
       ws->ws_playout_max = atoi(a);
+    a = http_arg_get(&hc->hc_req_args, "realtime");
+    if (a && a[0])
+      ws->ws_rt = atoi(a) != 0;
     a = http_arg_get(&hc->hc_req_args, "test_noanchor");
     if (a && a[0])
       ws->ws_noanchor = atoi(a) != 0;
