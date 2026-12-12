@@ -40,7 +40,8 @@ DECODERS       = mpeg2video mp2 mp3 aac vorbis ac3 eac3 aac_latm opus h264 hevc 
                  pcm_mulaw pcm_alaw
 ENCODERS       = mpeg2video mp2 aac vorbis flac
 MUXERS         = mpegts matroska mp4
-DEMUXERS       = mpegts matroska hls flv live_flv rtsp sdp mov aac mp3 ac3 eac3 loas mpegps
+DEMUXERS       = mpegts matroska hls flv live_flv rtsp sdp mov aac mp3 ac3 eac3 loas mpegps \
+                 mxf
 PARSERS        = h264 hevc aac aac_latm mpegaudio ac3 mpegvideo
 BSFS           = h264_mp4toannexb hevc_mp4toannexb
 FILTERS        = yadif format hwupload hwdownload scale null aresample anull
