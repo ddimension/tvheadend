@@ -58,6 +58,7 @@
 
 #define REC_READ_CHUNK      (188 * 348)         /* bytes fed to the parser at once */
 #define REC_AHEAD_MAX       3000000             /* us of data queued ahead of the play time */
+#define REC_AHEAD_SOUND_MAX 10000000            /* us of sound queued ahead while the video runs the clock */
 #define REC_PREBUF_WAIT     1500000             /* us to wait for the audio of the first picture */
 #define REC_STATUS_INTERVAL 500000
 #define REC_TRICK_STEP      250000              /* us between the pictures of the trick play */
@@ -1442,6 +1443,17 @@ rec_clock_dts(whep_rec_t *r, int64_t now)
   return r->r_d0 + (now - r->r_w0) * 90 / 1000 * MAX(r->r_speed, 0) / 100;
 }
 
+/* us of data queued ahead of the play clock, up to the dts qmax; r_mutex must be held */
+static int64_t
+rec_ahead(whep_rec_t *r, int64_t qmax, int64_t now)
+{
+  if (!r->r_have_key || qmax == PTS_UNSET)
+    return 0;
+  if (!r->r_clock)
+    return (qmax - r->r_d0) * 100 / 9;
+  return (qmax - rec_clock_dts(r, now)) * 100 / 9 * 100 / MAX(r->r_speed, 100);
+}
+
 /*
  * Moves the reader to the index entry i: new chain state, new segment.
  * r_mutex is not held.
@@ -1489,8 +1501,19 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, int fd, int64_t *fpos, int
         }
         break;
       }
-      if (++tries > 5000 || !r->r_run)
-        break;
+      if (++tries > 5000 || !r->r_run) {
+        /* not rebuilt: the old chain and position stay; a teardown needs no answer */
+        if (r->r_run) {
+          tvhwarn(LS_WEBRTC, "whep: recording %s: the profile chain is busy, the seek is not done", r->r_uuid);
+          if (send_skip) {
+            streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
+
+            sk->type = SMT_SKIP_ERROR;
+            rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
+          }
+        }
+        return -1;
+      }
       tvh_usleep(2000);
     }
   }
@@ -1519,7 +1542,8 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, int fd, int64_t *fpos, int
   return 0;
 }
 
-/* to the time t_ms (index, else directly from the file); returns the index entry at or before it */
+/* to the time t_ms (index, else directly from the file); returns the index entry at or before it,
+ * -1 if the reader did not move */
 static int
 rec_goto_t(whep_rec_t *r, int fd, int64_t t_ms, int64_t *fpos, int trick, int send_skip)
 {
@@ -1532,7 +1556,7 @@ rec_goto_t(whep_rec_t *r, int fd, int64_t t_ms, int64_t *fpos, int trick, int se
   i = rec_idx_floor(r, e.t_ms);
   tvh_mutex_unlock(&r->r_mutex);
   if (rec_goto_e(r, &e, i, fd, fpos, trick, send_skip))
-    return 0;
+    return -1;
   return i < 0 ? 0 : i;
 }
 
@@ -1687,8 +1711,10 @@ rec_reader_thread(void *aux)
   while (r->r_run) {
     now = getmonoclock();
 
-    /* speed command */
-    if (r->r_cmd_speed != INT_MIN) {
+    /* speed command; other than pause and play only once the output of the profile is known
+     * (without video the sound runs the clock, at normal speed only) */
+    if (r->r_cmd_speed != INT_MIN &&
+        (r->r_sent_start || r->r_cmd_speed == 0 || r->r_cmd_speed == 100)) {
       int ns = r->r_cmd_speed, os = r->r_speed, trick;
       int64_t cur;
 
@@ -1759,9 +1785,10 @@ rec_reader_thread(void *aux)
           t = endm;
       }
       tvh_mutex_unlock(&r->r_mutex);
-      rec_goto_t(r, fd, t, &fpos, r->r_trick, 1);
-      cur_t = -1;
-      at_eof = eof_sent = 0;
+      if (rec_goto_t(r, fd, t, &fpos, r->r_trick, 1) >= 0) {
+        cur_t = -1;
+        at_eof = eof_sent = 0;
+      }
       tvh_mutex_lock(&r->r_mutex);
       r->r_seeking = 0;
       continue;
@@ -1879,17 +1906,13 @@ trick_wait:
 
     /* normal play: read ahead of the play clock */
     if (r->r_speed != 0 && !at_eof) {
-      int64_t ahead, qmax = rec_vclock(r) ? r->r_q_vmax : r->r_q_amax;
+      int vclk = rec_vclock(r);
+      int64_t ahead = rec_ahead(r, vclk ? r->r_q_vmax : r->r_q_amax, now);
       int more;
 
-      if (!r->r_have_key)
-        ahead = 0;
-      else if (!r->r_clock)
-        ahead = qmax != PTS_UNSET ? (qmax - r->r_d0) * 100 / 9 : 0;
-      else
-        ahead = qmax != PTS_UNSET ?
-                (qmax - rec_clock_dts(r, now)) * 100 / 9 * 100 / MAX(r->r_speed, 100) : 0;
-      if (ahead < REC_AHEAD_MAX) {
+      /* the sound is bounded too: with the video gone (a new video PID the reader does not follow,
+       * no PMT change support) it would otherwise be read all ahead into memory */
+      if (ahead < REC_AHEAD_MAX && (!vclk || rec_ahead(r, r->r_q_amax, now) < REC_AHEAD_SOUND_MAX)) {
         tvh_mutex_unlock(&r->r_mutex);
         more = rec_read_chunk(r, fd, &fpos, buf);
         tvh_mutex_lock(&r->r_mutex);

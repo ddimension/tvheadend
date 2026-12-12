@@ -226,6 +226,7 @@ typedef struct whep_media {
   int          fb_twcc;      /* a=rtcp-fb transport-cc */
   int          fb_remb;      /* a=rtcp-fb goog-remb */
   int          dir;          /* 0 sendrecv/unspecified, 1 sendonly, 2 recvonly, 3 inactive */
+  int          sctp;         /* a data channel m-line (SCTP, not RTP) */
   int          ncodecs;
   whep_codec_t codecs[WHEP_MAX_CODECS];
 } whep_media_t;
@@ -344,6 +345,7 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
         free(copy);
         return -1;
       }
+      m->sctp = strstr(line + 2, "SCTP") != NULL;
       /* static payload type 14 (MPA) may come without an rtpmap line */
       {
         const char *pl = strstr(line + 2, "RTP/");
@@ -438,8 +440,10 @@ whep_h264_score(const whep_codec_t *c)
   unsigned int plid = 0x420010;          /* RFC 6184 8.1: the default is Baseline level 1 */
   int score = 0;
 
-  if (strstr(c->fmtp, "packetization-mode=1"))
-    score += 8;
+  /* the packetizer fragments large NAL units (FU-A), which packetization-mode 0 (the default)
+   * does not allow (RFC 6184 5.4, 8.1): mode 1 only, -1 for any other */
+  if (!strstr(c->fmtp, "packetization-mode=1"))
+    return -1;
   if (p && sscanf(p + 17, "%6x", &plid) != 1)
     plid = 0x420010;
   switch (plid >> 16) {
@@ -456,6 +460,18 @@ whep_h264_score(const whep_codec_t *c)
     break;
   }
   return score;
+}
+
+/* the offer has a data channel m-line which is not rejected (the control channel can open) */
+static int
+whep_offer_has_dc(const whep_offer_t *o)
+{
+  int i;
+
+  for (i = 0; i < o->nmedia; i++)
+    if (o->media[i].sctp && o->media[i].port != 0 && !strcmp(o->media[i].kind, "application"))
+      return 1;
+  return 0;
 }
 
 /*
@@ -2495,8 +2511,7 @@ whep_pend_del(whep_session_t *ws, int i)
  * Removes the oldest speed request if the speed can be the answer to it; returns 1 if so.
  * The timeshift reader answers each request with the speed asked for, with 100 for 1x and
  * above while live, with 0 for a reverse without a buffer. Its own changes at the end or the
- * start of the buffer are not marked: one which no answer can be (100 while a pause waits)
- * answers no request.
+ * start of the buffer are marked (TIMESHIFT_SPEED_AUTO) and never come here.
  */
 static int
 whep_pend_take_speed(whep_session_t *ws, int speed, int64_t *id)
@@ -2708,17 +2723,23 @@ whep_send_burst(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
 
 /* the speed the timeshift reader plays at (it answers each request, and tells of its own changes) */
 static void
-whep_ts_speed(whep_session_t *ws, int speed)
+whep_ts_speed(whep_session_t *ws, const streaming_message_t *sm)
 {
   int64_t id;
   char out[96];
   htsmsg_t *r;
+  int speed = sm->sm_code;
   /* a change of the recording reader's own (the end of a trick play) answers no request */
   int own = speed >= WHEP_REC_SPEED_AUTO / 2;
 
   if (own)
     speed -= WHEP_REC_SPEED_AUTO;
-  else if (whep_pend_take_speed(ws, speed, &id)) {
+#if ENABLE_TIMESHIFT
+  /* nor does one of the timeshift reader's own (the end or the start of the buffer) */
+  else if (sm->sm_time == TIMESHIFT_SPEED_AUTO)
+    own = 1;
+#endif
+  if (!own && whep_pend_take_speed(ws, speed, &id)) {
     r = whep_ctl_reply_new(id, 1, 1, NULL);
     htsmsg_add_s32(r, "speed", speed);
     whep_dc_send_msg(ws, r);
@@ -3595,7 +3616,8 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
     }
   }
 
-  if (vidx < 0 && ws->ws_vtc && *whep_vaapi_flag(ws) &&
+  /* the recoveries below make H.264/H.265: only for a client which takes that */
+  if (vidx < 0 && ws->ws_have_video_pt && ws->ws_vtc && *whep_vaapi_flag(ws) &&
       (!strncmp(ws->ws_profile, "webrtc-vaapi", 12) ||
        !strncmp(ws->ws_profile, "webrtc-hevc-vaapi", 17))) {
     if (ws->ws_bwe_on) {
@@ -3619,7 +3641,7 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
     return;
   }
 #if ENABLE_LIBAV
-  if (vidx < 0 && vsrc && !ws->ws_vtc && !mpv && whep_encoder_ok(ws, 0)) {
+  if (vidx < 0 && vsrc && ws->ws_have_video_pt && !ws->ws_vtc && !mpv && whep_encoder_ok(ws, 0)) {
     /* MPEG-2, or the other one of H.264/H.265: no decoder of the client takes that */
     tvhinfo(LS_WEBRTC, "whep: session %s: source video codec %s: switching to video transcoding",
             ws->ws_id, streaming_component_type2txt(vtype));
@@ -4499,7 +4521,7 @@ whep_input(void *opaque, streaming_message_t *sm)
     whep_dc_event_status(ws, "retrying", sm->sm_code, -1, 1);
     break;
   case SMT_SPEED:
-    whep_ts_speed(ws, sm->sm_code);
+    whep_ts_speed(ws, sm);
     break;
   case SMT_SKIP:
     whep_ts_skip(ws, sm->sm_data);
@@ -8354,7 +8376,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   char *chid = NULL, *sdp = NULL, chname[256] = "", chuuid[UUID_HEX_SIZE] = "", cname[40];
   char location[128], wsid[WHEP_ID_SIZE];
   const char *explicit_pro;
-  int rc = HTTP_STATUS_SERVICE, r, gathered, error = 0, i, prepared;
+  int rc = HTTP_STATUS_SERVICE, r, gathered, error = 0, i, prepared, dc_offered;
   char alist[96] = "";
 
   if (hc->hc_cmd != HTTP_CMD_POST)
@@ -8403,6 +8425,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     return HTTP_STATUS_BAD_REQUEST;
   }
   whep_choose(offer, src_video, &video, &audio, &mpv, &mp2t);
+  dc_offered = whep_offer_has_dc(offer);
   free(offer);
   for (i = 0; i < WA_NUM; i++)
     if (audio.ac[i].offered)
@@ -8509,7 +8532,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   rtcSetStateChangeCallback(ws->ws_pc, whep_cb_state);
   rtcSetGatheringStateChangeCallback(ws->ws_pc, whep_cb_gathering);
   rtcSetDataChannelCallback(ws->ws_pc, whep_cb_datachannel);
-  ws->ws_dc_offered = strstr(hc->hc_post_data, "m=application") != NULL;
+  ws->ws_dc_offered = dc_offered;
 
   if (video.found) {
     ws->ws_have_video_pt = 1;
