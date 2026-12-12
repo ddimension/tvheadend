@@ -47,6 +47,7 @@
 
 typedef struct {
   char             name[64];
+  char             sname[64], sprov[64]; /* service name / provider in the SDT */
   const char      *tag, *what;      /* "whip"/"publisher" or "whep"/"session" (log) */
   whep_client_t   *client;          /* whep: the source */
   iptv_mux_t      *mux;
@@ -251,6 +252,9 @@ iptv_whip_start(void *opaque, const whip_stream_info_t *info)
   }
   w->iobuf = NULL;             /* from here on owned by octx->pb */
   w->octx->flags |= AVFMT_FLAG_FLUSH_PACKETS;
+  av_dict_set(&w->octx->metadata, "service_name", w->sname[0] ? w->sname : w->name, 0);
+  if (w->sprov[0])
+    av_dict_set(&w->octx->metadata, "service_provider", w->sprov, 0);
   w->octx->max_delay = 100000;                 /* PCR lead of the transport stream (us) */
   w->octx->max_interleave_delta = 500000;      /* publisher audio/video skew we sort out (us) */
   w->pkt = av_packet_alloc();
@@ -473,6 +477,13 @@ iptv_whip_alloc(iptv_mux_t *im, const char *tag)
   w->tag = tag;
   w->what = strcmp(tag, "whep") ? "publisher" : "session";
   w->mux = im;
+  /* the SDT names the service like the mux (service name, else mux name) */
+  if (im->mm_iptv_svcname && im->mm_iptv_svcname[0])
+    strlcpy(w->sname, im->mm_iptv_svcname, sizeof(w->sname));
+  else if (im->mm_iptv_muxname && im->mm_iptv_muxname[0])
+    strlcpy(w->sname, im->mm_iptv_muxname, sizeof(w->sname));
+  if (im->mm_network->mn_network_name)
+    strlcpy(w->sprov, im->mm_network->mn_network_name, sizeof(w->sprov));
   w->dump = dump ? open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
   tvh_mutex_init(&w->lock, NULL);
   sbuf_init(&w->sbuf);
