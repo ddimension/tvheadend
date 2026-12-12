@@ -76,6 +76,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      DEBREPO_DISPATCH_TOKEN: ${{ secrets.DEBREPO_DISPATCH_TOKEN }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -88,3 +90,12 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/*.deb --repo "$GITHUB_REPOSITORY" \
             --title "tvheadend $GITHUB_REF_NAME (Debian trixie amd64, WebRTC/WHEP)" \
             --notes "Debian trixie amd64 package with WHEP (WebRTC) support."
+      - name: Publish to the APT repository
+        # fine-grained PAT, only ddimension/debian_repository, permission Contents: read and write
+        # (needed for repository_dispatch); without it the import there runs on its schedule
+        if: env.DEBREPO_DISPATCH_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ env.DEBREPO_DISPATCH_TOKEN }}
+        run: |
+          gh api repos/ddimension/debian_repository/dispatches \
+            -f event_type=release-import -f "client_payload[repo]=$GITHUB_REPOSITORY"
