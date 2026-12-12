@@ -45,6 +45,7 @@ struct tls_conn {
   SSL           *ssl;
   tvh_mutex_t lock;   /* serialises SSL_* calls (SSL is not thread safe) */
   tvh_mutex_t wlock;  /* keeps whole writes together */
+  int            ktls_tx;
   int            users;    /* operations in flight (atomic) */
   int            closing;  /* tls_close() has run (atomic) */
   int64_t        retired;  /* time of tls_close(), for deferred free */
@@ -122,6 +123,7 @@ static off_t tls_cert_size, tls_key_size;
 static int64_t tls_last_check;
 static char tls_subject[512], tls_issuer[512], tls_notafter[64];
 static char tls_sans[1024], tls_status[512];
+static int tls_ktls_logged_on, tls_ktls_logged_off;
 
 static const char *
 tls_cert_path(void)
@@ -296,6 +298,10 @@ tls_ctx_create(const char *cert, const char *key, char *err, size_t errlen)
   }
   SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
   opts = SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION;
+#ifdef SSL_OP_ENABLE_KTLS
+  if (getenv("TVH_TLS_NO_KTLS") == NULL)   /* testing / troubleshooting aid */
+    opts |= SSL_OP_ENABLE_KTLS;
+#endif
   SSL_CTX_set_options(ctx, opts);
   SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
                         SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -402,7 +408,13 @@ tls_init(void)
 {
   tvh_mutex_init(&tls_ctx_mutex, NULL);
   tls_reload(1);
-  tvhinfo(LS_TCP, "TLS: %s", OpenSSL_version(OPENSSL_VERSION));
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+  tvhinfo(LS_TCP, "TLS: %s, kernel TLS offload supported by this OpenSSL build",
+          OpenSSL_version(OPENSSL_VERSION));
+#else
+  tvhinfo(LS_TCP, "TLS: %s, built without kernel TLS support",
+          OpenSSL_version(OPENSSL_VERSION));
+#endif
 }
 
 void
@@ -530,6 +542,20 @@ tls_accept(int fd, int http, int timeout_ms)
   c->ssl = ssl;
   tvh_mutex_init(&c->lock, NULL);
   tvh_mutex_init(&c->wlock, NULL);
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS)
+  c->ktls_tx = BIO_get_ktls_send(SSL_get_wbio(ssl)) ? 1 : 0;
+#endif
+  if (c->ktls_tx) {
+    if (!__atomic_exchange_n(&tls_ktls_logged_on, 1, __ATOMIC_RELAXED))
+      tvhinfo(LS_TCP, "TLS: kernel TLS transmit active (%s, %s): "
+              "sendfile() is offloaded", SSL_get_version(ssl),
+              SSL_get_cipher_name(ssl));
+  } else {
+    if (!__atomic_exchange_n(&tls_ktls_logged_off, 1, __ATOMIC_RELAXED))
+      tvhinfo(LS_TCP, "TLS: kernel TLS not used for this connection (%s, %s): "
+              "userspace encryption with read()+SSL_write() fallback",
+              SSL_get_version(ssl), SSL_get_cipher_name(ssl));
+  }
   __atomic_store_n(&tls_conn_table[fd], c, __ATOMIC_RELEASE);
   return 0;
 
@@ -751,6 +777,43 @@ tls_conn_sendfile_i(tls_conn_t *c, int infd, size_t count)
   size_t total = 0;
   char *buf;
   ssize_t n;
+
+#if defined(SSL_OP_ENABLE_KTLS) && !defined(OPENSSL_NO_KTLS) && \
+    OPENSSL_VERSION_NUMBER >= 0x30000000L
+  if (c->ktls_tx) {
+    off_t off = lseek(infd, 0, SEEK_CUR);
+    int tmo = tls_send_timeout(c->fd), e, se;
+    ssize_t r;
+    short ev;
+
+    if (off < 0)
+      return -1;
+    tvh_mutex_lock(&c->wlock);
+    for (;;) {
+      tvh_mutex_lock(&c->lock);
+      ERR_clear_error();
+      errno = 0;
+      r = SSL_sendfile(c->ssl, infd, off, count, 0);
+      se = errno;
+      e = r > 0 ? 0 : SSL_get_error(c->ssl, (int)r);
+      tvh_mutex_unlock(&c->lock);
+      if (r > 0) {
+        lseek(infd, off + r, SEEK_SET);
+        tvh_mutex_unlock(&c->wlock);
+        return r;
+      }
+      ev = tls_want(e);
+      if (ev == 0 || tls_wait(c->fd, ev, tmo) <= 0) {
+        if (ev == 0)
+          errno = (e == SSL_ERROR_SYSCALL && se) ? se : EPIPE;
+        se = errno;
+        tvh_mutex_unlock(&c->wlock);
+        errno = se;
+        return -1;
+      }
+    }
+  }
+#endif
 
   buf = malloc(65536);
   if (buf == NULL)
