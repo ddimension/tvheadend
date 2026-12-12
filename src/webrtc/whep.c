@@ -125,6 +125,9 @@
 #include "webrtc/h264_idr.h"
 #include "webrtc/whep_rtpfmt.h"
 #include "webrtc/whep_bwe.h"
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
 #include "webrtc/whep_ice.h"
 #include "lang_codes.h"
 #if ENABLE_LIBAV
@@ -168,7 +171,8 @@
 #define WHEP_PLI_MIN_INTERVAL    ms2mono(500)
 #define WHEP_MAX_EQ_DELAY        ms2mono(300)  /* A/V lag equalization limit (passed through) */
 #define WHEP_PACE_MAX            ms2mono(120)  /* largest arrival burst which is paced out by the lag/jitter estimate */
-#define WHEP_PACE_DEEP_MAX       sec2mono(10)  /* longest arrival burst (queue depth) which is paced by its timestamps */
+#define WHEP_PACE_DEEP_MAX       sec2mono(10)
+#define WHEP_SPREAD_WIN          sec2mono(3)   /* window of the arrival spread of a chunked source */  /* longest arrival burst (queue depth) which is paced by its timestamps */
 #define WHEP_NEXT_SETTLE         1300000       /* us: a new transcoder delivers steadily from then on (make before break) */
 #define WHEP_GATE_MAX            ms2mono(3000) /* the first track waits this long for the other (lag unknown until then) */
 #define WHEP_MAX_EQ_DELAY_TC     ms2mono(4000) /* the same for transcoded sessions: the tracks arrive
@@ -1096,6 +1100,9 @@ typedef struct whep_track {
   int64_t  lag_ref;       /* the lag 0.5 s ago (reference for the burst detection) */
   int64_t  lag_ref_t;
   int64_t  pace_t;        /* time of the last packet which arrived ahead while pacing */
+  int64_t  spr_cur;       /* largest arrival behind the lag in the current window */
+  int64_t  spr_prev;      /* the same in the previous window */
+  int64_t  spr_t;         /* start of the current window */
   int      an_valid;      /* RTCP SR anchor set (see whep_anchor()) */
   uint32_t an_off, an_clock;
   int64_t  an_lat;
@@ -1234,6 +1241,7 @@ typedef struct whep_session {
   int                  ws_pace_q;         /* packets wait for their media time: whep_thread flushes them */
   int                  ws_pace_logged;
   int64_t              ws_pace_peak;      /* deepest queue of the burst in progress (us) */
+  int                  ws_spread_logged;  /* chunked source logged */
   int64_t              ws_gate;           /* mono time of the first packet held until the other track has arrived (0: none) */
   uint8_t             *ws_vheader;        /* SPS/PPS from stream start */
   size_t               ws_vheader_len;
@@ -2232,6 +2240,22 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
     t->lag += (sample - t->lag) / 64;
   }
   /*
+   * Arrival spread: how far behind the lag (the earliest arrival) packets
+   * come. A source delivering in chunks (ffmpeg remuxing an HLS stream
+   * hands over a second at once) has a spread of the chunk length; its
+   * packets would leave in bursts of the chunk at line rate, which routers
+   * and Wi-Fi drop. They are held to lag + spread instead (below).
+   */
+  if (!ws->ws_mbb_feed) {
+    if (now - t->spr_t >= WHEP_SPREAD_WIN) {
+      t->spr_prev = t->spr_cur;
+      t->spr_cur = 0;
+      t->spr_t = now;
+    }
+    if (sample - t->lag > t->spr_cur)
+      t->spr_cur = sample - t->lag;
+  }
+  /*
    * The transcoders deliver in bursts (audio 100 ms at once). The packets
    * are paced to their timeline position + lag + the recent burst size
    * instead of being sent in the burst: the receiver sees an even stream and
@@ -2297,6 +2321,27 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
       ws->ws_pace_peak = MAX(ws->ws_pace_peak, d);
     }
     delay = MAX(delay, d);
+  }
+  /* a chunked source (passed through): every packet at media time + lag + spread, both tracks on one clock */
+  if (!tc && !ws->ws_mbb_feed) {
+    int64_t spr = MAX(t->spr_cur, t->spr_prev), lg = t->lag, d;
+
+    if (!ws->ws_noeq && o->tr >= 0 && o->es_index >= 0 && o->lag_valid &&
+        now - o->last_arrival < 1000000) {
+      spr = MAX(spr, MAX(o->spr_cur, o->spr_prev));
+      lg = MAX(lg, o->lag);
+    }
+    if (spr > WHEP_PACE_MAX && spr < WHEP_PACE_DEEP_MAX) {
+      d = ws->ws_mono0 + tl * 100 / 9 + lg + spr - now;
+      if (d > 2000) {
+        if (!ws->ws_spread_logged) {
+          ws->ws_spread_logged = 1;
+          tvhinfo(LS_WEBRTC, "whep: session %s: the source delivers in chunks of %"PRId64" ms: "
+                  "packets held to their media time", ws->ws_id, spr / 1000);
+        }
+        delay = MAX(delay, MIN(d, WHEP_PACE_DEEP_MAX));
+      }
+    }
   }
   if (ws->ws_hold_until > now)
     delay = MAX(delay, ws->ws_hold_until - now);
@@ -6853,6 +6898,101 @@ whep_wait_gathering(whep_session_t *ws)
   return r;
 }
 
+/*
+ * Whether addr (an IP literal) is on a subnet of one of the server's
+ * interfaces: reachable without a router.
+ */
+static int
+whep_addr_onlink(const char *addr, struct ifaddrs *ifa0)
+{
+  struct in6_addr a6, *s6, *m6;
+  struct in_addr a4;
+  struct ifaddrs *ifa;
+  int v6, i, ok;
+
+  if (inet_pton(AF_INET, addr, &a4) == 1)
+    v6 = 0;
+  else if (inet_pton(AF_INET6, addr, &a6) == 1)
+    v6 = 1;
+  else
+    return -1;                  /* a name (mDNS): unknown */
+  if (v6 && IN6_IS_ADDR_LINKLOCAL(&a6))
+    return 1;
+  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || !ifa->ifa_netmask || (ifa->ifa_flags & IFF_LOOPBACK) ||
+        !(ifa->ifa_flags & IFF_UP))
+      continue;
+    if (!v6 && ifa->ifa_addr->sa_family == AF_INET) {
+      uint32_t s = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr;
+      uint32_t m = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
+      if (m && (s & m) == (a4.s_addr & m))
+        return 1;
+    } else if (v6 && ifa->ifa_addr->sa_family == AF_INET6) {
+      s6 = &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
+      m6 = &((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr;
+      if (IN6_IS_ADDR_LINKLOCAL(s6))
+        continue;
+      for (i = 0, ok = 1; i < 16 && ok; i++)
+        ok = (s6->s6_addr[i] & m6->s6_addr[i]) == (a6.s6_addr[i] & m6->s6_addr[i]);
+      if (ok)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+/*
+ * A client in one of the server's subnets: drop its host candidates which
+ * are not (its global IPv6 address of another subnet, say), so the media
+ * goes the direct way instead of through a router. Server reflexive and
+ * relay candidates stay. Returns a new offer, or NULL to use the original.
+ */
+static char *
+whep_offer_onlink(whep_session_t *ws, const char *sdp)
+{
+  struct ifaddrs *ifa0 = NULL;
+  const char *l, *e;
+  char addr[64], typ[16], *out, *o;
+  int onlink = 0, dropped = 0, pass, r;
+
+  if (getifaddrs(&ifa0) < 0)
+    return NULL;
+  out = o = malloc(strlen(sdp) + 1);
+  for (pass = 0; pass < 2; pass++) {
+    for (l = sdp; *l; l = e) {
+      e = strchr(l, '\n');
+      e = e ? e + 1 : l + strlen(l);
+      r = -1;
+      if (strncmp(l, "a=candidate:", 12) == 0 &&
+          sscanf(l, "a=candidate:%*s %*s %*s %*s %63s %*s typ %15s", addr, typ) == 2 &&
+          strcmp(typ, "host") == 0)
+        r = whep_addr_onlink(addr, ifa0);
+      if (pass == 0) {
+        if (r == 1)
+          onlink = 1;
+        continue;
+      }
+      if (r == 0) {
+        dropped++;
+        continue;
+      }
+      memcpy(o, l, e - l);
+      o += e - l;
+    }
+    if (pass == 0 && !onlink)
+      break;
+  }
+  freeifaddrs(ifa0);
+  if (!onlink || !dropped) {
+    free(out);
+    return NULL;
+  }
+  *o = '\0';
+  tvhinfo(LS_WEBRTC, "whep: session %s: client in a local subnet, %d host candidate%s "
+          "outside of it not used", ws->ws_id, dropped, dropped == 1 ? "" : "s");
+  return out;
+}
+
 static char *
 whep_local_description(int pc)
 {
@@ -7928,7 +8068,11 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     }
   }
 
-  r = rtcSetRemoteDescription(ws->ws_pc, hc->hc_post_data, "offer");
+  {
+    char *offer = whep_offer_onlink(ws, hc->hc_post_data);
+    r = rtcSetRemoteDescription(ws->ws_pc, offer ?: hc->hc_post_data, "offer");
+    free(offer);
+  }
   if (r < 0) {
     tvhwarn(LS_WEBRTC, "whep: invalid offer from %s (%d)", hc->hc_peer_ipstr, r);
     rc = HTTP_STATUS_BAD_REQUEST;
