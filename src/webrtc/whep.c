@@ -167,7 +167,8 @@
 #define WHEP_BCACHE_TTL          sec2mono(24 * 3600)
 #define WHEP_PLI_MIN_INTERVAL    ms2mono(500)
 #define WHEP_MAX_EQ_DELAY        ms2mono(300)  /* A/V lag equalization limit (passed through) */
-#define WHEP_PACE_MAX            ms2mono(120)  /* largest arrival burst which is paced out */
+#define WHEP_PACE_MAX            ms2mono(120)  /* largest arrival burst which is paced out by the lag/jitter estimate */
+#define WHEP_PACE_DEEP_MAX       sec2mono(10)  /* longest arrival burst (queue depth) which is paced by its timestamps */
 #define WHEP_NEXT_SETTLE         1300000       /* us: a new transcoder delivers steadily from then on (make before break) */
 #define WHEP_GATE_MAX            ms2mono(3000) /* the first track waits this long for the other (lag unknown until then) */
 #define WHEP_MAX_EQ_DELAY_TC     ms2mono(4000) /* the same for transcoded sessions: the tracks arrive
@@ -1091,6 +1092,10 @@ typedef struct whep_track {
   int64_t  lag;           /* estimated arrival lag behind the timeline (us) */
   int      lag_valid;
   int64_t  jit;           /* arrival burstiness above the lag (us, decaying peak), smoothed out by pacing */
+  int      pace;          /* arrivals ran ahead of real time by more than WHEP_PACE_MAX: the lag is held, packets leave at their media time */
+  int64_t  lag_ref;       /* the lag 0.5 s ago (reference for the burst detection) */
+  int64_t  lag_ref_t;
+  int64_t  pace_t;        /* time of the last packet which arrived ahead while pacing */
   int      an_valid;      /* RTCP SR anchor set (see whep_anchor()) */
   uint32_t an_off, an_clock;
   int64_t  an_lat;
@@ -1226,6 +1231,9 @@ typedef struct whep_session {
   int64_t              ws_mono0;          /* monotonic time of timeline 0 */
   int64_t              ws_lat;            /* passed through: common presentation latency of both tracks (us) */
   int                  ws_lat_valid;
+  int                  ws_pace_q;         /* packets wait for their media time: whep_thread flushes them */
+  int                  ws_pace_logged;
+  int64_t              ws_pace_peak;      /* deepest queue of the burst in progress (us) */
   int64_t              ws_gate;           /* mono time of the first packet held until the other track has arrived (0: none) */
   uint8_t             *ws_vheader;        /* SPS/PPS from stream start */
   size_t               ws_vheader_len;
@@ -2050,14 +2058,14 @@ whep_send_now(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t tl,
   t->bytes += len;
 }
 
-/* send the packets which are due */
-static void
+/* send the packets which are due; returns the number of tracks with packets still queued */
+static int
 whep_flush(whep_session_t *ws)
 {
   whep_track_t *tt[WHEP_MAX_ATR + 2];
   int64_t now = getmonoclock();
   whep_pend_t *pp;
-  int i, n = 0;
+  int i, n = 0, left = 0;
 
   tt[n++] = &ws->ws_video;
   tt[n++] = &ws->ws_mp2t;
@@ -2072,6 +2080,18 @@ whep_flush(whep_session_t *ws)
                     pp->pp_data, pp->pp_len);
       free(pp);
     }
+  for (i = 0; i < n; i++)
+    if (tt[i]->q_head)
+      left++;
+  if (!left && ws->ws_pace_peak) {
+    if (!ws->ws_pace_logged && ws->ws_pace_peak > 2 * WHEP_PACE_MAX) {
+      ws->ws_pace_logged = 1;
+      tvhinfo(LS_WEBRTC, "whep: session %s: the source delivers in bursts: paced a burst of %"PRId64" ms by its media time",
+              ws->ws_id, ws->ws_pace_peak / 1000);
+    }
+    ws->ws_pace_peak = 0;
+  }
+  return left;
 }
 
 /* queue a packet to be sent at "due" (never before the packets queued already) */
@@ -2138,6 +2158,8 @@ whep_regate(whep_session_t *ws, whep_track_t *g, whep_track_t *o)
  * behind the common timeline is measured (minimum filter) and the faster
  * track is held back by the difference.
  */
+static void whep_drain(whep_session_t *ws);
+
 static void
 whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
           const uint8_t *data, size_t len)
@@ -2173,14 +2195,39 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
   t->last_arrival = now;
 
   sample = now - (ws->ws_mono0 + tl * 100 / 9);
+  if (t->lag_valid && now - t->lag_ref_t >= ms2mono(500)) {
+    t->lag_ref = t->lag;
+    t->lag_ref_t = now;
+  }
+  if (t->pace && !t->q_head && sample >= t->lag - WHEP_PACE_MAX)
+    t->pace = 0;
   if (ws->ws_mbb_feed && t->lag_valid) {
     /* cached packet of the new subscription: it says nothing about the lag */
   } else if (!t->lag_valid) {
     t->lag = sample;
     t->lag_valid = 1;
     t->jit = 0;
+    t->pace = 0;
+    t->lag_ref = sample;
+    t->lag_ref_t = now;
   } else if (sample < t->lag) {
-    t->lag = sample;
+    /*
+     * Arrival ahead of real time by more than the jitter allowance: a burst of
+     * a source which is not paced (an HLS segment at once). The lag stays, the
+     * packets leave at their media time (see below) instead of at line rate.
+     */
+    if (sample < t->lag_ref - WHEP_PACE_MAX && !ws->ws_mbb_feed) {
+      if (!t->pace)
+        t->pace_t = now;
+      t->pace = 1;
+    }
+    if (!t->pace) {
+      t->lag = sample;
+    } else {
+      /* a source which stays ahead (not just in bursts) is caught up with: 6 % */
+      t->lag = MAX(sample, t->lag - (now - t->pace_t) / 16);
+      t->pace_t = now;
+    }
   } else {
     t->lag += (sample - t->lag) / 64;
   }
@@ -2229,6 +2276,28 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
     delay = MIN(MAX(ws->ws_mono0 + tl * 100 / 9 + MAX(t->lag + t->jit, o->lag + o->jit) - now, 0),
                 tc ? WHEP_MAX_EQ_DELAY_TC : WHEP_MAX_EQ_DELAY);
 
+  /* a bursty source: held to the media time, up to WHEP_PACE_DEEP_MAX behind the arrival (the other track on the same clock) */
+  if (t->pace) {
+    int64_t lg = t->lag + t->jit, d;
+
+    if (!ws->ws_noeq && o->tr >= 0 && o->es_index >= 0 && o->lag_valid &&
+        now - o->last_arrival < WHEP_PACE_DEEP_MAX)
+      lg = MAX(lg, o->lag + o->jit);
+    d = ws->ws_mono0 + tl * 100 / 9 + lg - now;
+    if (d > WHEP_PACE_DEEP_MAX) {
+      /* longer than the limit: what is queued goes out, the lag follows the arrival */
+      whep_drain(ws);
+      t->lag = sample;
+      if (o->lag_valid && o->lag > t->lag)
+        o->lag = t->lag;
+      d = 0;
+    }
+    if (d > 2000) {
+      ws->ws_pace_q = 1;
+      ws->ws_pace_peak = MAX(ws->ws_pace_peak, d);
+    }
+    delay = MAX(delay, d);
+  }
   if (ws->ws_hold_until > now)
     delay = MAX(delay, ws->ws_hold_until - now);
   if (delay < 2000 && t->q_head == NULL)
@@ -5741,13 +5810,14 @@ whep_thread(void *aux)
   struct whep_session_queue victims;
   whep_session_t *ws, *next, *work;
   int64_t now;
-  int dead;
+  int dead, paced = 0;
 
   TAILQ_INIT(&victims);
   tvh_mutex_lock(&whep_mutex);
   while (!whep_exit) {
     if (!__atomic_load_n(&whep_kick, __ATOMIC_ACQUIRE))
-      tvh_cond_timedwait(&whep_cond, &whep_mutex, getmonoclock() + ms2mono(500));
+      tvh_cond_timedwait(&whep_cond, &whep_mutex, getmonoclock() + ms2mono(paced ? 5 : 500));
+    paced = 0;
     __atomic_store_n(&whep_kick, 0, __ATOMIC_RELEASE);
     if (whep_exit)
       break;
@@ -5795,6 +5865,10 @@ whep_thread(void *aux)
         tvhinfo(LS_WEBRTC, "whep: session %s: no subscription for more than 10 minutes",
                 ws->ws_id);
         dead = 1;
+      }
+      if (!dead && ws->ws_pace_q) {
+        ws->ws_pace_q = whep_flush(ws) > 0;
+        paced |= ws->ws_pace_q;
       }
       if (!dead)
         whep_bwe_tick(ws, now);
