@@ -159,31 +159,34 @@ static inline void cccam_unset_busy(cccam_t *cccam)
 }
 
 /**
- * Give up on a request the server did not answer within
- * CCCAM_REQUEST_TIMEOUT seconds.  Returns 0 if the busy flag is now
- * clear, 1 if it is still set.  The section of the request about to be
- * sent (keep) stays pending.
+ * The server did not answer the outstanding request within
+ * CCCAM_REQUEST_TIMEOUT seconds.  A late reply carries no sequence
+ * number in the non-extended mode, so it could not be told apart from
+ * the reply to a new request (and an unmatched reply would leave the
+ * receive cipher out of step): reconnect instead.  The busy flag stays
+ * set until the new session starts; the ECMs are sent again then.
  */
-static int
-cccam_busy_timeout(cccam_t *cccam, cc_ecm_section_t *keep)
+static void
+cccam_busy_timeout(cccam_t *cccam)
 {
   cc_service_t *ct;
   cc_ecm_pid_t *ep;
   cc_ecm_section_t *es;
 
-  if (!cccam->cccam_busy)
-    return 0;
-  if (cccam->cccam_busy_since + sec2mono(CCCAM_REQUEST_TIMEOUT) > mclk())
-    return 1;
-  tvhinfo(cccam->cc_subsys, "%s: ECM request timeout, resuming",
-          cccam->cc_name);
+  if (cccam->cc_reconfigure ||
+      cccam->cccam_busy_since + sec2mono(CCCAM_REQUEST_TIMEOUT) > mclk())
+    return;
+  tvhwarn(cccam->cc_subsys, "%s: no reply within %d s, reconnecting",
+          cccam->cc_name, CCCAM_REQUEST_TIMEOUT);
   LIST_FOREACH(ct, &cccam->cc_services, cs_link)
     LIST_FOREACH(ep, &ct->cs_ecm_pids, ep_link)
-      LIST_FOREACH(es, &ep->ep_sections, es_link)
-        if (es != keep)
-          es->es_pending = 0;
-  cccam_unset_busy(cccam);
-  return 0;
+      LIST_FOREACH(es, &ep->ep_sections, es_link) {
+        es->es_pending = 0;
+        es->es_data_len = 0;    /* not a duplicate after the reconnect */
+      }
+  cccam->cc_reconfigure = 1;
+  if (cccam->cc_fd >= 0)
+    shutdown(cccam->cc_fd, SHUT_RDWR);
 }
 
 /**
@@ -768,6 +771,7 @@ cccam_init_session(void *cc)
 
   cccam->cccam_oscam = 0;
   cccam->cccam_extended = 0;
+  cccam->cccam_busy = 0;
   cccam->cccam_sendsleep = 0;
   cccam->cccam_cansid = 0;
 
@@ -816,13 +820,10 @@ cccam_send_ecm(void *cc, cc_service_t *ct, cc_ecm_section_t *es,
   }
 
   if (cccam_set_busy(cccam)) {
-    if (!cccam_busy_timeout(cccam, es))
-      cccam_set_busy(cccam);
-    else {
-      tvhinfo(cccam->cc_subsys, "%s: Ignore ECM request %02X (server is busy)",
-              cccam->cc_name, msg[0]);
-      return -1;
-    }
+    tvhinfo(cccam->cc_subsys, "%s: Ignore ECM request %02X (server is busy)",
+            cccam->cc_name, msg[0]);
+    cccam_busy_timeout(cccam);
+    return -1;
   }
 
   seq = atomic_add(&cccam->cc_seq, 1);
@@ -872,13 +873,10 @@ cccam_send_emm(void *cc, cc_service_t *ct, cc_card_data_t *pcard,
   }
 
   if (cccam_set_busy(cccam)) {
-    if (!cccam_busy_timeout(cccam, NULL))
-      cccam_set_busy(cccam);
-    else {
-      tvhinfo(cccam->cc_subsys, "%s: Ignore EMM request %02X (server is busy)",
-              cccam->cc_name, msg[0]);
-      return;
-    }
+    tvhinfo(cccam->cc_subsys, "%s: Ignore EMM request %02X (server is busy)",
+            cccam->cc_name, msg[0]);
+    cccam_busy_timeout(cccam);
+    return;
   }
 
   seq = atomic_add(&cccam->cc_seq, 1);
