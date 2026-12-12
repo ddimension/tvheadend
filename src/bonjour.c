@@ -22,6 +22,7 @@
 
 #include "tvheadend.h"
 #include "bonjour.h"
+#include "tcp_tls.h"
 
 #include <CoreServices/CoreServices.h>
 
@@ -108,19 +109,22 @@ bonjour_init(void)
     { .key = NULL }
   };
 
-  if (tvheadend_webui_port > 0)
-    bonjour_start_service(&svc_http, "_http._tcp", tvheadend_webui_port,
-                          txt_rec_http);
+  const char *scheme;
+  int web = tls_web_port(&scheme), htsp = tls_htsp_port();
 
-  if (tvheadend_htsp_port > 0)
-    bonjour_start_service(&svc_htsp, "_htsp._tcp", tvheadend_htsp_port, NULL);
+  if (web > 0)
+    bonjour_start_service(&svc_http, strcmp(scheme, "https") ? "_http._tcp" : "_https._tcp",
+                          web, txt_rec_http);
+
+  if (htsp > 0)
+    bonjour_start_service(&svc_htsp, "_htsp._tcp", htsp, NULL);
 }
 
 void
 bonjour_done(void)
 {
-  if (tvheadend_webui_port > 0)
+  if (tls_web_port(NULL) > 0)
     bonjour_stop_service(&svc_http);
-  if (tvheadend_htsp_port > 0)
+  if (tls_htsp_port() > 0)
     bonjour_stop_service(&svc_htsp);
 }
