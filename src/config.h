@@ -62,6 +62,7 @@ typedef struct config {
   char *cors_origin;
   uint32_t cookie_expires;
   int dscp;
+  int webrtc_allow_null_srtp;
   uint32_t descrambler_buffer;
   int caclient_ui;
   int parser_backlog;

@@ -111,6 +111,12 @@ access_ticket_timeout(void *aux)
 const char *
 access_ticket_create(const char *resource, access_t *a)
 {
+  return access_ticket_create2(resource, a, 0);
+}
+
+const char *
+access_ticket_create2(const char *resource, access_t *a, int prefix)
+{
   const int64_t lifetime = sec2mono(MINMAX(config.ticket_expires, 30, 3600));
   uint8_t buf[20];
   char id[41];
@@ -123,7 +129,7 @@ access_ticket_create(const char *resource, access_t *a)
   TAILQ_FOREACH_REVERSE(at, &access_tickets, access_ticket_queue, at_link) {
     if (at->at_timer.mti_expire - lifetime + sec2mono(60) < mclk())
       break;
-    if (strcmp(resource, at->at_resource))
+    if (strcmp(resource, at->at_resource) || at->at_prefix != prefix)
       continue;
     if (!access_compare(at->at_access, a))
       return at->at_id;
@@ -136,6 +142,7 @@ access_ticket_create(const char *resource, access_t *a)
 
   at->at_id = tvh_strdup(id);
   at->at_resource = tvh_strdup(resource);
+  at->at_prefix = prefix;
 
   at->at_access = access_copy(a);
   at->at_timer.mti_expire = mclk() + lifetime;
@@ -186,8 +193,12 @@ access_ticket_verify2(const char *id, const char *resource)
     r = at->at_resource;
   }
 
-  if(strcmp(r, resource))
+  if (at->at_prefix) {
+    if (strncmp(r, resource, strlen(r)))
+      return NULL;
+  } else if (strcmp(r, resource)) {
     return NULL;
+  }
 
   return access_copy(at->at_access);
 }

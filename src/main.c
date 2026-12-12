@@ -42,6 +42,9 @@
 #include "access.h"
 #include "http.h"
 #include "upnp.h"
+#if ENABLE_WEBRTC
+#include "webrtc/webrtc.h"
+#endif
 #include "webui/webui.h"
 #include "epggrab.h"
 #include "spawn.h"
@@ -1347,6 +1350,9 @@ main(int argc, char **argv)
 #if ENABLE_UPNP
   tvhftrace(LS_MAIN, upnp_server_init, opt_bindaddr, &opt_upnp_iface);
 #endif
+#if ENABLE_WEBRTC
+  tvhftrace(LS_MAIN, webrtc_init);
+#endif
   tvhftrace(LS_MAIN, service_mapper_init);
   tvhftrace(LS_MAIN, epggrab_init);
   tvhftrace(LS_MAIN, epg_init);
@@ -1406,6 +1412,9 @@ main(int argc, char **argv)
 #endif
 #if ENABLE_UPNP
   tvhftrace(LS_MAIN, upnp_server_done);
+#endif
+#if ENABLE_WEBRTC
+  tvhftrace(LS_MAIN, webrtc_done);
 #endif
   tvhftrace(LS_MAIN, satip_server_done);
   tvhftrace(LS_MAIN, htsp_done);
