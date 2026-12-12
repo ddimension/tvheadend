@@ -1128,14 +1128,14 @@ rec_vclock(const whep_rec_t *r)
   return r->r_idx_video && !r->r_out_novideo;
 }
 
-/* the output of the profile chain has a video stream */
+/* the output of the profile chain has a video stream (globalheaders did not disable it) */
 static int
 rec_start_has_video(const streaming_start_t *ss)
 {
   int i;
 
   for (i = 0; i < ss->ss_num_components; i++)
-    if (SCT_ISVIDEO(ss->ss_components[i].es_type))
+    if (SCT_ISVIDEO(ss->ss_components[i].es_type) && !ss->ss_components[i].ssc_disabled)
       return 1;
   return 0;
 }
@@ -1560,7 +1560,7 @@ rec_read_chunk(whep_rec_t *r, int fd, int64_t *fpos, uint8_t *buf)
   return 1;
 }
 
-/* waits (up to 15 s) until the control channel is open; no lock held */
+/* waits (up to 15 s) until the session is ready (see whep_rec_ops_t.ready); no lock held */
 static void
 rec_wait_ready(whep_rec_t *r)
 {
@@ -1616,7 +1616,7 @@ rec_reader_thread(void *aux)
     goto out;
   }
   tvh_mutex_unlock(&r->r_mutex);
-  /* the start event goes out on the control channel: wait until it is open */
+  /* the start event goes out on the control channel: wait until it is open (if offered) */
   rec_wait_ready(r);
   i = rec_goto_t(r, fd, start_ms, &fpos, 0, 0);
   (void)i;

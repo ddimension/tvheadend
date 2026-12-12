@@ -36,7 +36,10 @@ typedef struct whep_rec_ops {
    * opaque is NULL after a failed whep_rec_run()
    */
   int (*busy)(void *opaque);
-  /* the control channel is open: nothing is sent before (called without locks) */
+  /*
+   * the control channel is open, or the peer is connected and has none:
+   * nothing is sent before (called without locks)
+   */
   int (*ready)(void *opaque);
 } whep_rec_ops_t;
 

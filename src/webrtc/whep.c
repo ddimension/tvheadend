@@ -1147,6 +1147,7 @@ typedef struct whep_sub {
   int                  su_vcodec;          /* codec of the video this subscription delivers */
   int                  su_bdet;            /* detect B frames when activated */
   int                  su_explicit;        /* the profile is the client's choice */
+  int                  su_atc_ok;          /* the profile takes the audio bitrate (Opus 64 kbit/s) */
   int                  su_bwe_tc, su_bwe_atc, su_bwe_vkbps, su_bwe_qp, su_bwe_h;  /* the ws_bwe_* it was made with */
   descramble_info_t    su_di;              /* last SMT_DESCRAMBLE_INFO of this subscription */
   int                  su_di_set;
@@ -1186,6 +1187,7 @@ typedef struct whep_session {
   access_t            *ws_access;       /* copy of the creator's access */
   int                  ws_pc;
   int                  ws_dc;           /* control DataChannel, -1 if none */
+  int                  ws_dc_offered;   /* the offer has a data m-line (set before the peer runs) */
   int                  ws_in_list;
 
   tvh_mutex_t          ws_mutex;          /* protects everything below */
@@ -1204,6 +1206,7 @@ typedef struct whep_session {
   int                  ws_mpv_pt;
   int                  ws_pick_mpv;       /* whep_pick_profile: the video is passed through as MPV */
   int                  ws_pick_explicit;  /* whep_pick_profile: the profile is the client's choice */
+  int                  ws_pick_atc_ok;    /* whep_pick_profile: the profile has an audio encoder */
   whep_track_t         ws_mp2t;           /* MP2T track (subtitles, teletext), tr -1 if not offered */
   int                  ws_have_mp2t;
   int                  ws_mp2t_pt;
@@ -1328,6 +1331,7 @@ typedef struct whep_session {
   int                  ws_aindex;         /* audio stream chosen by the client in this epoch, -1 none */
   char                 ws_pbuf[64];       /* name of a stream profile (whep_pick_profile) */
   char                *ws_tune_pro;       /* profile of the client's last channel tune, NULL automatic; global_lock */
+  int                  ws_tune_ts;        /* its timeshift: 1 on, -1 off, 0 the session option; global_lock */
 
   /* current subscription (epoch) */
   int                  ws_active;         /* deliver streaming messages */
@@ -3230,14 +3234,18 @@ whep_pick_vcodec(whep_session_t *ws, int src_video)
 }
 
 #if ENABLE_LIBAV
-/* is there an encoder for the video codec of the session? */
+/*
+ * is there an encoder for the video codec of the session? bw: for a switch made by the bandwidth
+ * (adaptive sessions: VAAPI only), else for a conversion the client needs to show the video
+ */
 static int
-whep_encoder_ok(whep_session_t *ws)
+whep_encoder_ok(whep_session_t *ws, int bw)
 {
-  if (ws->ws_bwe_on)    /* adaptive sessions: VAAPI only */
-    return !ws->ws_bwe_novaapi && *whep_vaapi_flag(ws);
-  return ws->ws_vcodec == SCT_HEVC ? (whep_hevc_vaapi_ok || whep_hevc_sw_ok) :
-                                     (whep_vaapi_ok || whep_sw_ok);
+  int vaapi = !ws->ws_bwe_novaapi && *whep_vaapi_flag(ws);
+
+  if (bw && ws->ws_bwe_on)
+    return vaapi;
+  return vaapi || (ws->ws_vcodec == SCT_HEVC ? whep_hevc_sw_ok : whep_sw_ok);
 }
 #endif
 
@@ -3498,12 +3506,13 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
       (!strncmp(ws->ws_profile, "webrtc-vaapi", 12) ||
        !strncmp(ws->ws_profile, "webrtc-hevc-vaapi", 17))) {
     if (ws->ws_bwe_on) {
-      /* the VAAPI encoder could not be opened: no software encoder for adaptive sessions, the video
-       * is passed through and the bandwidth estimate only reported */
+      /* the VAAPI encoder could not be opened: no software encoder for the bandwidth adaptation, the
+       * video is passed through (converted by the software encoder if the client needs that) and the
+       * bandwidth estimate only reported */
       if (!whep_novaapi_warned) {
         whep_novaapi_warned = 1;
         tvhwarn(LS_WEBRTC, "whep: bandwidth adaptation: the VAAPI encoder does not work (no video from "
-                "profile '%s'): no software fallback, the video is passed through", ws->ws_profile);
+                "profile '%s'): its switches pass the video through", ws->ws_profile);
       }
       ws->ws_bwe_novaapi = 1;
     } else {
@@ -3517,7 +3526,7 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
     return;
   }
 #if ENABLE_LIBAV
-  if (vidx < 0 && vsrc && !ws->ws_vtc && !mpv && whep_encoder_ok(ws)) {
+  if (vidx < 0 && vsrc && !ws->ws_vtc && !mpv && whep_encoder_ok(ws, 0)) {
     /* MPEG-2, or the other one of H.264/H.265: no decoder of the client takes that */
     tvhinfo(LS_WEBRTC, "whep: session %s: source video codec %s: switching to video transcoding",
             ws->ws_id, streaming_component_type2txt(vtype));
@@ -4304,8 +4313,9 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
     strlcpy(su->su_fail_txt, sm->sm_type == SMT_EXIT ? "exit" : streaming_code2txt(sm->sm_code),
             sizeof(su->su_fail_txt));
     su->su_failed = 1;
-    if (su != su->su_ws->ws_next)
-        su->su_ws->ws_prep_work = 1;
+    /* a prepared one is released by whep_prep_trim(); the next and the standby one are not listed there */
+    if (su != su->su_ws->ws_next && su != su->su_ws->ws_standby)
+      su->su_ws->ws_prep_work = 1;
     return 1;
   default:
     break;
@@ -4480,7 +4490,7 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
                   int *transcode, int *vtc, int *bdet, const char **mode, const char **vmode)
 {
   const char *name;
-  int offer_has_src, bc, aac = ws->ws_xkind == WA_AAC || ws->ws_xkind == WA_LATM;
+  int offer_has_src, bc, bw = 0, aac = ws->ws_xkind == WA_AAC || ws->ws_xkind == WA_LATM;
   int pv = whep_pick_vcodec(ws, src_video);
 
   ws->ws_pick_vcodec = pv;
@@ -4509,10 +4519,15 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   *vmode = "video passthrough";
   ws->ws_pick_mpv = 0;
   ws->ws_pick_explicit = explicit_pro != NULL;
+  ws->ws_pick_atc_ok = 1;
   if (explicit_pro) {
     /* the named stream profile decides about the video: transcoded when it has a video codec other than copy */
     profile_t *xp = whep_profile_lookup(explicit_pro);
     const char *vc = xp ? idnode_get_str(&xp->pro_id, "pro_vcodec") : NULL;
+    const char *ac = xp ? idnode_get_str(&xp->pro_id, "pro_acodec") : NULL;
+
+    /* the audio follows the bandwidth (Opus 64 kbit/s) only with an audio encoder of its own */
+    ws->ws_pick_atc_ok = ac && ac[0] && strcasecmp(ac, "copy");
 
     if (vc && vc[0] && strcasecmp(vc, "copy")) {
       *vtc = 1;
@@ -4532,6 +4547,9 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
 #if ENABLE_LIBAV
     *vtc = 1;
     *vmode = "video transcode (bandwidth estimate)";
+    /* only for the bandwidth: the client could take the source video as it is */
+    bw = !switch_tc && (src_video == SCT_NONE || src_video == pv) &&
+         (ws->ws_bframes_ok || whep_bcache_get(chuuid) != 1);
 #endif
   } else if (ws->ws_have_video_pt && src_video != SCT_NONE && src_video != pv &&
              SCT_ISVIDEO(src_video)) {
@@ -4583,7 +4601,7 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
     if (*whep_vaapi_flag_c(pv) && !ws->ws_bwe_novaapi)
       name = hevc ? (*transcode ? WHEP_HEVC_VAAPI_NAME : WHEP_HEVC_VAAPI_ACOPY) :
                     (*transcode ? WHEP_VAAPI_PROFILE_NAME : WHEP_VAAPI_ACOPY_NAME);
-    else if (!ws->ws_bwe_on && (hevc ? whep_hevc_sw_ok : whep_sw_ok))
+    else if (!(bw && ws->ws_bwe_on) && (hevc ? whep_hevc_sw_ok : whep_sw_ok))   /* adaptive: VAAPI only */
       name = hevc ? (*transcode ? WHEP_HEVC_SW_NAME : WHEP_HEVC_SW_ACOPY) :
                     (*transcode ? WHEP_SW_PROFILE_NAME : WHEP_SW_ACOPY_NAME);
     else {
@@ -4982,6 +5000,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec;  /* a transcoder delivers the codec of the session */
   su->su_bdet = bdet;
   su->su_explicit = ws->ws_pick_explicit;
+  su->su_atc_ok = ws->ws_pick_atc_ok;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
 
   profile_chain_init(&su->su_prch, pro, ch, 1);
@@ -5145,7 +5164,7 @@ whep_rec_ev_busy(void *opaque)
   return de != NULL && de->de_sched_state == DVR_RECORDING;
 }
 
-/* no lock: the control channel of the session is open */
+/* no lock: the control channel of the session is open (connected, if the offer has none) */
 static int
 whep_rec_ev_ready(void *opaque)
 {
@@ -5154,7 +5173,8 @@ whep_rec_ev_ready(void *opaque)
   int r;
 
   tvh_mutex_lock(&ws->ws_mutex);
-  r = ws->ws_closing || (ws->ws_connected && ws->ws_dc >= 0 && rtcIsOpen(ws->ws_dc));
+  r = ws->ws_closing ||
+      (ws->ws_connected && (ws->ws_dc >= 0 ? rtcIsOpen(ws->ws_dc) : !ws->ws_dc_offered));
   tvh_mutex_unlock(&ws->ws_mutex);
   return r;
 }
@@ -5252,6 +5272,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec;
   su->su_bdet = bdet;
   su->su_explicit = ws->ws_pick_explicit;
+  su->su_atc_ok = ws->ws_pick_atc_ok;
   su->su_rec = rec;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
   {
@@ -5753,7 +5774,7 @@ whep_bwe_event(whep_session_t *ws, int64_t est, int64_t now)
   }
   htsmsg_add_str(m, "source", b->have_twcc ? "twcc" : "remb");
   htsmsg_add_str(m, "video_mode", ws->ws_vtc ? (ws->ws_bwe_tc ? "transcode-bandwidth" : "transcode") : "passthrough");
-  htsmsg_add_bool(m, "audio_opus64", ws->ws_bwe_atc);
+  htsmsg_add_bool(m, "audio_opus64", ws->ws_bwe_atc && ws->ws_cur && ws->ws_cur->su_atc_ok);
   whep_dc_send_msg(ws, m);
 }
 
@@ -5828,8 +5849,8 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
       whep_ts_away(ws))             /* a replacement would drop the timeshift position */
     return;
 
-  /* audio */
-  if (ws->ws_xkind == WA_OPUS && ws->ws_have_audio_pt) {
+  /* audio; a profile chosen by the client without an audio encoder keeps its audio */
+  if (ws->ws_xkind == WA_OPUS && ws->ws_have_audio_pt && ws->ws_cur->su_atc_ok) {
     if (!ws->ws_bwe_atc) {
       if (est >= 300000)
         ws->ws_bwe_alow = 0;
@@ -5860,7 +5881,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
 #if ENABLE_LIBAV
   /* video: passthrough <-> transcoding; a profile chosen by the client decides that itself */
   if (mode == 2 && !ws->ws_cur->su_explicit && ws->ws_have_video_pt && vref > 0 && ws->ws_vcodec == SCT_H264 &&
-      whep_encoder_ok(ws) && ws->ws_video.es_index >= 0) {
+      whep_encoder_ok(ws, 1) && ws->ws_video.es_index >= 0) {
     if (!ws->ws_vtc && !ws->ws_bwe_tc) {
       if (est >= vref * 11 / 10)
         ws->ws_bwe_low = 0;
@@ -7206,14 +7227,15 @@ whep_ts_period(void)
 #endif
 }
 
-/* global_lock held: the profile of the client's channel tune (NULL automatic), kept for a retune */
+/* global_lock held: the profile (NULL automatic) and timeshift of the client's channel tune, kept for a retune */
 static void
-whep_tune_pro_set(whep_session_t *ws, const char *pro)
+whep_tune_set(whep_session_t *ws, const char *pro, int want_ts)
 {
   char *p = pro ? tvh_strdup(pro) : NULL;
 
   free(ws->ws_tune_pro);
   ws->ws_tune_pro = p;
+  ws->ws_tune_ts = want_ts;
 }
 
 /*
@@ -7337,7 +7359,7 @@ whep_ctl_tune(whep_session_t *ws, htsmsg_t *m, int64_t id, int has_id)
       else
         rc = whep_do_tune(ws, ch, explicit_pro, 0, 0, want_ts, &prepared, &error);
       if (rc == 0)
-        whep_tune_pro_set(ws, explicit_pro);
+        whep_tune_set(ws, explicit_pro, want_ts);
       if (rc == -1) {
         err = "profile not allowed";
         had_sub = 0;            /* checked first: the current channel plays on */
@@ -7806,7 +7828,7 @@ whep_switch_hard(whep_session_t *ws, int sw)
   ws->ws_force_new = 1;
   tvh_mutex_unlock(&ws->ws_mutex);
   ch = ws->ws_cur ? channel_find_by_uuid(ws->ws_chuuid) : NULL;
-  if (!ch || whep_do_tune(ws, ch, whep_replace_pro(ws, sw), sw, 0, 0, &prepared, &error)) {
+  if (!ch || whep_do_tune(ws, ch, whep_replace_pro(ws, sw), sw, 0, ws->ws_tune_ts, &prepared, &error)) {
     if (ch) {
       tvh_mutex_lock(&ws->ws_mutex);
       whep_dc_event_stop(ws, "error", "unable to switch to video transcoding");
@@ -7845,7 +7867,8 @@ whep_next_start(whep_session_t *ws, int sw)
           src_audio == SCT_NONE ? "unknown" : streaming_component_type2txt(src_audio),
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
-  ts_period = ws->ws_ts_on ? whep_ts_period() : 0;
+  /* the timeshift of the client's tune, else the session option (as whep_do_tune()) */
+  ts_period = (ws->ws_tune_ts ? ws->ws_tune_ts > 0 : ws->ws_ts_on) ? whep_ts_period() : 0;
   if (whep_sub_create(ws, ch, pname, src_audio, transcode, vtc, bdet, 0, ts_period, &su, &error))
     return -1;
   tvh_mutex_lock(&ws->ws_mutex);
@@ -8006,7 +8029,7 @@ whep_ctl_run(whep_session_t *ws)
     tvh_mutex_lock(&global_lock);
     ch = channel_find_by_uuid(ws->ws_chuuid);
     if (ch)       /* the profile the client asked for stays */
-      whep_do_tune(ws, ch, ws->ws_tune_pro, 0, 0, 0, &prepared, &error);
+      whep_do_tune(ws, ch, ws->ws_tune_pro, 0, 0, ws->ws_tune_ts, &prepared, &error);
     tvh_mutex_unlock(&global_lock);
   }
 }
@@ -8019,7 +8042,7 @@ whep_ctl_run(whep_session_t *ws)
 /* sessions being set up count against the limits (whep_mutex) */
 typedef struct whep_resv {
   TAILQ_ENTRY(whep_resv) wr_link;
-  char                   wr_user[64];
+  char                  *wr_user;       /* the full name, as ws_username */
 } whep_resv_t;
 
 static TAILQ_HEAD(, whep_resv) whep_resvs = TAILQ_HEAD_INITIALIZER(whep_resvs);
@@ -8049,7 +8072,7 @@ whep_resv_get(const char *user)
     return NULL;
   }
   r = tvh_calloc(1, sizeof(*r));
-  strlcpy(r->wr_user, user, sizeof(r->wr_user));
+  r->wr_user = tvh_strdup(user);
   TAILQ_INSERT_TAIL(&whep_resvs, r, wr_link);
   tvh_mutex_unlock(&whep_mutex);
   return r;
@@ -8060,6 +8083,7 @@ static void
 whep_resv_release_locked(whep_resv_t *r)
 {
   TAILQ_REMOVE(&whep_resvs, r, wr_link);
+  free(r->wr_user);
   free(r);
 }
 
@@ -8243,6 +8267,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   rtcSetStateChangeCallback(ws->ws_pc, whep_cb_state);
   rtcSetGatheringStateChangeCallback(ws->ws_pc, whep_cb_gathering);
   rtcSetDataChannelCallback(ws->ws_pc, whep_cb_datachannel);
+  ws->ws_dc_offered = strstr(hc->hc_post_data, "m=application") != NULL;
 
   if (video.found) {
     ws->ws_have_video_pt = 1;
@@ -8323,7 +8348,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
       /* standby: the media is cached until the connection is up */
       r = whep_do_tune(ws, ch, explicit_pro, 0, ws->ws_standby_ok, 0, &prepared, &error);
       if (r == 0)
-        whep_tune_pro_set(ws, explicit_pro);
+        whep_tune_set(ws, explicit_pro, 0);
       if (r == -1)
         rc = HTTP_STATUS_FORBIDDEN;
       else if (r == -3)
@@ -8338,8 +8363,9 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   /* wait for the candidates, there is no trickle ICE */
   gathered = whep_wait_gathering(ws);
   if (!gathered)
-    tvhwarn(LS_WEBRTC, "whep: ICE gathering not complete after %d ms, answering anyway",
-            WHEP_GATHER_TIMEOUT_MS);
+    /* the host and STUN candidates found so far usually do, a slow TURN server must not fail it */
+    tvhwarn(LS_WEBRTC, "whep: session %s: ICE gathering not complete after %d ms, "
+            "answering with the candidates found", ws->ws_id, WHEP_GATHER_TIMEOUT_MS);
   sdp = whep_local_description(ws->ws_pc);
   if (sdp == NULL) {
     tvherror(LS_WEBRTC, "whep: unable to get the local description");
