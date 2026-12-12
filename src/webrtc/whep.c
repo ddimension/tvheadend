@@ -7458,7 +7458,7 @@ int
 whep_http_options(http_connection_t *hc)
 {
   whep_ice_server_t srv[WHEP_ICE_MAX];
-  const char *u = hc->hc_url ?: "";
+  const char *u = hc->hc_url ?: "", *q;
   size_t wl = tvheadend_webroot ? strlen(tvheadend_webroot) : 0;
   char *link = NULL;
   int n, mask = ACCESS_STREAMING;
@@ -7467,6 +7467,9 @@ whep_http_options(http_connection_t *hc)
     u += wl;
   if (strncmp(u, "/whep/recording", 15) == 0 && (u[15] == '\0' || u[15] == '/' || u[15] == '?'))
     mask = ACCESS_OR | ACCESS_HTSP_RECORDER | ACCESS_RECORDER;
+  /* OPTIONS is not routed: take the query arguments (?auth=) from the URL */
+  if ((q = strchr(u, '?')) != NULL && http_args_empty(&hc->hc_req_args))
+    http_parse_args(&hc->hc_req_args, tvh_strdupa(q + 1));
   if (!http_access_verify(hc, mask)) {
     n = whep_ice_current("whep", srv, WHEP_ICE_MAX);
     link = n > 0 ? whep_ice_link(srv, n) : NULL;

@@ -470,7 +470,8 @@ whip_http_options(http_connection_t *hc)
   char *link = NULL;
   int n;
 
-  if (whip_running && !http_access_verify(hc, ACCESS_WHIP_PUBLISH)) {
+  if (whip_running && !http_access_verify(hc, ACCESS_WHIP_PUBLISH) &&
+      hc->hc_auth_type != HC_AUTH_ADDR) {
     n = whep_ice_current("whip", srv, WHEP_ICE_MAX);
     link = n > 0 ? whep_ice_link(srv, n) : NULL;
   }
@@ -816,6 +817,9 @@ whip_request(http_connection_t *hc, const char *remain, void *opaque)
 {
   int rc;
 
+  /* publishing needs a login or a token: address-only access is not enough */
+  if (hc->hc_auth_type == HC_AUTH_ADDR)
+    return HTTP_STATUS_UNAUTHORIZED;
   tvh_mutex_lock(&whip_mutex);
   if (whip_exit) {
     tvh_mutex_unlock(&whip_mutex);
