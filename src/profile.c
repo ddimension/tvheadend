@@ -829,6 +829,8 @@ profile_sharer_input(void *opaque, streaming_message_t *sm)
       run = prch;
       continue;
     } else if (sm->sm_type == SMT_STOP) {
+      if (prch->prch_stop)    /* it had its stop already (the flush of the last chain) */
+        continue;
       run = prch;
       continue;
     }
