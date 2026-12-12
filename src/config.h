@@ -72,6 +72,7 @@ typedef struct config {
   uint32_t webrtc_max_sessions;           /* WHEP, all users; 0 = unlimited */
   uint32_t webrtc_max_sessions_per_user;  /* WHEP; 0 = unlimited */
   uint32_t webrtc_whip_max_publishers;    /* WHIP; 0 = unlimited */
+  uint32_t webrtc_pacing_kbps;            /* WHEP send pacing; 0 = off */
   int webrtc_realtime_start;              /* WHEP: no faster than real time after a start */
   uint32_t descrambler_buffer;
   int caclient_ui;
