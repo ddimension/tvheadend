@@ -5546,12 +5546,12 @@ whep_profile_out(profile_t *pro, const char *codec)
   return SCT_UNKNOWN;
 }
 
-/* a transcode profile without an audio codec ("Disabled") drops the audio */
+/* a transcode profile without a codec ("Disabled": "pro_acodec", "pro_vcodec") drops that stream */
 static int
-whep_profile_no_audio(profile_t *pro)
+whep_profile_drops(profile_t *pro, const char *codec)
 {
   return !strcmp(pro->pro_id.in_class->ic_class, "profile-transcode") &&
-         tvh_str_default(idnode_get_str(&pro->pro_id, "pro_acodec"), NULL) == NULL;
+         tvh_str_default(idnode_get_str(&pro->pro_id, codec), NULL) == NULL;
 }
 
 /*
@@ -5579,7 +5579,7 @@ whep_profile_audio_reaches(whep_session_t *ws, profile_t *pro, uint32_t src_audi
  * access rights replace by one that passes through a video the client cannot decode is refused
  * (a conversion for the bandwidth only may pass the video through; a recording without video is
  * not checked), as is one that converts the video to a codec the session did not negotiate,
- * one without audio for a source with audio,
+ * one that drops the video for an offer without audio, one without audio for a source with audio,
  * or one through which none of the source audio codecs (src_audios: SCT_MASK() bits of the
  * scanned services or of the recording, 0: not known) reaches a codec of the offer. Which of
  * them such a fallback delivers depends on the service the scheduler runs, the track limit of
@@ -5602,6 +5602,11 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
   if (pro == NULL || pro == want || ws->ws_pick_explicit)
     return pro;
   if (!ws->ws_pick_novideo && (vtc || ws->ws_have_video_pt || ws->ws_pick_mpv)) {
+    /* without audio in the offer the video is all the client gets */
+    if (!ws->ws_have_audio_pt && whep_profile_drops(pro, "pro_vcodec")) {
+      whep_profile_refused(ws, profile_get_name(pro), pname, "video");
+      return NULL;
+    }
     /* also when the profile asked for passes the video through: the fallback may convert it */
     conv = whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video);
     out = conv ? whep_profile_out(pro, "pro_vcodec") : SCT_NONE;
@@ -5614,7 +5619,7 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
     }
   }
   if (src_audio != SCT_NONE && ws->ws_have_audio_pt &&
-      (whep_profile_no_audio(pro) ||
+      (whep_profile_drops(pro, "pro_acodec") ||
        (src_audios && !whep_profile_audio_reaches(ws, pro, src_audios | SCT_MASK(src_audio))))) {
     whep_profile_refused(ws, profile_get_name(pro), pname, "audio");
     return NULL;

@@ -177,6 +177,7 @@ struct whep_rec {
   int                   r_trick;      /* keyframe stepping */
   int                   r_have_key;   /* the segment has its first keyframe */
   int                   r_played;     /* the segment released a picture (the sound if it runs the clock) */
+  int                   r_ever_played; /* a segment of this run released one */
   int                   r_out_novideo; /* the profile drops the video: the sound runs the clock */
   int64_t               r_key_dts;
   int64_t               r_kd0;        /* dts of the first keyframe of the segment */
@@ -1855,7 +1856,7 @@ rec_release(whep_rec_t *r, int64_t now)
       int64_t t = (n->pkt_pts != PTS_UNSET ? n->pkt_pts : n->pkt_dts) / 90;
       tvh_mutex_lock(&r->r_mutex);
       r->r_pos_ms = t;
-      r->r_played = 1;
+      r->r_played = r->r_ever_played = 1;
       tvh_mutex_unlock(&r->r_mutex);
     }
     rec_deliver_msg(r, sm);
@@ -2493,8 +2494,9 @@ trick_wait:
         (drain_until == 0 || r->r_drained || now >= drain_until)) {
       int64_t pos = r->r_pos_ms;
 
-      if (!r->r_sent_start || !r->r_played) {
-        /* the profile chain kept all of the segment (a stream it waits for never came): nothing was played */
+      if (!r->r_sent_start || !r->r_ever_played) {
+        /* the profile chain kept all of it (a stream it waits for never came): nothing was played;
+           after a seek or fast forward to the end, the end (another seek can still go back) */
         tvhwarn(LS_WEBRTC, "whep: recording %s: nothing playable came out of the profile", r->r_uuid);
         read_err = 1;
         break;
@@ -2547,7 +2549,7 @@ whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *chain,
   r->r_seeking = 0;
   r->r_speed = 100;             /* r_cmd_speed: a command queued before (whep_rec_stop() clears it) */
   r->r_trick = 0;
-  r->r_sent_start = 0;
+  r->r_sent_start = r->r_ever_played = 0;
   r->r_run = r->r_rd_run = 1;
   /* only the threads which exist are recorded; the caller still owns r on failure */
   if (!r->r_scan_started) {
