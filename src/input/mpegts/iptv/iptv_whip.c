@@ -163,6 +163,8 @@ iptv_whip_audio_init(iptv_whip_priv_t *w, const whip_stream_info_t *info)
 
   if (dec) {
     w->adec = avcodec_alloc_context3(dec);
+    if (w->adec == NULL)
+      goto fail;
     w->adec->sample_rate = info->arate;
     av_channel_layout_copy(&w->adec->ch_layout, &layout);
     if ((ret = avcodec_open2(w->adec, dec, NULL)) < 0) {
@@ -171,6 +173,8 @@ iptv_whip_audio_init(iptv_whip_priv_t *w, const whip_stream_info_t *info)
     }
   }
   w->aenc = avcodec_alloc_context3(enc);
+  if (w->aenc == NULL)
+    goto fail;
   w->aenc->sample_fmt = AV_SAMPLE_FMT_FLTP;
   w->aenc->sample_rate = info->arate;
   av_channel_layout_copy(&w->aenc->ch_layout, &layout);
@@ -225,14 +229,21 @@ iptv_whip_start(void *opaque, const whip_stream_info_t *info)
   if (w->octx == NULL)
     return -1;
   w->iobuf = av_malloc(WHIP_IO_SIZE);
+  if (w->iobuf == NULL)
+    goto fail;
   w->octx->pb = avio_alloc_context(w->iobuf, WHIP_IO_SIZE, AVIO_FLAG_WRITE, w, NULL,
                                    iptv_whip_write, NULL);
-  if (w->octx->pb == NULL)
+  if (w->octx->pb == NULL) {
+    av_freep(&w->iobuf);       /* not owned by an AVIOContext (which would free it) */
     goto fail;
+  }
+  w->iobuf = NULL;             /* from here on owned by octx->pb */
   w->octx->flags |= AVFMT_FLAG_FLUSH_PACKETS;
   w->octx->max_delay = 100000;                 /* PCR lead of the transport stream (us) */
   w->octx->max_interleave_delta = 500000;      /* publisher audio/video skew we sort out (us) */
   w->pkt = av_packet_alloc();
+  if (w->pkt == NULL)
+    goto fail;
 
   if (info->vcodec) {
     w->vst = avformat_new_stream(w->octx, NULL);
@@ -440,6 +451,7 @@ iptv_whip_start_handler
   iptv_whip_priv_t *w;
   const char *n = raw;
   size_t l;
+  int r;
 
   if (strncmp(n, "whip://", 7) == 0)
     n += 7;
@@ -455,8 +467,13 @@ iptv_whip_start_handler
   tvh_mutex_init(&w->lock, NULL);
   sbuf_init(&w->sbuf);
   tvh_pipe(O_NONBLOCK, &w->pipe);
-  if (whip_sink_attach(w->name, &iptv_whip_ops, w)) {
-    tvherror(LS_IPTV, "%s - whip: [%s] is already used by another mux", im->mm_nicename, w->name);
+  r = whip_sink_attach(w->name, &iptv_whip_ops, w);
+  if (r) {
+    if (r == WHIP_ATTACH_BADNAME)
+      tvherror(LS_IPTV, "%s - whip: [%s] is not a valid name (letters, digits, '.', '_', '-', at most 63)",
+               im->mm_nicename, w->name);
+    else
+      tvherror(LS_IPTV, "%s - whip: [%s] is already used by another mux", im->mm_nicename, w->name);
     close(w->pipe.rd);
     close(w->pipe.wr);
     if (w->dump >= 0)

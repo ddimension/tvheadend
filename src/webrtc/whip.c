@@ -48,7 +48,8 @@
 #define WHIP_DISCONNECT_TO    sec2mono(10)
 #define WHIP_STALE_TO         sec2mono(15)    /* connected, but no media */
 #define WHIP_REPLACE_TO       sec2mono(5)     /* connected, no media: a new POST replaces it */
-#define WHIP_MAX_LINES        4000
+#define WHIP_PATCH_MAX        65536           /* largest PATCH body (trickle ICE fragments) */
+#define WHIP_RETRY_AFTER      5
 
 typedef struct whip_ts {
   int       init;
@@ -69,6 +70,7 @@ typedef struct whip_entry {
   int                     we_started;
   int                     we_got_key;
   int64_t                 we_pli;
+  int                     we_refs;     /* sessions + consumer; the entry is freed at 0 (whip_mutex) */
 } whip_entry_t;
 
 struct whip_session {
@@ -85,6 +87,7 @@ struct whip_session {
   tvh_cond_t       ws_cond;
   rtcState         ws_state;
   int              ws_gathered, ws_connected, ws_closing;
+  int              ws_negotiating;   /* POST in progress, the watchdog leaves it alone (whip_mutex) */
   int64_t          ws_disconnected;
   int64_t          ws_last_media;
   uint64_t         ws_vframes, ws_aframes, ws_vbytes, ws_abytes;
@@ -131,212 +134,26 @@ whip_entry_find(const char *name, int create)
   return e;
 }
 
-/* SDP ------------------------------------------------------------------ */
-
-typedef struct {
-  const char *p;
-  size_t      n;
-} whip_line_t;
-
-static int
-whip_line_is(const whip_line_t *l, const char *prefix)
+/* frees an entry nobody refers to (whip_mutex held) */
+static void
+whip_entry_gc(whip_entry_t *e)
 {
-  size_t pl = strlen(prefix);
-  return l->n >= pl && strncmp(l->p, prefix, pl) == 0;
+  if (e->we_refs > 0 || e->we_ops || e->we_session)
+    return;
+  TAILQ_REMOVE(&whip_entries, e, we_link);
+  tvh_mutex_destroy(&e->we_mutex);
+  free(e);
 }
 
-/* the payload type number following the prefix (a=rtpmap: ...), -1 none */
-static int
-whip_line_pt(const whip_line_t *l, size_t off)
+static unsigned
+whip_session_count(void)
 {
-  size_t i = off;
-  int v = 0, any = 0;
+  whip_session_t *ws;
+  unsigned n = 0;
 
-  while (i < l->n && l->p[i] >= '0' && l->p[i] <= '9') {
-    v = v * 10 + (l->p[i] - '0');
-    i++;
-    any = 1;
-  }
-  return any ? v : -1;
-}
-
-static int
-whip_codec_match(const whip_line_t *l, const char *name)
-{
-  /* a=rtpmap:<pt> <name>/<rate> */
-  size_t i = 9, nl = strlen(name);
-
-  while (i < l->n && l->p[i] != ' ')
-    i++;
-  i++;
-  return i + nl < l->n && strncasecmp(l->p + i, name, nl) == 0 && l->p[i + nl] == '/';
-}
-
-/*
- * Reduces every audio/video section to one payload type. Returns the new SDP
- * (malloc'd) or NULL with the reason in err.
- */
-static char *
-whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t mid0size,
-                char *err, size_t errsize)
-{
-  whip_line_t *ln;
-  int nl = 0, i, j, sec = -1, nsec = 0;
-  struct { int first, last, kind, pt; } secs[16];
-  const char *p = offer, *e;
-  char *out = NULL;
-  size_t olen = 0;
-  int drop_ssrc_group;
-
-  ln = malloc(sizeof(*ln) * WHIP_MAX_LINES);
-  if (ln == NULL)
-    return NULL;
-  while (*p && nl < WHIP_MAX_LINES) {
-    e = strchr(p, '\n');
-    if (e == NULL)
-      e = p + strlen(p);
-    ln[nl].p = p;
-    ln[nl].n = e - p;
-    if (ln[nl].n && p[ln[nl].n - 1] == '\r')
-      ln[nl].n--;
-    if (ln[nl].n)
-      nl++;
-    p = *e ? e + 1 : e;
-  }
-  memset(info, 0, sizeof(*info));
-  mid0[0] = '\0';
-  secs[0].first = -1;
-
-  for (i = 0; i < nl; i++) {
-    if (whip_line_is(&ln[i], "m=")) {
-      if (nsec >= 16) {
-        snprintf(err, errsize, "too many media sections");
-        goto fail;
-      }
-      sec = nsec++;
-      secs[sec].first = i;
-      secs[sec].kind = whip_line_is(&ln[i], "m=video ") ? 1 :
-                       whip_line_is(&ln[i], "m=audio ") ? 2 : 0;
-      secs[sec].pt = -1;
-    }
-    if (sec >= 0)
-      secs[sec].last = i;
-  }
-
-  /* the choice per section */
-  for (j = 0; j < nsec; j++) {
-    int best = -1, bestscore = 0;
-
-    if (secs[j].kind == 0)
-      continue;
-    for (i = secs[j].first + 1; i <= secs[j].last; i++) {
-      int pt, score = 0, codec = 0;
-
-      if (!whip_line_is(&ln[i], "a=rtpmap:"))
-        continue;
-      pt = whip_line_pt(&ln[i], 9);
-      if (pt < 0)
-        continue;
-      if (secs[j].kind == 1) {
-        if (whip_codec_match(&ln[i], "H264")) {
-          codec = WHIP_V_H264; score = 10;
-          for (int k = secs[j].first + 1; k <= secs[j].last; k++)
-            if (whip_line_is(&ln[k], "a=fmtp:") && whip_line_pt(&ln[k], 7) == pt) {
-              char s[512];
-              size_t sl = MIN(ln[k].n, sizeof(s) - 1);
-
-              memcpy(s, ln[k].p, sl);
-              s[sl] = '\0';
-              if (strstr(s, "packetization-mode=1"))
-                score += 5;
-            }
-        } else if (whip_codec_match(&ln[i], "H265")) {
-          codec = WHIP_V_H265; score = 4;
-        }
-      } else {
-        if (whip_codec_match(&ln[i], "opus")) {
-          codec = WHIP_A_OPUS; score = 10;
-        } else if (whip_codec_match(&ln[i], "PCMU")) {
-          codec = WHIP_A_PCMU; score = 5;
-        } else if (whip_codec_match(&ln[i], "PCMA")) {
-          codec = WHIP_A_PCMA; score = 4;
-        }
-      }
-      if (codec && score > bestscore) {
-        bestscore = score;
-        best = pt;
-        if (secs[j].kind == 1) info->vcodec = codec; else info->acodec = codec;
-      }
-    }
-    if (best < 0) {
-      snprintf(err, errsize, "no supported %s codec (H.264/H.265 and Opus/PCMU/PCMA are)",
-               secs[j].kind == 1 ? "video" : "audio");
-      goto fail;
-    }
-    secs[j].pt = best;
-  }
-  if (info->vcodec == WHIP_V_NONE && info->acodec == WHIP_A_NONE) {
-    snprintf(err, errsize, "no audio or video in the offer");
-    goto fail;
-  }
-  info->arate = info->acodec == WHIP_A_OPUS ? 48000 : 8000;
-  info->achannels = info->acodec == WHIP_A_OPUS ? 2 : 1;
-
-  /* output */
-  out = malloc(strlen(offer) + 64);
-  if (out == NULL)
-    goto fail;
-  sec = -1;
-  for (i = 0; i < nl; i++) {
-    int skip = 0;
-
-    if (whip_line_is(&ln[i], "m="))
-      sec++;
-    if (sec >= 0 && secs[sec].kind && secs[sec].pt >= 0) {
-      if (whip_line_is(&ln[i], "m=")) {
-        /* m=<media> <port> <proto> <pt> ...: keep the first three fields */
-        size_t k = 0;
-        int sp = 0;
-
-        while (k < ln[i].n && sp < 3) {
-          if (ln[i].p[k] == ' ')
-            sp++;
-          k++;
-        }
-        memcpy(out + olen, ln[i].p, k);
-        olen += k;
-        olen += sprintf(out + olen, "%d\r\n", secs[sec].pt);
-        continue;
-      }
-      if (whip_line_is(&ln[i], "a=rtpmap:") || whip_line_is(&ln[i], "a=fmtp:") ||
-          whip_line_is(&ln[i], "a=rtcp-fb:")) {
-        size_t off = whip_line_is(&ln[i], "a=rtpmap:") ? 9 : whip_line_is(&ln[i], "a=fmtp:") ? 7 : 10;
-        int pt = whip_line_pt(&ln[i], off);
-
-        if (pt >= 0 && pt != secs[sec].pt)
-          skip = 1;
-      }
-    }
-    drop_ssrc_group = whip_line_is(&ln[i], "a=ssrc-group:");
-    if (sec >= 0 && mid0[0] == '\0' && whip_line_is(&ln[i], "a=mid:") && ln[i].n - 6 < mid0size) {
-      memcpy(mid0, ln[i].p + 6, ln[i].n - 6);
-      mid0[ln[i].n - 6] = '\0';
-    }
-    if (skip || drop_ssrc_group)
-      continue;
-    memcpy(out + olen, ln[i].p, ln[i].n);
-    olen += ln[i].n;
-    out[olen++] = '\r';
-    out[olen++] = '\n';
-  }
-  out[olen] = '\0';
-  free(ln);
-  return out;
-
-fail:
-  free(out);
-  free(ln);
-  return NULL;
+  TAILQ_FOREACH(ws, &whip_sessions, ws_link)
+    n++;
+  return n;
 }
 
 /* timestamps ----------------------------------------------------------- */
@@ -534,7 +351,13 @@ whip_session_unpublish(whip_session_t *ws)
 static void
 whip_session_destroy(whip_session_t *ws)
 {
-  whip_session_unpublish(ws);
+  whip_entry_t *e = ws->ws_entry;
+  char name[WHIP_NAME_MAX] = "";
+
+  if (e)
+    strlcpy(name, e->we_name, sizeof(name));
+  if (e)
+    whip_session_unpublish(ws);
   if (ws->ws_vtr > 0)
     rtcDeleteTrack(ws->ws_vtr);
   if (ws->ws_atr > 0)
@@ -542,12 +365,18 @@ whip_session_destroy(whip_session_t *ws)
   if (ws->ws_pc > 0)
     rtcDeletePeerConnection(ws->ws_pc);
   tvhinfo(LS_WEBRTC, "whip: session %s '%s' ended: video %"PRIu64" frames/%"PRIu64" bytes, "
-          "audio %"PRIu64" frames/%"PRIu64" bytes", ws->ws_id, ws->ws_entry->we_name,
+          "audio %"PRIu64" frames/%"PRIu64" bytes", ws->ws_id, name,
           ws->ws_vframes, ws->ws_vbytes, ws->ws_aframes, ws->ws_abytes);
   tvh_mutex_destroy(&ws->ws_mutex);
   tvh_cond_destroy(&ws->ws_cond);
   free(ws->ws_user);
   free(ws);
+  if (e) {                  /* the name is free again when nobody uses it */
+    tvh_mutex_lock(&whip_mutex);
+    e->we_refs--;
+    whip_entry_gc(e);
+    tvh_mutex_unlock(&whip_mutex);
+  }
 }
 
 static void *
@@ -566,6 +395,8 @@ whip_thread(void *aux)
     now = getmonoclock();
     for (ws = TAILQ_FIRST(&whip_sessions); ws; ws = next) {
       next = TAILQ_NEXT(ws, ws_link);
+      if (ws->ws_negotiating)
+        continue;
       tvh_mutex_lock(&ws->ws_mutex);
       dead = ws->ws_closing;
       if (!dead && ws->ws_disconnected && now - ws->ws_disconnected > WHIP_DISCONNECT_TO) {
@@ -607,6 +438,12 @@ whip_reply(http_connection_t *hc, int rc, const char *content, const char *locat
   http_arg_list_t args;
 
   TAILQ_INIT(&args);
+  if (rc == HTTP_STATUS_SERVICE) {
+    char ra[16];
+
+    snprintf(ra, sizeof(ra), "%d", WHIP_RETRY_AFTER);
+    http_arg_set(&args, "Retry-After", ra);
+  }
   if (link && link[0])
     http_arg_set(&args, "Link", link);
   if (config.cors_origin && config.cors_origin[0])
@@ -643,6 +480,15 @@ whip_user(http_connection_t *hc)
   return u ?: "";
 }
 
+static void
+whip_session_free_raw(whip_session_t *ws)
+{
+  tvh_mutex_destroy(&ws->ws_mutex);
+  tvh_cond_destroy(&ws->ws_cond);
+  free(ws->ws_user);
+  free(ws);
+}
+
 static int
 whip_post(http_connection_t *hc, const char *name)
 {
@@ -655,7 +501,8 @@ whip_post(http_connection_t *hc, const char *name)
   char *sdp = NULL, *answer = NULL, *link = NULL, err[160] = "";
   char location[160], mid0[32];
   uint8_t id[16];
-  int rc = HTTP_STATUS_INTERNAL, r, n, k, size;
+  int rc = HTTP_STATUS_INTERNAL, r, n, k, size, refuse = 0, admin;
+  unsigned limit;
   int64_t until;
 
   ct = http_arg_get(&hc->hc_args, "Content-Type");
@@ -674,7 +521,26 @@ whip_post(http_connection_t *hc, const char *name)
   }
   strlcpy(ws->ws_mid0, mid0, sizeof(ws->ws_mid0));
 
-  /* one publisher per name */
+  uuid_random(id, sizeof(id));
+  bin2hex(ws->ws_id, sizeof(ws->ws_id), id, sizeof(id));
+  ws->ws_user = tvh_strdup(whip_user(hc));
+  ws->ws_pc = ws->ws_vtr = ws->ws_atr = -1;
+  ws->ws_created = getmonoclock();
+  ws->ws_t0 = ws->ws_created;
+  ws->ws_vts.clock = 90000;
+  ws->ws_ats.clock = ws->ws_info.arate;
+  ws->ws_negotiating = 1;
+  tvh_mutex_init(&ws->ws_mutex, NULL);
+  tvh_cond_init(&ws->ws_cond, 1);
+  admin = !http_access_verify(hc, ACCESS_ADMIN);
+  limit = config.webrtc_whip_max_publishers;
+
+  /*
+   * One publisher per name. The checks, the replacement of a stale
+   * publisher, the registration of the new session and its publication on
+   * the name are one step under whip_mutex, so two POSTs for a name cannot
+   * both pass the busy check and steal each other's e->we_session.
+   */
   tvh_mutex_lock(&whip_mutex);
   e = whip_entry_find(name, 1);
   TAILQ_FOREACH(o, &whip_sessions, ws_link) {
@@ -683,39 +549,55 @@ whip_post(http_connection_t *hc, const char *name)
     if (o->ws_entry != e)
       continue;
     tvh_mutex_lock(&o->ws_mutex);
-    busy = !o->ws_closing && !o->ws_disconnected &&
+    busy = o->ws_negotiating || (!o->ws_closing && !o->ws_disconnected &&
            (o->ws_connected ? getmonoclock() - o->ws_last_media < WHIP_REPLACE_TO
-                            : getmonoclock() - o->ws_created < WHIP_CONNECT_TIMEOUT);
+                            : getmonoclock() - o->ws_created < WHIP_CONNECT_TIMEOUT));
     tvh_mutex_unlock(&o->ws_mutex);
     if (busy) {
-      tvh_mutex_unlock(&whip_mutex);
+      refuse = HTTP_STATUS_CONFLICT;
       tvhwarn(LS_WEBRTC, "whip: '%s' from %s: already published (409)", name, hc->hc_peer_ipstr);
-      free(sdp);
-      free(ws);
-      return HTTP_STATUS_CONFLICT;
+    } else if (strcmp(o->ws_user, ws->ws_user) && !admin) {
+      /* a stale publisher is only taken over by its own user (or an admin) */
+      refuse = HTTP_STATUS_FORBIDDEN;
+      tvhwarn(LS_WEBRTC, "whip: '%s' from %s: '%s' may not replace the publisher of '%s' (403)",
+              name, hc->hc_peer_ipstr, ws->ws_user, o->ws_user);
+    } else {
+      old = o;
     }
-    old = o;
     break;
   }
-  if (old)
+  if (!refuse && limit && whip_session_count() - (old ? 1 : 0) >= limit) {
+    refuse = HTTP_STATUS_SERVICE;
+    tvhwarn(LS_WEBRTC, "whip: '%s' from %s: %u publishers already (503)", name,
+            hc->hc_peer_ipstr, limit);
+  }
+  if (refuse) {
+    whip_entry_gc(e);
+    tvh_mutex_unlock(&whip_mutex);
+    free(sdp);
+    whip_session_free_raw(ws);
+    if (refuse == HTTP_STATUS_SERVICE) {
+      whip_reply(hc, refuse, NULL, NULL, NULL);
+      return 0;
+    }
+    return refuse;
+  }
+  if (old) {
     TAILQ_REMOVE(&whip_sessions, old, ws_link);
+    whip_session_unpublish(old);                 /* the consumer sees stop() before start() */
+  }
+  ws->ws_entry = e;
+  e->we_refs++;
+  TAILQ_INSERT_TAIL(&whip_sessions, ws, ws_link);
+  tvh_mutex_lock(&e->we_mutex);                  /* publish before the media can arrive */
+  e->we_session = ws;
+  e->we_started = 0;
+  tvh_mutex_unlock(&e->we_mutex);
   tvh_mutex_unlock(&whip_mutex);
   if (old) {
     tvhinfo(LS_WEBRTC, "whip: '%s': session %s replaced by a new publisher", name, old->ws_id);
     whip_session_destroy(old);
   }
-
-  uuid_random(id, sizeof(id));
-  bin2hex(ws->ws_id, sizeof(ws->ws_id), id, sizeof(id));
-  ws->ws_user = tvh_strdup(whip_user(hc));
-  ws->ws_entry = e;
-  ws->ws_pc = ws->ws_vtr = ws->ws_atr = -1;
-  ws->ws_created = getmonoclock();
-  ws->ws_t0 = ws->ws_created;
-  ws->ws_vts.clock = 90000;
-  ws->ws_ats.clock = ws->ws_info.arate;
-  tvh_mutex_init(&ws->ws_mutex, NULL);
-  tvh_cond_init(&ws->ws_cond, 1);
 
   memset(&cfg, 0, sizeof(cfg));
   cfg.disableAutoNegotiation = true;
@@ -738,12 +620,6 @@ whip_post(http_connection_t *hc, const char *name)
   rtcSetGatheringStateChangeCallback(ws->ws_pc, whip_cb_gathering);
   rtcSetTrackCallback(ws->ws_pc, whip_cb_track);
 
-  /* publish before the media can arrive */
-  tvh_mutex_lock(&e->we_mutex);
-  e->we_session = ws;
-  e->we_started = 0;
-  tvh_mutex_unlock(&e->we_mutex);
-
   if (rtcSetRemoteDescription(ws->ws_pc, sdp, "offer") < 0) {
     tvhwarn(LS_WEBRTC, "whip: '%s' from %s: the offer was refused", name, hc->hc_peer_ipstr);
     rc = HTTP_STATUS_BAD_REQUEST;
@@ -763,6 +639,8 @@ whip_post(http_connection_t *hc, const char *name)
 
   size = 16384;
   answer = malloc(size);
+  if (answer == NULL)
+    goto fail;
   r = rtcGetLocalDescription(ws->ws_pc, answer, size);
   if (r < 0) {
     tvherror(LS_WEBRTC, "whip: no local description");
@@ -770,7 +648,7 @@ whip_post(http_connection_t *hc, const char *name)
   }
 
   tvh_mutex_lock(&whip_mutex);
-  TAILQ_INSERT_TAIL(&whip_sessions, ws, ws_link);
+  ws->ws_negotiating = 0;
   tvh_mutex_unlock(&whip_mutex);
 
   tvhinfo(LS_WEBRTC, "whip: session %s: '%s' published by '%s' from %s: video %s audio %s",
@@ -792,6 +670,9 @@ whip_post(http_connection_t *hc, const char *name)
 fail:
   free(answer);
   free(sdp);
+  tvh_mutex_lock(&whip_mutex);
+  TAILQ_REMOVE(&whip_sessions, ws, ws_link);
+  tvh_mutex_unlock(&whip_mutex);
   whip_session_destroy(ws);
   return rc;
 }
@@ -806,23 +687,28 @@ whip_patch(http_connection_t *hc, whip_session_t *ws)
 
   if (hc->hc_post_data == NULL || hc->hc_post_len == 0)
     return HTTP_STATUS_BAD_REQUEST;
-  body = tvh_strdupa(hc->hc_post_data);
+  if (hc->hc_post_len > WHIP_PATCH_MAX)
+    return HTTP_STATUS_ENTITY_OVER;
+  body = tvh_strndup(hc->hc_post_data, hc->hc_post_len);
   for (line = strtok_r(body, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
     if (strncmp(line, "a=mid:", 6) == 0)
       strlcpy(midbuf, line + 6, sizeof(midbuf));
     else if (strncmp(line, "a=ice-ufrag:", 12) == 0)
       restart = 1;
   }
+  free(body);
   if (restart)
     return HTTP_STATUS_NOT_IMPLEMENTED;       /* ICE restart is optional in RFC 9725 */
   mid = midbuf[0] ? midbuf : ws->ws_mid0;
-  body = tvh_strdupa(hc->hc_post_data);
+  body = tvh_strndup(hc->hc_post_data, hc->hc_post_len);
+  save = NULL;
   for (line = strtok_r(body, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
     if (strncmp(line, "a=candidate:", 12) == 0) {
       if (rtcAddRemoteCandidate(ws->ws_pc, line + 2, mid) >= 0)
         ncand++;
     }
   }
+  free(body);
   tvhtrace(LS_WEBRTC, "whip: session %s: %d trickled candidates", ws->ws_id, ncand);
   whip_reply(hc, HTTP_STATUS_NO_CONTENT, NULL, NULL, NULL);
   return 0;
@@ -855,7 +741,8 @@ whip_request(http_connection_t *hc, const char *remain, void *opaque)
 
   tvh_mutex_lock(&whip_mutex);
   TAILQ_FOREACH(ws, &whip_sessions, ws_link)
-    if (strcmp(ws->ws_id, id) == 0 && strcmp(ws->ws_entry->we_name, name) == 0)
+    if (!ws->ws_negotiating && strcmp(ws->ws_id, id) == 0 &&
+        strcmp(ws->ws_entry->we_name, name) == 0)
       break;
   if (ws == NULL)
     rc = HTTP_STATUS_NOT_FOUND;
@@ -885,15 +772,16 @@ whip_sink_attach(const char *name, const whip_sink_ops_t *ops, void *opaque)
   int r = 0, tr = -1;
 
   if (!whip_name_ok(name))
-    return -1;
+    return WHIP_ATTACH_BADNAME;
   tvh_mutex_lock(&whip_mutex);
   e = whip_entry_find(name, 1);
   tvh_mutex_lock(&e->we_mutex);
   if (e->we_ops)
-    r = -1;
+    r = WHIP_ATTACH_BUSY;
   else {
     e->we_ops = ops;
     e->we_opaque = opaque;
+    e->we_refs++;
     e->we_started = 0;
     e->we_got_key = 0;
     ws = e->we_session;
@@ -901,6 +789,7 @@ whip_sink_attach(const char *name, const whip_sink_ops_t *ops, void *opaque)
       tr = ws->ws_vtr;
   }
   tvh_mutex_unlock(&e->we_mutex);
+  whip_entry_gc(e);
   tvh_mutex_unlock(&whip_mutex);
   if (tr > 0)
     rtcRequestKeyframe(tr);       /* a publisher is live: start at the next key frame */
@@ -922,8 +811,11 @@ whip_sink_detach(const char *name, void *opaque)
       e->we_ops = NULL;
       e->we_opaque = NULL;
       e->we_started = 0;
-    }
-    tvh_mutex_unlock(&e->we_mutex);
+      e->we_refs--;
+      tvh_mutex_unlock(&e->we_mutex);
+      whip_entry_gc(e);
+    } else
+      tvh_mutex_unlock(&e->we_mutex);
   }
   tvh_mutex_unlock(&whip_mutex);
 }

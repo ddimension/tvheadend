@@ -52,6 +52,14 @@ typedef struct whip_stream_info {
 } whip_stream_info_t;
 
 /*
+ * Reduces every audio/video section of an offer to one payload type (CRLF
+ * line ends in the result). Returns the new SDP (malloc'd) or NULL with the
+ * reason in err (empty err: out of memory).
+ */
+char *whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t mid0size,
+                      char *err, size_t errsize);
+
+/*
  * Callbacks of the consumer. They are called from libdatachannel threads, one at a
  * time per name, and never with global_lock held; they must not take global_lock.
  * pts is in microseconds on a clock common to video and audio (monotonic, starts
@@ -66,7 +74,10 @@ typedef struct whip_sink_ops {
   void (*stop) (void *opaque);
 } whip_sink_ops_t;
 
-/* -1: the name already has a consumer */
+#define WHIP_ATTACH_BUSY     -1     /* the name already has a consumer */
+#define WHIP_ATTACH_BADNAME  -2     /* not a valid name */
+
+/* 0 or one of the WHIP_ATTACH_ errors */
 int  whip_sink_attach(const char *name, const whip_sink_ops_t *ops, void *opaque);
 /* blocks until running callbacks have returned */
 void whip_sink_detach(const char *name, void *opaque);

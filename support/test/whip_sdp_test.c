@@ -1,0 +1,94 @@
+/*
+ * Unit test of whip_sdp_filter(), built with AddressSanitizer by
+ *   make whip-sdp-test
+ * (an LF-only offer used to overflow the output buffer).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "webrtc/whip.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+/* an offer with LF only line ends and 'pad' extra attribute lines */
+static char *
+mkoffer(int pad, const char *eol, int final_eol)
+{
+  size_t cap = 65536 + (size_t)pad * 64;
+  char *s = malloc(cap), *p = s;
+  int i;
+
+#define L(...) do { p += snprintf(p, cap - (p - s), __VA_ARGS__); p += snprintf(p, cap - (p - s), "%s", eol); } while (0)
+  L("v=0");
+  L("o=- 1 2 IN IP4 127.0.0.1");
+  L("s=-");
+  L("t=0 0");
+  L("m=video 9 UDP/TLS/RTP/SAVPF 96 97 98");
+  L("a=mid:0");
+  L("a=sendonly");
+  for (i = 0; i < pad / 2; i++)
+    L("a=x%d:y", i);
+  L("a=rtpmap:96 VP8/90000");
+  L("a=rtpmap:97 H264/90000");
+  L("a=fmtp:97 packetization-mode=1;profile-level-id=42e01f");
+  L("a=rtpmap:98 H265/90000");
+  L("a=rtcp-fb:97 nack");
+  L("m=audio 9 UDP/TLS/RTP/SAVPF 111 0");
+  L("a=mid:1");
+  for (i = 0; i < pad / 2; i++)
+    L("a=y%d:z", i);
+  L("a=rtpmap:111 opus/48000/2");
+  L("a=rtpmap:0 PCMU/8000");
+  if (!final_eol)
+    p -= strlen(eol);
+  *p = '\0';
+  return s;
+}
+
+static void
+run(int pad, const char *eol, int final_eol, int expect_ok)
+{
+  char *offer = mkoffer(pad, eol, final_eol), *out;
+  whip_stream_info_t info;
+  char mid0[32], err[160] = "";
+
+  out = whip_sdp_filter(offer, &info, mid0, sizeof(mid0), err, sizeof(err));
+  CHECK((out != NULL) == expect_ok);
+  if (out) {
+    CHECK(info.vcodec == WHIP_V_H264);
+    CHECK(info.acodec == WHIP_A_OPUS);
+    CHECK(strstr(out, "m=video 9 UDP/TLS/RTP/SAVPF 97\r\n") != NULL);
+    CHECK(strstr(out, "VP8") == NULL);
+    CHECK(strstr(out, "PCMU") == NULL);
+    CHECK(strcmp(mid0, "0") == 0);
+    CHECK(strlen(out) > 0 && out[strlen(out) - 1] == '\n');
+  }
+  free(out);
+  free(offer);
+}
+
+int
+main(void)
+{
+  static const int pads[] = { 0, 10, 64, 66, 130, 192, 200, 400, 3000 };
+  size_t i;
+
+  for (i = 0; i < sizeof(pads) / sizeof(pads[0]); i++) {
+    run(pads[i], "\n", 1, 1);       /* LF only: the overflow case (200 lines and more) */
+    run(pads[i], "\n", 0, 1);       /* no final line end */
+    run(pads[i], "\r\n", 1, 1);
+  }
+  run(8000, "\n", 1, 0);            /* too many lines: an error, not a truncation */
+
+  /* a degenerate m= line (fewer than three blanks) must stay inside the buffer */
+  {
+    char err[160] = "", mid0[32];
+    whip_stream_info_t info;
+    char *out = whip_sdp_filter("v=0\nm=audio\na=rtpmap:111 opus/48000/2\n", &info, mid0,
+                                sizeof(mid0), err, sizeof(err));
+    free(out);
+  }
+  printf(fails ? "whip_sdp_test: %d FAILED\n" : "whip_sdp_test: all ok\n", fails);
+  return fails != 0;
+}
