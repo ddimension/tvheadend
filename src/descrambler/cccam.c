@@ -367,7 +367,7 @@ cccam_handle_keys(cccam_t *cccam, cc_service_t *ct, cc_ecm_section_t *es,
 {
   uint8_t *dcw_even, *dcw_odd, _dcw[16];
 
-  if (buf[1] == MSG_ECM_REQUEST) {
+  if (buf[1] == MSG_ECM_REQUEST && len >= 20) {
     if (!cccam->cccam_extended) {
       cccam_decrypt_cw(cccam->cccam_nodeid, es->es_card_id, buf + 4);
       memcpy(_dcw, buf + 4, 16);
@@ -469,8 +469,21 @@ cccam_running_reply(cccam_t *cccam, uint8_t *buf, int len)
     //case MSG_CMD_05:      /* ? */
     case MSG_ECM_REQUEST: { /* request reply */
 req:
-      seq = cccam->cccam_extended ? buf[0] : 1;
-      es = cc_find_pending_section((cclient_t *)cccam, seq, &ct);
+      if (cccam->cccam_extended) {
+        /* the server echoes the request sequence number */
+        seq = buf[0];
+        es = cc_find_pending_section((cclient_t *)cccam, seq, &ct);
+      } else {
+        /* replies carry no sequence number, but only one request can be
+         * outstanding at a time (busy flag), so match the pending section */
+        seq = 0;
+        es = cc_find_pending_section_any((cclient_t *)cccam, &ct);
+        if (es)
+          seq = es->es_seq;
+        else
+          tvhtrace(cccam->cc_subsys,
+                   "%s: no pending ECM section for reply", cccam->cc_name);
+      }
       if (es)
         cccam_handle_keys(cccam, ct, es, buf, len, seq);
       cccam_unset_busy(cccam);

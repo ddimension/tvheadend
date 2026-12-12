@@ -567,6 +567,27 @@ cc_find_pending_section(cclient_t *cc, uint32_t seq, cc_service_t **_ct)
 }
 
 /**
+ * Find the pending ECM section regardless of its sequence number.
+ */
+cc_ecm_section_t *
+cc_find_pending_section_any(cclient_t *cc, cc_service_t **_ct)
+{
+  cc_service_t *ct;
+  cc_ecm_pid_t *ep;
+  cc_ecm_section_t *es;
+
+  if (_ct) *_ct = NULL;
+  LIST_FOREACH(ct, &cc->cc_services, cs_link)
+    LIST_FOREACH(ep, &ct->cs_ecm_pids, ep_link)
+      LIST_FOREACH(es, &ep->ep_sections, es_link)
+        if (es->es_pending) {
+          if (_ct) *_ct = ct;
+          return es;
+        }
+  return NULL;
+}
+
+/**
  *
  */
 static void
