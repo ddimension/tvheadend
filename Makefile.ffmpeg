@@ -35,11 +35,13 @@ unexport LDFLAGS
 EXTLIBS        =
 COMPONENTS     = avutil avcodec avformat swscale swresample avfilter
 PROTOCOLS      = file http https hls mmsh mmst rtmp rtmpe rtmps rtmpt rtmpte rtmpts \
-                 ffrtmpcrypt ffrtmphttp rtp srtp tcp udp udplite unix crypto
-DECODERS       = mpeg2video mp2 aac vorbis ac3 eac3 aac_latm opus h264 hevc theora flac
+                 ffrtmpcrypt ffrtmphttp rtp srtp tcp udp udplite unix crypto async
+DECODERS       = mpeg2video mp2 mp3 aac vorbis ac3 eac3 aac_latm opus h264 hevc theora flac \
+                 pcm_mulaw pcm_alaw
 ENCODERS       = mpeg2video mp2 aac vorbis flac
 MUXERS         = mpegts matroska mp4
-DEMUXERS       = mpegts matroska hls flv live_flv
+DEMUXERS       = mpegts matroska hls flv live_flv rtsp sdp mov aac mp3 ac3 eac3 loas mpegps
+PARSERS        = h264 hevc aac aac_latm mpegaudio ac3 mpegvideo
 BSFS           = h264_mp4toannexb hevc_mp4toannexb
 FILTERS        = yadif format hwupload hwdownload scale null aresample anull
 HWACCELS       =
@@ -717,6 +719,7 @@ $(LIB_ROOT)/$(FFMPEG)/.tvh_build: \
 		$(foreach decoder,$(DECODERS),--enable-decoder=$(decoder)) \
 		$(foreach encoder,$(ENCODERS),--enable-encoder=$(encoder)) \
 		$(foreach demuxer,$(DEMUXERS),--enable-demuxer=$(demuxer)) \
+		$(foreach parser,$(PARSERS),--enable-parser=$(parser)) \
 		$(foreach muxer,$(MUXERS),--enable-muxer=$(muxer)) \
 		$(foreach bsf,$(BSFS),--enable-bsf=$(bsf)) \
 		$(foreach filter,$(FILTERS),--enable-filter=$(filter)) \
