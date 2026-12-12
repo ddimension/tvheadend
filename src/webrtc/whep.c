@@ -1220,6 +1220,7 @@ typedef struct whep_sub {
   char                 su_want[48];        /* the profile asked for, su_fallback: replaced by the access rights */
   int                  su_fallback;
   char                 su_prouuid[UUID_HEX_SIZE];  /* recording: the profile resolved at the start */
+  int                  su_asel;            /* recording: the audio stream the transcoder took first, + 1 */
   int                  su_src_audio;
   int                  su_transcode;
   int                  su_vtc;
@@ -3254,9 +3255,16 @@ whep_audio_select_best(const whep_session_t *ws, const whep_sub_t *su, const str
 static int
 whep_xcode_audio_select(void *opaque, const streaming_start_t *ss)
 {
-  const whep_sub_t *su = opaque;
+  whep_sub_t *su = opaque;
+  int i;
 
-  return whep_audio_select_best(su->su_ws, su, ss);
+  /* recording: a seek rebuilds the chain, it must deliver the audio streams of the first start */
+  if (su->su_rec && su->su_asel)
+    return su->su_asel - 1;
+  i = whep_audio_select_best(su->su_ws, su, ss);
+  if (su->su_rec)
+    su->su_asel = i + 1;
+  return i;
 }
 
 /*
@@ -6038,11 +6046,12 @@ whep_rec_switch_tc(whep_session_t *ws)
   whep_sub_t *old;
   whep_rec_t *rec;
   int64_t pos;
-  int error = 0;
+  int error = 0, paused;
 
   tvh_mutex_lock(&global_lock);
   tvh_mutex_lock(&ws->ws_mutex);
   old = ws->ws_cur;
+  paused = ws->ws_speed == 0;
   tvh_mutex_unlock(&ws->ws_mutex);
   if (old == NULL || old->su_rec == NULL) {
     tvh_mutex_unlock(&global_lock);
@@ -6065,6 +6074,8 @@ whep_rec_switch_tc(whep_session_t *ws)
     whep_rec_destroy(rec);
     if (stale)
       whep_unsubscribe(ws);
+  } else if (paused) {
+    whep_rec_set_speed(rec, 0);   /* a confirmed pause stays */
   }
   tvh_mutex_unlock(&global_lock);
 }
