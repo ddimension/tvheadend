@@ -99,6 +99,37 @@ whip_mline_has_pt(const whip_line_t *l, int pt)
   return 0;
 }
 
+/* the position of pt in the format list of the m= line, -1 if it is not there */
+static int
+whip_mline_pt_index(const whip_line_t *l, int pt)
+{
+  size_t i = 0;
+  int sp = 0, idx = 0;
+
+  while (i < l->n && sp < 3) {
+    if (l->p[i] == ' ')
+      sp++;
+    i++;
+  }
+  while (i < l->n) {
+    int v = 0, digits = 1;
+    size_t k = i;
+
+    for (; k < l->n && l->p[k] != ' '; k++) {
+      if (l->p[k] < '0' || l->p[k] > '9' || v > 1000)
+        digits = 0;
+      else
+        v = v * 10 + (l->p[k] - '0');
+    }
+    if (k > i && digits && v == pt)
+      return idx;
+    if (k > i)
+      idx++;
+    i = k + 1;
+  }
+  return -1;
+}
+
 /* does the section (lines first..last) have an a=rtpmap for pt? */
 static int
 whip_has_rtpmap(const whip_line_t *ln, int first, int last, int pt)
@@ -353,9 +384,9 @@ whip_sec_vparams(const whip_line_t *ln, int first, int last, int pt, whip_stream
  * Reduces every audio/video section to one payload type. Returns the new SDP
  * (malloc'd) or NULL with the reason in err.
  */
-char *
-whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t mid0size,
-                char *err, size_t errsize)
+static char *
+whip_sdp_filter0(const char *offer, int answer, whip_stream_info_t *info, char *mid0, size_t mid0size,
+                 char *err, size_t errsize)
 {
   whip_line_t *ln;
   int nl = 0, i, j, sec = -1, nsec = 0, sdir = 1;
@@ -370,7 +401,7 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
     return NULL;
   while (*p) {
     if (nl >= WHIP_MAX_LINES) {
-      snprintf(err, errsize, "offer too long");
+      snprintf(err, errsize, "%s too long", answer ? "answer" : "offer");
       goto fail;
     }
     e = strchr(p, '\n');
@@ -413,14 +444,16 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
     if (secs[j].kind == 0)
       continue;
     /* static G.711 payload types need no a=rtpmap: the mapping is added to the answer */
-    if (secs[j].kind == 2) {
-      if (whip_mline_has_pt(&ln[secs[j].first], 0) && !whip_has_rtpmap(ln, secs[j].first, secs[j].last, 0)) {
-        best = 0; bestscore = 5; bestcodec = WHIP_A_PCMU;
-        secs[j].map = "a=rtpmap:0 PCMU/8000";
-      } else if (whip_mline_has_pt(&ln[secs[j].first], 8) &&
-                 !whip_has_rtpmap(ln, secs[j].first, secs[j].last, 8)) {
-        best = 8; bestscore = 4; bestcodec = WHIP_A_PCMA;
-        secs[j].map = "a=rtpmap:8 PCMA/8000";
+    for (i = 0; secs[j].kind == 2 && i < 2; i++) {
+      int pt = i ? 8 : 0, score = i ? 4 : 5;
+
+      if (!whip_mline_has_pt(&ln[secs[j].first], pt) || whip_has_rtpmap(ln, secs[j].first, secs[j].last, pt))
+        continue;
+      if (answer)                     /* the sender's first codec, see below */
+        score = 1000 - whip_mline_pt_index(&ln[secs[j].first], pt);
+      if (score > bestscore) {
+        best = pt; bestscore = score; bestcodec = i ? WHIP_A_PCMA : WHIP_A_PCMU;
+        secs[j].map = i ? "a=rtpmap:8 PCMA/8000" : "a=rtpmap:0 PCMU/8000";
       }
     }
     for (i = secs[j].first + 1; i <= secs[j].last; i++) {
@@ -456,6 +489,12 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
           codec = WHIP_A_PCMA; score = 4;
         }
       }
+      if (codec && answer) {
+        /* an answer: the sender uses its first codec (format list order) */
+        int idx = whip_mline_pt_index(&ln[secs[j].first], pt);
+
+        score = idx >= 0 ? 1000 - idx : 0;
+      }
       if (codec && score > bestscore) {
         bestscore = score;
         best = pt;
@@ -470,13 +509,17 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
     if (best >= 0 && whip_sec_sends(ln, secs[j].first, secs[j].last, sdir)) {
       if (secs[j].kind == 1 && info->vcodec == WHIP_V_NONE) {
         info->vcodec = bestcodec;
+        info->vpt = best;
         whip_sec_mid(ln, secs[j].first, secs[j].last, info->vmid, sizeof(info->vmid));
         whip_sec_vparams(ln, secs[j].first, secs[j].last, best, info);
       } else if (secs[j].kind == 2 && info->acodec == WHIP_A_NONE) {
         info->acodec = bestcodec;
+        info->apt = best;
         whip_sec_mid(ln, secs[j].first, secs[j].last, info->amid, sizeof(info->amid));
       }
     }
+    if (best < 0 && answer)
+      continue;                       /* a rejected section of an answer: the rest may do */
     if (best < 0) {
       snprintf(err, errsize, "no supported %s codec (H.264/H.265 and Opus/PCMU/PCMA are)",
                secs[j].kind == 1 ? "video" : "audio");
@@ -485,7 +528,7 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
     secs[j].pt = best;
   }
   if (info->vcodec == WHIP_V_NONE && info->acodec == WHIP_A_NONE) {
-    snprintf(err, errsize, "no audio or video in the offer");
+    snprintf(err, errsize, "no audio or video in the %s", answer ? "answer" : "offer");
     goto fail;
   }
   info->arate = info->acodec == WHIP_A_OPUS ? 48000 : 8000;
@@ -577,3 +620,17 @@ fail:
   return NULL;
 }
 
+char *
+whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t mid0size,
+                char *err, size_t errsize)
+{
+  return whip_sdp_filter0(offer, 0, info, mid0, mid0size, err, errsize);
+}
+
+char *
+whip_sdp_filter_answer(const char *answer, whip_stream_info_t *info, char *err, size_t errsize)
+{
+  char mid0[32];
+
+  return whip_sdp_filter0(answer, 1, info, mid0, sizeof(mid0), err, errsize);
+}

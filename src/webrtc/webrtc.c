@@ -19,6 +19,7 @@
 #include "webrtc/webrtc.h"
 #include "webrtc/whep.h"
 #include "webrtc/whip.h"
+#include "webrtc/whep_client.h"
 
 #include <rtc/rtc.h>
 
@@ -55,6 +56,7 @@ webrtc_init(void)
 void
 webrtc_done(void)
 {
+  whep_client_done();
   whip_done();
   whep_done();
   rtcCleanup();

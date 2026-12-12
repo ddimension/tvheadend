@@ -68,6 +68,9 @@ int h264_idr_process(h264_idr_t *st, const uint8_t *in, size_t len,
  */
 int h264_au_slice_type(const uint8_t *in, size_t len);
 
+/* the picture size of the first SPS of an Annex B access unit; 0 if it has none */
+int h264_au_size(const uint8_t *in, size_t len, int *width, int *height);
+
 /* counters */
 unsigned h264_idr_converted(const h264_idr_t *st);
 unsigned h264_idr_dropped(const h264_idr_t *st);

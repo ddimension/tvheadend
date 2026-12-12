@@ -351,10 +351,14 @@ iptv_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int weigh
   urlinit(&url);
 
 #if ENABLE_LIBAV && ENABLE_WEBRTC
-  /* a WHIP publisher, never an URL for the A/V library (even when the network uses it) */
+  /* a WHIP publisher or a WHEP server, never an URL for the A/V library (even when the network uses it) */
   if (raw && !strncmp(raw, "whip://", 7)) {
 
     scheme = "whip";
+
+  } else if (raw && (!strncmp(raw, "whep://", 7) || !strncmp(raw, "wheps://", 8))) {
+
+    scheme = "whep";
 
   } else
 #endif

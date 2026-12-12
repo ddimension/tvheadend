@@ -1,5 +1,5 @@
 /*
- * Unit test of whip_sdp_filter() and whip_vparam_merge(), built with AddressSanitizer by
+ * Unit test of whip_sdp_filter(), whip_sdp_filter_answer() and whip_vparam_merge(), built with AddressSanitizer by
  *   make whip-sdp-test
  * (an LF-only offer used to overflow the output buffer).
  */
@@ -231,6 +231,54 @@ main(void)
     /* nothing known yet: the SPS alone */
     CHECK(whip_vparam_merge(WHIP_V_H264, NULL, 0, sps264, sizeof(sps264), out, sizeof(out)) == 6);
     CHECK(memcmp(out, sps264, 6) == 0);
+  }
+  /* a WHEP answer which repeats the offered codecs (go2rtc): the first one of each section counts */
+  {
+    whip_stream_info_t info;
+    char err[160] = "";
+    char *out = whip_sdp_filter_answer("v=0\r\n"
+                                       "m=video 9 UDP/TLS/RTP/SAVPF 96 99\r\na=mid:0\r\na=sendonly\r\n"
+                                       "a=rtpmap:96 H264/90000\r\na=rtpmap:99 H265/90000\r\n"
+                                       "m=audio 9 UDP/TLS/RTP/SAVPF 0 111 8\r\na=mid:1\r\na=sendonly\r\n"
+                                       "a=rtpmap:0 PCMU/8000\r\na=rtpmap:111 opus/48000/2\r\n"
+                                       "a=rtpmap:8 PCMA/8000\r\n", &info, err, sizeof(err));
+
+    CHECK(out != NULL);
+    if (out) {
+      CHECK(info.vcodec == WHIP_V_H264 && info.vpt == 96);
+      CHECK(info.acodec == WHIP_A_PCMU && info.apt == 0 && info.arate == 8000);
+      CHECK(strstr(out, "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\n") != NULL);
+      CHECK(strstr(out, "opus") == NULL);
+    }
+    free(out);
+    /* a static payload type without a=rtpmap, after a dynamic one */
+    out = whip_sdp_filter_answer("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 8\r\na=sendonly\r\n"
+                                 "a=rtpmap:111 opus/48000/2\r\n", &info, err, sizeof(err));
+    CHECK(out != NULL && info.acodec == WHIP_A_OPUS && info.apt == 111);
+    free(out);
+    out = whip_sdp_filter_answer("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 8 111\r\na=sendonly\r\n"
+                                 "a=rtpmap:111 opus/48000/2\r\n", &info, err, sizeof(err));
+    CHECK(out != NULL && info.acodec == WHIP_A_PCMA && info.apt == 8);
+    CHECK(out && strstr(out, "a=rtpmap:8 PCMA/8000\r\n") != NULL);
+    free(out);
+    /* two static payload types: the first of the m-line */
+    out = whip_sdp_filter_answer("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 8 0\r\na=sendonly\r\n", &info, err, sizeof(err));
+    CHECK(out != NULL && info.acodec == WHIP_A_PCMA && info.apt == 8);
+    free(out);
+    out = whip_sdp_filter_answer("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0 8\r\na=sendonly\r\n", &info, err, sizeof(err));
+    CHECK(out != NULL && info.acodec == WHIP_A_PCMU && info.apt == 0);
+    free(out);
+    /* the audio refused (go2rtc: a=inactive; or port 0 without a codec): video only */
+    out = whip_sdp_filter_answer("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n"
+                                 "a=rtpmap:96 H264/90000\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+                                 "a=rtpmap:111 opus/48000/2\r\na=inactive\r\n", &info, err, sizeof(err));
+    CHECK(out != NULL && info.vcodec == WHIP_V_H264 && info.acodec == WHIP_A_NONE);
+    free(out);
+    out = whip_sdp_filter_answer("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n"
+                                 "a=rtpmap:96 H264/90000\r\nm=audio 0 UDP/TLS/RTP/SAVPF 0\r\n",
+                                 &info, err, sizeof(err));
+    CHECK(out != NULL && info.vcodec == WHIP_V_H264 && info.acodec == WHIP_A_NONE);
+    free(out);
   }
   printf(fails ? "whip_sdp_test: %d FAILED\n" : "whip_sdp_test: all ok\n", fails);
   return fails != 0;

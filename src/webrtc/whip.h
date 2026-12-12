@@ -54,6 +54,7 @@ typedef struct whip_stream_info {
   int acodec;                 /* WHIP_A_* */
   int arate;                  /* RTP clock rate of the audio (48000 Opus, 8000 G.711) */
   int achannels;
+  int vpt, apt;               /* their RTP payload types */
   char vmid[32], amid[32];    /* MID of the ingested video/audio section, empty if it has none */
   /* the parameter sets of the video a=fmtp (H.264 sprop-parameter-sets, H.265 sprop-vps/-sps/-pps)
      as Annex B NAL units, for key frames which do not carry them */
@@ -68,6 +69,9 @@ typedef struct whip_stream_info {
  */
 char *whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t mid0size,
                       char *err, size_t errsize);
+
+/* the same for the answer of a WHEP server: the first supported codec of a section is chosen */
+char *whip_sdp_filter_answer(const char *answer, whip_stream_info_t *info, char *err, size_t errsize);
 
 /* the parameter set types of an Annex B access unit: bit 0 H.264 SPS / H.265 VPS, bit 1 PPS / SPS,
    bit 2 - / PPS */
@@ -95,6 +99,33 @@ typedef struct whip_sink_ops {
   void (*audio)(void *opaque, const uint8_t *data, size_t len, int64_t pts);
   void (*stop) (void *opaque);
 } whip_sink_ops_t;
+
+/* RTP timestamps of one stream to microseconds on the clock of the session */
+typedef struct whip_ts {
+  int       init;
+  int       clock;
+  uint32_t  last;
+  int64_t   unw, first, off, last_pts;
+} whip_ts_t;
+
+int64_t whip_rtp_pts(whip_ts_t *t, uint32_t ts, int64_t arrival);
+
+/* a consumer and its state; the caller serializes all calls of one feed */
+typedef struct whip_feed {
+  const whip_sink_ops_t *ops;
+  void                  *opaque;
+  int                    started, got_key;
+  int64_t                pli;
+} whip_feed_t;
+
+/*
+ * A depacketized frame to the consumer: start() first, video from a key frame on (PLI on
+ * track tr until then), parameter sets in band. info: of the session, updated from the stream.
+ */
+void whip_feed_frame(whip_feed_t *f, whip_stream_info_t *info, int tr, int video,
+                     const uint8_t *data, size_t size, int64_t pts, int64_t now);
+/* stop() if the consumer was started */
+void whip_feed_stop(whip_feed_t *f);
 
 #define WHIP_ATTACH_BUSY     -1     /* the name already has a consumer */
 #define WHIP_ATTACH_BADNAME  -2     /* not a valid name */

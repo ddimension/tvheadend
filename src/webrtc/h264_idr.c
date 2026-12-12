@@ -41,6 +41,7 @@ typedef struct {
   int separate_planes;
   int gaps;               /* gaps_in_frame_num_value_allowed_flag */
   size_t gaps_pos;        /* its bit position in the RBSP */
+  int width, height;      /* 0 if unknown */
 } sps_t;
 
 typedef struct {
@@ -259,7 +260,7 @@ parse_sps(const uint8_t *p, size_t n, sps_t *out)
 {
   br_t b = { p, n * 8, 0, 0 };
   sps_t s;
-  unsigned profile, id, chroma = 1;
+  unsigned profile, id, chroma = 1, wmbs, hmus, crop[4] = { 0, 0, 0, 0 };
   int i;
 
   memset(&s, 0, sizeof(s));
@@ -302,12 +303,33 @@ parse_sps(const uint8_t *p, size_t n, sps_t *out)
   br_ue(&b);                       /* max_num_ref_frames */
   s.gaps_pos = b.pos;
   s.gaps = br_bit(&b);             /* gaps_in_frame_num_value_allowed_flag */
-  br_ue(&b);                       /* pic_width_in_mbs_minus1 */
-  br_ue(&b);                       /* pic_height_in_map_units_minus1 */
+  wmbs = br_ue(&b) + 1;            /* pic_width_in_mbs_minus1 */
+  hmus = br_ue(&b) + 1;            /* pic_height_in_map_units_minus1 */
   s.frame_mbs_only = br_bit(&b);
   if (b.err || s.log2_max_fn > 16 || s.poc_type > 2 || s.log2_max_lsb > 16)
     return -1;
   s.valid = 1;
+  /* the picture size (only informative: a truncated rest does not invalidate the SPS) */
+  if (!s.frame_mbs_only)
+    br_bit(&b);                    /* mb_adaptive_frame_field_flag */
+  br_bit(&b);                      /* direct_8x8_inference_flag */
+  if (br_bit(&b)) {                /* frame_cropping_flag */
+    unsigned cx = (chroma == 1 || chroma == 2) && !s.separate_planes ? 2 : 1;
+    unsigned cy = (chroma == 1 && !s.separate_planes ? 2 : 1) * (2 - s.frame_mbs_only);
+    crop[0] = br_ue(&b) * cx;
+    crop[1] = br_ue(&b) * cx;
+    crop[2] = br_ue(&b) * cy;
+    crop[3] = br_ue(&b) * cy;
+  }
+  if (!b.err && wmbs < 1024 && hmus < 1024) {
+    int w = (int)(wmbs * 16) - (int)(crop[0] + crop[1]);
+    int h = (int)(hmus * 16 * (2 - s.frame_mbs_only)) - (int)(crop[2] + crop[3]);
+
+    if (w > 0 && h > 0) {
+      s.width = w;
+      s.height = h;
+    }
+  }
   *out = s;
   return (int)id;
 }
@@ -690,6 +712,31 @@ h264_au_slice_type(const uint8_t *in, size_t len)
     return (int)(st % 5);
   }
   return -1;
+}
+
+int
+h264_au_size(const uint8_t *in, size_t len, int *width, int *height)
+{
+  nal_t nals[MAX_NALS];
+  uint8_t *rbsp;
+  size_t pl;
+  sps_t sp;
+  int n, i, r = 0;
+
+  n = split_nals(in, len, nals);
+  for (i = 0; i < n && !r; i++) {
+    pl = nals[i].end - nals[i].pay - 1;
+    if ((in[nals[i].pay] & 31) != 7 || pl == 0 || (rbsp = malloc(pl)) == NULL)
+      continue;
+    pl = unescape(rbsp, in + nals[i].pay + 1, pl);
+    if (parse_sps(rbsp, pl, &sp) >= 0 && sp.width > 0) {
+      *width = sp.width;
+      *height = sp.height;
+      r = 1;
+    }
+    free(rbsp);
+  }
+  return r;
 }
 
 typedef struct {

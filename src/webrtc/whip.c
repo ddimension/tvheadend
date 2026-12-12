@@ -51,13 +51,6 @@
 #define WHIP_PATCH_MAX        65536           /* largest PATCH body (trickle ICE fragments) */
 #define WHIP_RETRY_AFTER      5
 
-typedef struct whip_ts {
-  int       init;
-  int       clock;
-  uint32_t  last;
-  int64_t   unw, first, off, last_pts;
-} whip_ts_t;
-
 typedef struct whip_session whip_session_t;
 
 typedef struct whip_entry {
@@ -65,11 +58,7 @@ typedef struct whip_entry {
   char                    we_name[WHIP_NAME_MAX];
   tvh_mutex_t             we_mutex;    /* consumer + session pointer */
   whip_session_t         *we_session;  /* the active publisher */
-  const whip_sink_ops_t  *we_ops;
-  void                   *we_opaque;
-  int                     we_started;
-  int                     we_got_key;
-  int64_t                 we_pli;
+  whip_feed_t             we_feed;     /* the consumer */
   int                     we_refs;     /* sessions + consumer; the entry is freed at 0 (whip_mutex) */
 } whip_entry_t;
 
@@ -142,7 +131,7 @@ whip_entry_find(const char *name, int create)
 static void
 whip_entry_gc(whip_entry_t *e)
 {
-  if (e->we_refs > 0 || e->we_ops || e->we_session)
+  if (e->we_refs > 0 || e->we_feed.ops || e->we_session)
     return;
   TAILQ_REMOVE(&whip_entries, e, we_link);
   tvh_mutex_destroy(&e->we_mutex);
@@ -162,9 +151,8 @@ whip_session_count(void)
 
 /* timestamps ----------------------------------------------------------- */
 
-/* RTP timestamp to microseconds on the clock of the session */
-static int64_t
-whip_pts(whip_ts_t *t, uint32_t ts, int64_t arrival)
+int64_t
+whip_rtp_pts(whip_ts_t *t, uint32_t ts, int64_t arrival)
 {
   int64_t rel, cand, pts;
 
@@ -209,6 +197,75 @@ whip_is_key(int vcodec, const uint8_t *d, size_t n)
     i += 2;
   }
   return 0;
+}
+
+/* consumer calls (shared with the WHEP client) ------------------------- */
+
+void
+whip_feed_frame(whip_feed_t *f, whip_stream_info_t *info, int tr, int video,
+                const uint8_t *data, size_t size, int64_t pts, int64_t now)
+{
+  unsigned pm;
+  int key;
+
+  if (f->ops == NULL)
+    return;
+  if (!f->started) {
+    if (f->ops->start(f->opaque, info))
+      return;
+    f->started = 1;
+    f->got_key = info->vcodec == WHIP_V_NONE;
+  }
+  if (!video) {
+    if (f->got_key)
+      f->ops->audio(f->opaque, data, size, pts);
+    return;
+  }
+  key = whip_is_key(info->vcodec, data, size);
+  if (!f->got_key) {
+    if (!key) {
+      if (now - f->pli > sec2mono(1)) {
+        f->pli = now;
+        rtcRequestKeyframe(tr);
+      }
+      return;
+    }
+    f->got_key = 1;
+  }
+  pm = whip_vparam_types(info->vcodec, data, size);
+  if (pm) {
+    /* in band (an update may reuse an ID): they replace the known ones of their type, the
+       others stay */
+    uint8_t ps[WHIP_VPARAM_MAX];
+    size_t pl = whip_vparam_merge(info->vcodec, info->vparam, info->vparam_len,
+                                  data, size, ps, sizeof(ps));
+
+    memcpy(info->vparam, ps, pl);
+    info->vparam_len = pl;
+  }
+  if (key && info->vparam_len && pm != WHIP_VPARAM_ALL(info->vcodec)) {
+    /* parameter sets out of band (RFC 6184 8.4, RFC 7798 7.2.2) or only some in band: the mux
+       needs all of them in band, the latest ones (of the SDP or of the stream) go first */
+    size_t pl = info->vparam_len;
+    uint8_t *au = malloc(pl + size);
+
+    if (au) {
+      memcpy(au, info->vparam, pl);
+      memcpy(au + pl, data, size);
+      f->ops->video(f->opaque, au, pl + size, pts, key);
+      free(au);
+      return;
+    }
+  }
+  f->ops->video(f->opaque, data, size, pts, key);
+}
+
+void
+whip_feed_stop(whip_feed_t *f)
+{
+  if (f->started && f->ops)
+    f->ops->stop(f->opaque);
+  f->started = 0;
 }
 
 /* whip_mutex held: the publisher (or a POST replacing a stale one) is live, no other may take over */
@@ -270,8 +327,7 @@ whip_cb_frame(int tr, const char *data, int size, const rtcFrameInfo *fi, void *
 {
   whip_session_t *ws = ptr;
   whip_entry_t *e = ws->ws_entry;
-  int video = (tr == ws->ws_vtr), key = 0;
-  unsigned pm;
+  int video = (tr == ws->ws_vtr);
   int64_t now = getmonoclock(), pts;
 
   if (size <= 0)
@@ -288,60 +344,12 @@ whip_cb_frame(int tr, const char *data, int size, const rtcFrameInfo *fi, void *
     ws->ws_aframes++;
     ws->ws_abytes += size;
   }
-  pts = whip_pts(video ? &ws->ws_vts : &ws->ws_ats, fi->timestamp, now - ws->ws_t0);
+  pts = whip_rtp_pts(video ? &ws->ws_vts : &ws->ws_ats, fi->timestamp, now - ws->ws_t0);
   tvh_mutex_unlock(&ws->ws_mutex);
 
   tvh_mutex_lock(&e->we_mutex);
-  if (e->we_session != ws || e->we_ops == NULL)
-    goto out;
-  if (!e->we_started) {
-    if (e->we_ops->start(e->we_opaque, &ws->ws_info))
-      goto out;
-    e->we_started = 1;
-    e->we_got_key = ws->ws_info.vcodec == WHIP_V_NONE;
-  }
-  if (video) {
-    key = whip_is_key(ws->ws_info.vcodec, (const uint8_t *)data, size);
-    if (!e->we_got_key) {
-      if (!key) {
-        if (now - e->we_pli > sec2mono(1)) {
-          e->we_pli = now;
-          rtcRequestKeyframe(tr);
-        }
-        goto out;
-      }
-      e->we_got_key = 1;
-    }
-    pm = whip_vparam_types(ws->ws_info.vcodec, (const uint8_t *)data, size);
-    if (pm) {
-      /* in band (an update may reuse an ID): they replace the known ones of their type, the
-         others stay */
-      uint8_t ps[WHIP_VPARAM_MAX];
-      size_t pl = whip_vparam_merge(ws->ws_info.vcodec, ws->ws_info.vparam, ws->ws_info.vparam_len,
-                                    (const uint8_t *)data, size, ps, sizeof(ps));
-
-      memcpy(ws->ws_info.vparam, ps, pl);
-      ws->ws_info.vparam_len = pl;
-    }
-    if (key && ws->ws_info.vparam_len && pm != WHIP_VPARAM_ALL(ws->ws_info.vcodec)) {
-      /* parameter sets out of band (RFC 6184 8.4, RFC 7798 7.2.2) or only some in band: the mux
-         needs all of them in band, the latest ones (of the SDP or of the stream) go first */
-      size_t pl = ws->ws_info.vparam_len;
-      uint8_t *au = malloc(pl + size);
-
-      if (au) {
-        memcpy(au, ws->ws_info.vparam, pl);
-        memcpy(au + pl, data, size);
-        e->we_ops->video(e->we_opaque, au, pl + size, pts, key);
-        free(au);
-        goto out;
-      }
-    }
-    e->we_ops->video(e->we_opaque, (const uint8_t *)data, size, pts, key);
-  } else if (e->we_got_key) {
-    e->we_ops->audio(e->we_opaque, (const uint8_t *)data, size, pts);
-  }
-out:
+  if (e->we_session == ws)
+    whip_feed_frame(&e->we_feed, &ws->ws_info, tr, video, (const uint8_t *)data, size, pts, now);
   tvh_mutex_unlock(&e->we_mutex);
 }
 
@@ -398,9 +406,7 @@ whip_session_unpublish(whip_session_t *ws)
   tvh_mutex_lock(&e->we_mutex);
   if (e->we_session == ws) {
     e->we_session = NULL;
-    if (e->we_started && e->we_ops)
-      e->we_ops->stop(e->we_opaque);
-    e->we_started = 0;
+    whip_feed_stop(&e->we_feed);
   }
   tvh_mutex_unlock(&e->we_mutex);
 }
@@ -798,7 +804,7 @@ whip_post(http_connection_t *hc, const char *name)
   }
   tvh_mutex_lock(&e->we_mutex);                  /* publish before the client has the answer */
   e->we_session = ws;
-  e->we_started = 0;
+  e->we_feed.started = 0;
   tvh_mutex_unlock(&e->we_mutex);
   ws->ws_negotiating = 0;
   tvh_mutex_unlock(&whip_mutex);
@@ -956,14 +962,14 @@ whip_sink_attach(const char *name, const whip_sink_ops_t *ops, void *opaque)
   tvh_mutex_lock(&whip_mutex);
   e = whip_entry_find(name, 1);
   tvh_mutex_lock(&e->we_mutex);
-  if (e->we_ops)
+  if (e->we_feed.ops)
     r = WHIP_ATTACH_BUSY;
   else {
-    e->we_ops = ops;
-    e->we_opaque = opaque;
+    e->we_feed.ops = ops;
+    e->we_feed.opaque = opaque;
     e->we_refs++;
-    e->we_started = 0;
-    e->we_got_key = 0;
+    e->we_feed.started = 0;
+    e->we_feed.got_key = 0;
     ws = e->we_session;
     if (ws)
       tr = ws->ws_vtr;
@@ -985,12 +991,11 @@ whip_sink_detach(const char *name, void *opaque)
   e = whip_entry_find(name, 0);
   if (e) {
     tvh_mutex_lock(&e->we_mutex);
-    if (e->we_opaque == opaque) {
-      if (e->we_started && e->we_ops)
-        e->we_ops->stop(e->we_opaque);
-      e->we_ops = NULL;
-      e->we_opaque = NULL;
-      e->we_started = 0;
+    if (e->we_feed.opaque == opaque) {
+      whip_feed_stop(&e->we_feed);
+      e->we_feed.ops = NULL;
+      e->we_feed.opaque = NULL;
+      e->we_feed.started = 0;
       e->we_refs--;
       tvh_mutex_unlock(&e->we_mutex);
       whip_entry_gc(e);

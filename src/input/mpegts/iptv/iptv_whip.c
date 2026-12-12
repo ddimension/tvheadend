@@ -1,9 +1,10 @@
 /*
- *  IPTV Input: whip://<name>
+ *  IPTV Input: whip://<name>, whep[s]://host[:port]/path
  *
- *  Maps a WHIP publisher (POST /whip/<name>, see webrtc/whip.c) to an IPTV
- *  mux. The depacketized video (H.264/H.265, Annex B) is muxed unchanged
- *  into an MPEG transport stream; the audio (Opus, G.711) is decoded and
+ *  Maps a WHIP publisher (POST /whip/<name>, see webrtc/whip.c) or a stream
+ *  pulled from a WHEP server (see webrtc/whep_client.c) to an IPTV mux.
+ *  The depacketized video (H.264/H.265, Annex B) is muxed unchanged into
+ *  an MPEG transport stream; the audio (Opus, G.711) is decoded and
  *  encoded to AAC, which the transport stream layer and all streaming
  *  profiles know. The transport stream is delivered like the one of the
  *  libav input: through a pipe which wakes the IPTV thread pool.
@@ -29,6 +30,8 @@
 
 #include "libav.h"
 #include "webrtc/whip.h"
+#include "webrtc/whep_client.h"
+#include "webrtc/h264_idr.h"
 #include <fcntl.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -44,6 +47,8 @@
 
 typedef struct {
   char             name[64];
+  const char      *tag, *what;      /* "whip"/"publisher" or "whep"/"session" (log) */
+  whep_client_t   *client;          /* whep: the source */
   iptv_mux_t      *mux;
   tvh_mutex_t      lock;            /* sbuf */
   th_pipe_t        pipe;
@@ -56,6 +61,7 @@ typedef struct {
   uint8_t         *iobuf;
   AVStream        *vst, *ast;
   int              hdr;          /* the header is written */
+  int              vsize;        /* the picture size was looked for */
   AVPacket        *pkt;
   /* audio: decoder -> resampler -> fifo -> AAC encoder */
   AVCodecContext  *adec, *aenc;
@@ -155,7 +161,7 @@ iptv_whip_audio_init(iptv_whip_priv_t *w, const whip_stream_info_t *info)
   int ret;
 
   if ((!pcm && dec == NULL) || enc == NULL) {
-    tvherror(LS_IPTV, "whip: %s%s not available in libav", (pcm || dec) ? "" : "Opus decoder ",
+    tvherror(LS_IPTV, "%s: %s%s not available in libav", w->tag, (pcm || dec) ? "" : "Opus decoder ",
              enc ? "" : "AAC encoder");
     return -1;
   }
@@ -170,7 +176,7 @@ iptv_whip_audio_init(iptv_whip_priv_t *w, const whip_stream_info_t *info)
     w->adec->sample_rate = info->arate;
     av_channel_layout_copy(&w->adec->ch_layout, &layout);
     if ((ret = avcodec_open2(w->adec, dec, NULL)) < 0) {
-      tvherror(LS_IPTV, "whip: audio decoder: %s", av_err2str(ret));
+      tvherror(LS_IPTV, "%s: audio decoder: %s", w->tag, av_err2str(ret));
       goto fail;
     }
   }
@@ -184,14 +190,14 @@ iptv_whip_audio_init(iptv_whip_priv_t *w, const whip_stream_info_t *info)
   w->aenc->time_base = (AVRational){1, info->arate};
   w->aenc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
   if ((ret = avcodec_open2(w->aenc, enc, NULL)) < 0) {
-    tvherror(LS_IPTV, "whip: AAC encoder: %s", av_err2str(ret));
+    tvherror(LS_IPTV, "%s: AAC encoder: %s", w->tag, av_err2str(ret));
     goto fail;
   }
   if ((ret = swr_alloc_set_opts2(&w->swr, &layout, AV_SAMPLE_FMT_FLTP, info->arate,
                                  &layout, w->adec ? w->adec->sample_fmt : AV_SAMPLE_FMT_S16,
                                  info->arate, 0, NULL)) < 0 ||
       swr_init(w->swr) < 0) {
-    tvherror(LS_IPTV, "whip: audio resampler");
+    tvherror(LS_IPTV, "%s: audio resampler", w->tag);
     goto fail;
   }
   w->fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLTP, info->achannels, 4096);
@@ -211,10 +217,14 @@ static int
 iptv_whip_start(void *opaque, const whip_stream_info_t *info)
 {
   iptv_whip_priv_t *w = opaque;
+  whip_stream_info_t cmp = *info;
   int ret;
 
   w->tl_valid = 0;
-  if (w->octx && !memcmp(&w->info, info, sizeof(*info))) {
+  w->vsize = 0;
+  cmp.vpt = w->info.vpt;              /* the payload types do not change the TS */
+  cmp.apt = w->info.apt;
+  if (w->octx && !memcmp(&w->info, &cmp, sizeof(cmp))) {
     /* the same publisher again: the transport stream goes on (continuity of
      * counters, PCR and timestamps), only the audio chain starts anew */
     if (w->adec)
@@ -222,7 +232,7 @@ iptv_whip_start(void *opaque, const whip_stream_info_t *info)
     if (w->fifo)
       av_audio_fifo_reset(w->fifo);
     w->a_valid = 0;
-    tvhinfo(LS_IPTV, "whip: %s: publisher started again", w->name);
+    tvhinfo(LS_IPTV, "%s: %s: %s started again", w->tag, w->name, w->what);
     return 0;
   }
   iptv_whip_close_mux(w);
@@ -265,11 +275,12 @@ iptv_whip_start(void *opaque, const whip_stream_info_t *info)
     w->ast->time_base = (AVRational){1, 90000};
   }
   if ((ret = avformat_write_header(w->octx, NULL)) < 0) {
-    tvherror(LS_IPTV, "whip: %s: unable to write the header: %s", w->name, av_err2str(ret));
+    tvherror(LS_IPTV, "%s: %s: unable to write the header: %s", w->tag, w->name, av_err2str(ret));
     goto fail;
   }
   w->hdr = 1;
-  tvhinfo(LS_IPTV, "whip: %s: publisher started (video %s, audio %s -> AAC)", w->name,
+  tvhinfo(LS_IPTV, "%s: %s: %s started (video %s, audio %s -> AAC)", w->tag, w->name,
+          w->what,
           info->vcodec == WHIP_V_H265 ? "H265" : info->vcodec ? "H264" : "none",
           info->acodec == WHIP_A_OPUS ? "Opus" : info->acodec == WHIP_A_PCMU ? "PCMU" :
           info->acodec == WHIP_A_PCMA ? "PCMA" : "none");
@@ -284,8 +295,8 @@ iptv_whip_stop_sink(void *opaque)
 {
   iptv_whip_priv_t *w = opaque;
 
-  tvhinfo(LS_IPTV, "whip: %s: publisher ended", w->name);
-  /* the muxer stays: a reconnecting publisher continues the transport stream */
+  tvhinfo(LS_IPTV, "%s: %s: %s ended", w->tag, w->name, w->what);
+  /* the muxer stays: a reconnecting publisher (a new WHEP session) continues the transport stream */
 }
 
 static void
@@ -297,6 +308,13 @@ iptv_whip_video(void *opaque, const uint8_t *data, size_t len, int64_t pts, int 
 
   if (w->octx == NULL || w->vst == NULL)
     return;
+  if (key && !w->vsize) {
+    int width, height;
+
+    w->vsize = 1;
+    if (w->info.vcodec == WHIP_V_H264 && h264_au_size(data, len, &width, &height))
+      tvhinfo(LS_IPTV, "%s: %s: video %dx%d", w->tag, w->name, width, height);
+  }
   if (av_new_packet(p, len) < 0)
     return;
   memcpy(p->data, data, len);
@@ -306,7 +324,7 @@ iptv_whip_video(void *opaque, const uint8_t *data, size_t len, int64_t pts, int 
     p->flags |= AV_PKT_FLAG_KEY;
   ret = av_interleaved_write_frame(w->octx, p);
   if (ret < 0)
-    tvhwarn(LS_IPTV, "whip: %s: video mux error: %s", w->name, av_err2str(ret));
+    tvhwarn(LS_IPTV, "%s: %s: video mux error: %s", w->tag, w->name, av_err2str(ret));
   av_packet_unref(p);
 }
 
@@ -324,7 +342,7 @@ iptv_whip_encode(iptv_whip_priv_t *w, AVFrame *f)
     p->duration = 0;
     ret = av_interleaved_write_frame(w->octx, p);
     if (ret < 0)
-      tvhwarn(LS_IPTV, "whip: %s: audio mux error: %s (pts %"PRId64" size %d)", w->name,
+      tvhwarn(LS_IPTV, "%s: %s: audio mux error: %s (pts %"PRId64" size %d)", w->tag, w->name,
               av_err2str(ret), p->pts, p->size);
     av_packet_unref(p);
   }
@@ -446,12 +464,52 @@ static const whip_sink_ops_t iptv_whip_ops = {
 
 /* handler ---------------------------------------------------------------- */
 
+static iptv_whip_priv_t *
+iptv_whip_alloc(iptv_mux_t *im, const char *tag)
+{
+  iptv_whip_priv_t *w = tvh_calloc(1, sizeof(*w));
+  const char *dump = getenv("TVH_WHIP_DUMP");
+
+  w->tag = tag;
+  w->what = strcmp(tag, "whep") ? "publisher" : "session";
+  w->mux = im;
+  w->dump = dump ? open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
+  tvh_mutex_init(&w->lock, NULL);
+  sbuf_init(&w->sbuf);
+  tvh_pipe(O_NONBLOCK, &w->pipe);
+  return w;
+}
+
+/* rd: the read end is still ours (else im->mm_iptv_fd, which iptv_input_close_fds() closes) */
+static void
+iptv_whip_free(iptv_whip_priv_t *w, int rd)
+{
+  iptv_whip_close_mux(w);
+  if (rd)
+    close(w->pipe.rd);
+  close(w->pipe.wr);
+  if (w->dump >= 0)
+    close(w->dump);
+  sbuf_free(&w->sbuf);
+  tvh_mutex_destroy(&w->lock);
+  free(w);
+}
+
+static void
+iptv_whip_started(iptv_input_t *mi, iptv_mux_t *im, iptv_whip_priv_t *w)
+{
+  im->im_opaque = w;
+  im->mm_iptv_fd = w->pipe.rd;
+  iptv_input_fd_started(mi, im);
+  iptv_input_mux_started(mi, im, 1);
+}
+
 static int
 iptv_whip_start_handler
   ( iptv_input_t *mi, iptv_mux_t *im, const char *raw, const url_t *url )
 {
   iptv_whip_priv_t *w;
-  const char *n = raw, *dump;
+  const char *n = raw;
   size_t l;
   int r;
 
@@ -462,14 +520,8 @@ iptv_whip_start_handler
     tvherror(LS_IPTV, "%s - whip: invalid name [%s]", im->mm_nicename, raw);
     return SM_CODE_TUNING_FAILED;
   }
-  w = tvh_calloc(1, sizeof(*w));
+  w = iptv_whip_alloc(im, "whip");
   memcpy(w->name, n, l);
-  w->mux = im;
-  dump = getenv("TVH_WHIP_DUMP");
-  w->dump = dump ? open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
-  tvh_mutex_init(&w->lock, NULL);
-  sbuf_init(&w->sbuf);
-  tvh_pipe(O_NONBLOCK, &w->pipe);
   r = whip_sink_attach(w->name, &iptv_whip_ops, w);
   if (r) {
     if (r == WHIP_ATTACH_BADNAME)
@@ -477,19 +529,60 @@ iptv_whip_start_handler
                im->mm_nicename, w->name);
     else
       tvherror(LS_IPTV, "%s - whip: [%s] is already used by another mux", im->mm_nicename, w->name);
-    close(w->pipe.rd);
-    close(w->pipe.wr);
-    if (w->dump >= 0)
-      close(w->dump);
-    sbuf_free(&w->sbuf);
-    free(w);
+    iptv_whip_free(w, 1);
     return SM_CODE_TUNING_FAILED;
   }
   w->attached = 1;
-  im->im_opaque = w;
-  im->mm_iptv_fd = w->pipe.rd;
-  iptv_input_fd_started(mi, im);
-  iptv_input_mux_started(mi, im, 1);
+  iptv_whip_started(mi, im, w);
+  return 0;
+}
+
+/*
+ * whep://host[:port]/path?query (HTTP) or wheps://... (HTTPS); user:pass@ is sent as HTTP
+ * basic authorization, the custom HTTP headers of the mux (e.g. "Authorization: Bearer
+ * <token>") with every request. The log names the mux by its name, else by host and port:
+ * path and query may carry secrets.
+ */
+static int
+iptv_whep_start_handler
+  ( iptv_input_t *mi, iptv_mux_t *im, const char *raw, const url_t *url0 )
+{
+  iptv_whip_priv_t *w;
+  whep_client_conf_t conf;
+  int tls = strncmp(raw, "wheps://", 8) == 0;
+  char *http;
+  url_t u;
+
+  http = tvh_malloc(strlen(raw) + 2);
+  sprintf(http, "%s%s", tls ? "https" : "http", raw + (tls ? 5 : 4));
+  urlinit(&u);
+  if (urlparse(http, &u) || u.host == NULL || u.host[0] == '\0') {
+    tvherror(LS_IPTV, "%s - whep: invalid URL", im->mm_nicename);
+    urlreset(&u);
+    free(http);
+    return SM_CODE_TUNING_FAILED;
+  }
+  w = iptv_whip_alloc(im, "whep");
+  if (im->mm_iptv_muxname && im->mm_iptv_muxname[0])
+    strlcpy(w->name, im->mm_iptv_muxname, sizeof(w->name));
+  else if (u.port > 0)
+    snprintf(w->name, sizeof(w->name), "%s:%d", u.host, u.port);
+  else
+    strlcpy(w->name, u.host, sizeof(w->name));
+  urlreset(&u);
+  memset(&conf, 0, sizeof(conf));
+  conf.name = w->name;
+  conf.url = http;
+  conf.headers = im->mm_iptv_hdr;
+  conf.verify_peer = ((iptv_network_t *)im->mm_network)->in_ssl_peer_verify;
+  w->client = whep_client_start(&conf, &iptv_whip_ops, w);
+  free(http);
+  if (w->client == NULL) {
+    tvherror(LS_IPTV, "%s - whep: unable to start the client", im->mm_nicename);
+    iptv_whip_free(w, 1);
+    return SM_CODE_TUNING_FAILED;
+  }
+  iptv_whip_started(mi, im, w);
   return 0;
 }
 
@@ -501,15 +594,12 @@ iptv_whip_stop_handler ( iptv_input_t *mi, iptv_mux_t *im )
   if (w == NULL)
     return;
   im->im_opaque = NULL;
-  whip_sink_detach(w->name, w);     /* waits for the callbacks, closes the muxer */
-  iptv_whip_close_mux(w);
-  /* the read end is im->mm_iptv_fd, which iptv_input_close_fds() closes */
-  close(w->pipe.wr);
-  if (w->dump >= 0)
-    close(w->dump);
-  sbuf_free(&w->sbuf);
-  tvh_mutex_destroy(&w->lock);
-  free(w);
+  /* both wait for running callbacks */
+  if (w->client)
+    whep_client_stop(w->client);
+  else
+    whip_sink_detach(w->name, w);
+  iptv_whip_free(w, 0);
 }
 
 static ssize_t
@@ -547,6 +637,14 @@ iptv_whip_init ( void )
       .scheme = "whip",
       .buffer_limit = 5000,
       .start  = iptv_whip_start_handler,
+      .stop   = iptv_whip_stop_handler,
+      .read   = iptv_whip_read,
+      .pause  = iptv_whip_pause,
+    },
+    {
+      .scheme = "whep",
+      .buffer_limit = 5000,
+      .start  = iptv_whep_start_handler,
       .stop   = iptv_whip_stop_handler,
       .read   = iptv_whip_read,
       .pause  = iptv_whip_pause,

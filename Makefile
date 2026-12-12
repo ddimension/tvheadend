@@ -465,6 +465,7 @@ SRCS-WEBRTC = \
 	src/webrtc/webrtc.c \
 	src/webrtc/whep.c \
 	src/webrtc/whep_bwe.c \
+	src/webrtc/whep_client.c \
 	src/webrtc/whep_ice.c \
 	src/webrtc/whep_player.c \
 	src/webrtc/whep_rec.c \
