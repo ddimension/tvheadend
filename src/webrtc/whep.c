@@ -6152,13 +6152,14 @@ static uint32_t whep_ts_period(void);
 
 /*
  * Timeshift period of a prepared subscription: a buffer when the session wants
- * timeshift, so a pause after the promotion works like after a normal tune (with
- * an on-demand timeshift it is only written after the first pause).
+ * timeshift and the timeshift is on demand (written only after the first pause).
+ * A continuous timeshift would fill the shared store with channels nobody watches,
+ * so there prepared channels get none and are not promoted for such a session.
  */
 static uint32_t
 whep_prep_ts_period(whep_session_t *ws)
 {
-  return ws->ws_ts_on ? whep_ts_period() : 0;
+  return ws->ws_ts_on && timeshift_conf.ondemand ? whep_ts_period() : 0;
 }
 
 static whep_sub_t *
