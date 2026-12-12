@@ -59,6 +59,8 @@ OPTIONS=(
   "libopus_static:yes"
   "libxml2:yes"
   "libxml2_static:yes"
+  "libsrt:yes"
+  "libsrt_static:yes"
   "nvenc:no"
   "vaapi:auto"
   "mmal:no"
@@ -689,6 +691,18 @@ if enabled ffmpeg_static; then
     fi
   else
     disable libxml2_static
+  fi
+
+  # libsrt (SRT protocol)
+  if enabled libsrt; then
+    if disabled libsrt_static; then
+      check_pkg srt ">=1.3.0" || die "srt package not found"
+    else
+      check_bin cmake || die "cmake not found"
+      check_cc_lib stdc++ stdcpp || die "libstdc++ not found"
+    fi
+  else
+    disable libsrt_static
   fi
 
   # nvenc

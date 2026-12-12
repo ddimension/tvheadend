@@ -110,6 +110,12 @@ LIBXML2_TB     = $(LIBXML2).tar.xz
 LIBXML2_URL    = https://download.gnome.org/sources/libxml2/$(basename $(LIBXML2_VER))/$(LIBXML2_TB)
 LIBXML2_SHA1   = 84922543f46ec847958871ee9413df04412cc7b9
 
+LIBSRT_VER     = 1.5.7
+LIBSRT         = srt-$(LIBSRT_VER)
+LIBSRT_TB      = $(LIBSRT).tar.gz
+LIBSRT_URL     = https://github.com/Haivision/srt/archive/v$(LIBSRT_VER)/$(LIBSRT_TB)
+LIBSRT_SHA1    = 9622749c674ce24321cb972f0b41087ae7149ff2
+
 FFNVCODEC_VER  = 12.1.14.0
 FFNVCODEC      = nv-codec-headers-$(FFNVCODEC_VER)
 FFNVCODEC_TB   = $(FFNVCODEC).tar.gz
@@ -152,6 +158,8 @@ LIB_FILES := \
 		$(LIB_ROOT)/$(LIBOPUS)/.tvh_build \
 		$(LIB_ROOT)/$(LIBXML2)/.tvh_download \
 		$(LIB_ROOT)/$(LIBXML2)/.tvh_build \
+		$(LIB_ROOT)/$(LIBSRT)/.tvh_download \
+		$(LIB_ROOT)/$(LIBSRT)/.tvh_build \
 		$(LIB_ROOT)/$(FFNVCODEC)/.tvh_download \
 		$(LIB_ROOT)/$(FFNVCODEC)/.tvh_build \
 		$(LIB_ROOT)/$(FFMPEG)/.tvh_download \
@@ -626,6 +634,62 @@ endif
 
 
 # ##############################################################################
+# LIBSRT
+#
+
+ifeq (yes,$(CONFIG_LIBSRT))
+
+EXTLIBS   += libsrt
+PROTOCOLS += libsrt
+
+endif
+
+
+ifeq (yes,$(CONFIG_LIBSRT_STATIC))
+
+$(LIB_ROOT)/$(LIBSRT)/.tvh_download:
+	$(call DOWNLOAD,$(LIBSRT_URL),$(LIB_ROOT)/$(LIBSRT_TB),$(LIBSRT_SHA1))
+	$(call UNTAR,$(LIBSRT_TB),z)
+	@touch $@
+
+# srt.pc requires openssl.pc, which is not in the private pkg-config
+# directory: link the OpenSSL libraries directly
+$(LIB_ROOT)/$(LIBSRT)/.tvh_build: \
+		$(LIB_ROOT)/$(LIBSRT)/.tvh_download
+	mkdir -p $(LIB_ROOT)/$(LIBSRT)/build
+	cd $(LIB_ROOT)/$(LIBSRT)/build && cmake -G "Unix Makefiles" \
+		-DCMAKE_INSTALL_PREFIX="/ffmpeg" \
+		-DCMAKE_INSTALL_LIBDIR=lib \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+		-DENABLE_SHARED=OFF \
+		-DENABLE_STATIC=ON \
+		-DENABLE_APPS=OFF \
+		-DUSE_ENCLIB=openssl-evp \
+		..
+	DESTDIR=$(EBUILDIR) \
+		$(MAKE) -C $(LIB_ROOT)/$(LIBSRT)/build install
+	mv $(EPREFIX)/lib/pkgconfig/srt.pc $(EPREFIX)/lib/pkgconfig/srt.pc.old
+	sed -e '/^Requires.private:/d' \
+	    -e 's,^Libs.private:,Libs.private: -lssl -lcrypto,' \
+		< $(EPREFIX)/lib/pkgconfig/srt.pc.old \
+		> $(EPREFIX)/lib/pkgconfig/srt.pc
+	@touch $@
+
+else
+
+$(LIB_ROOT)/$(LIBSRT)/.tvh_download:
+	@mkdir -p $(LIB_ROOT)/$(LIBSRT)
+	@touch $@
+
+$(LIB_ROOT)/$(LIBSRT)/.tvh_build: \
+	$(LIB_ROOT)/$(LIBSRT)/.tvh_download
+	@touch $@
+
+endif
+
+
+# ##############################################################################
 # NVENC
 #
 
@@ -736,6 +800,7 @@ $(LIB_ROOT)/$(FFMPEG)/.tvh_build: \
 		$(LIB_ROOT)/$(LIBFDKAAC)/.tvh_build \
 		$(LIB_ROOT)/$(LIBOPUS)/.tvh_build \
 		$(LIB_ROOT)/$(LIBXML2)/.tvh_build \
+		$(LIB_ROOT)/$(LIBSRT)/.tvh_build \
 		$(LIB_ROOT)/$(FFNVCODEC)/.tvh_build \
 		$(LIB_ROOT)/$(FFMPEG)/.tvh_download
 	cd $(LIB_ROOT)/$(FFMPEG) && $(CONFIGURE_FFMPEG) \
