@@ -175,6 +175,28 @@ access_ticket_delete(const char *id)
 }
 
 /**
+ * Restart the lifetime of a ticket which is still in use (global_lock held)
+ */
+int
+access_ticket_extend(const char *id)
+{
+  const int64_t lifetime = sec2mono(MINMAX(config.ticket_expires, 30, 3600));
+  access_ticket_t *at;
+
+  if((at = access_ticket_find(id)) == NULL)
+    return -1;
+
+  /* the queue is ordered by expiry, only the first ticket is armed */
+  mtimer_disarm(&at->at_timer);
+  at->at_timer.mti_expire = mclk() + lifetime;
+  TAILQ_REMOVE(&access_tickets, at, at_link);
+  TAILQ_INSERT_TAIL(&access_tickets, at, at_link);
+  access_ticket_rearm();
+
+  return 0;
+}
+
+/**
  *
  */
 access_t *

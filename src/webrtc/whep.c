@@ -1281,6 +1281,8 @@ typedef struct whep_session {
   char                *ws_peer;
   char                *ws_ua;
   access_t            *ws_access;       /* copy of the creator's access */
+  char                *ws_ticket;       /* the ticket the session was created with, kept alive */
+  int64_t              ws_ticket_ext;   /* its last extension (whep_thread) */
   int                  ws_pc;
   int                  ws_dc;           /* control DataChannel, -1 if none */
   int                  ws_dc_offered;   /* the offer has a data m-line (set before the peer runs) */
@@ -6396,6 +6398,7 @@ whep_session_destroy(whep_session_t *ws)
   free(ws->ws_tune_pro);
   free(ws->ws_peer);
   free(ws->ws_ua);
+  free(ws->ws_ticket);
   free(ws);
 }
 
@@ -6863,6 +6866,42 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
 #endif
 }
 
+/*
+ * The ticket a session was created with stays valid while the session lives, so that
+ * the client can reconnect with it (e.g. after a long pause). whep_mutex held; it is
+ * dropped while global_lock is taken (lock order).
+ */
+static void
+whep_tickets_extend(int64_t now)
+{
+  const int64_t ival = sec2mono(MIN(60, MINMAX(config.ticket_expires, 30, 3600) / 2));
+  whep_session_t *ws;
+  char **ids = NULL;
+  int n = 0, max = 0, i;
+
+  TAILQ_FOREACH(ws, &whep_sessions, ws_link) {
+    if (ws->ws_ticket == NULL || now - ws->ws_ticket_ext < ival)
+      continue;
+    ws->ws_ticket_ext = now;
+    if (n == max) {
+      max = max ? max * 2 : 8;
+      ids = tvh_realloc(ids, max * sizeof(ids[0]));
+    }
+    ids[n++] = tvh_strdup(ws->ws_ticket);
+  }
+  if (n == 0)
+    return;
+  tvh_mutex_unlock(&whep_mutex);
+  tvh_mutex_lock(&global_lock);
+  for (i = 0; i < n; i++)
+    access_ticket_extend(ids[i]);
+  tvh_mutex_unlock(&global_lock);
+  for (i = 0; i < n; i++)
+    free(ids[i]);
+  free(ids);
+  tvh_mutex_lock(&whep_mutex);
+}
+
 static void *
 whep_thread(void *aux)
 {
@@ -6945,6 +6984,7 @@ whep_thread(void *aux)
         TAILQ_INSERT_TAIL(&victims, ws, ws_link);
       }
     }
+    whep_tickets_extend(now);
     if (TAILQ_EMPTY(&victims))
       continue;
     tvh_mutex_unlock(&whep_mutex);
@@ -9135,6 +9175,8 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
    * remote description is applied */
   ws = whep_session_alloc(whep_user(hc), chname);
   ws->ws_access = access_copy(hc->hc_access);
+  if (hc->hc_auth_type == HC_AUTH_TICKET && http_arg_get(&hc->hc_req_args, "ticket"))
+    ws->ws_ticket = tvh_strdup(http_arg_get(&hc->hc_req_args, "ticket"));
   ws->ws_peer = tvh_strdup(hc->hc_peer_ipstr);
   ws->ws_ua = tvh_strdup(http_arg_get(&hc->hc_args, "User-Agent") ?: "");
   memcpy(ws->ws_ac, audio.ac, sizeof(ws->ws_ac));

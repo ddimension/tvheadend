@@ -268,6 +268,11 @@ access_t *access_ticket_verify2(const char *id, const char *resource);
 int access_ticket_delete(const char *ticket_id);
 
 /**
+ * Restart the lifetime of a ticket which is still in use
+ */
+int access_ticket_extend(const char *ticket_id);
+
+/**
  * Free the access structure
  */
 void access_destroy(access_t *a);
