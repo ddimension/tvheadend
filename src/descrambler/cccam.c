@@ -107,7 +107,9 @@ typedef struct cccam {
 
   uint8_t cccam_busy;
   int64_t cccam_busy_since;
+  uint8_t cccam_busy_ecm;       /* the outstanding request is an ECM (not an EMM) */
   uint8_t cccam_drain;          /* discard the reply of a request whose service is gone */
+  int64_t cccam_drain_since;
 
   struct cccam_crypt_block sendblock;
   struct cccam_crypt_block recvblock;
@@ -140,14 +142,22 @@ static inline const char *cccam_get_build_str(cccam_t *cccam)
 /**
  *
  */
-static inline int cccam_set_busy(cccam_t *cccam)
+#define CCCAM_DRAIN_TIMEOUT sec2mono(5)
+
+static inline int cccam_set_busy(cccam_t *cccam, int ecm)
 {
   if (cccam->cccam_extended)
     return 0;
-  if (cccam->cccam_busy)
-    return 1;
+  if (cccam->cccam_busy) {
+    /* the reply of a stopped service's ECM is drained, but not forever */
+    if (!cccam->cccam_drain ||
+        mclk() - cccam->cccam_drain_since < CCCAM_DRAIN_TIMEOUT)
+      return 1;
+    cccam->cccam_drain = 0;
+  }
   cccam->cccam_busy = 1;
   cccam->cccam_busy_since = mclk();
+  cccam->cccam_busy_ecm = ecm;
   return 0;
 }
 
@@ -830,7 +840,7 @@ cccam_send_ecm(void *cc, cc_service_t *ct, cc_ecm_section_t *es,
     return -1;
   }
 
-  if (cccam_set_busy(cccam)) {
+  if (cccam_set_busy(cccam, 1)) {
     tvhinfo(cccam->cc_subsys, "%s: Ignore ECM request %02X (server is busy)",
             cccam->cc_name, msg[0]);
     cccam_busy_timeout(cccam);
@@ -883,7 +893,7 @@ cccam_send_emm(void *cc, cc_service_t *ct, cc_card_data_t *pcard,
     return;
   }
 
-  if (cccam_set_busy(cccam)) {
+  if (cccam_set_busy(cccam, 0)) {
     tvhinfo(cccam->cc_subsys, "%s: Ignore EMM request %02X (server is busy)",
             cccam->cc_name, msg[0]);
     cccam_busy_timeout(cccam);
@@ -908,8 +918,6 @@ cccam_send_emm(void *cc, cc_service_t *ct, cc_card_data_t *pcard,
   buf[10] = card_id & 0xff;
   buf[11] = len;
   memcpy(buf + 12, msg, len);
-
-  cccam_set_busy(cccam);
 
   cccam_send_msg(cccam, MSG_EMM_REQUEST, buf, 12 + len, 1, seq, card_id);
 }
@@ -948,10 +956,14 @@ cccam_no_services(void *cc)
 {
   cccam_t *cccam = cc;
 
-  /* a non-extended request is still outstanding: its reply carries no
-   * sequence number, so drop it instead of matching it to the next service */
-  if (cccam->cccam_busy && !cccam->cccam_extended)
+  /* a non-extended ECM is still outstanding: its reply carries no sequence
+   * number, so it is drained (requests stay serialised until it arrives)
+   * instead of being matched to the next service */
+  if (cccam->cccam_busy && cccam->cccam_busy_ecm && !cccam->cccam_extended) {
     cccam->cccam_drain = 1;
+    cccam->cccam_drain_since = mclk();
+    return;
+  }
   cccam_unset_busy(cccam);
 }
 
