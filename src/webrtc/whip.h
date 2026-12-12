@@ -23,7 +23,10 @@
 
 struct http_connection;
 
-/* Registers POST /whip/<name>, PATCH/DELETE /whip/<name>/<id> */
+/*
+ * Registers POST /whip/<name>, PATCH/DELETE /whip/<name>/<id> when a
+ * consumer exists (whip_sink_available() was called before)
+ */
 void whip_init(void);
 
 /* Tears down all publishers; must not be called with global_lock held */
@@ -76,6 +79,9 @@ typedef struct whip_sink_ops {
 
 #define WHIP_ATTACH_BUSY     -1     /* the name already has a consumer */
 #define WHIP_ATTACH_BADNAME  -2     /* not a valid name */
+
+/* the consumer is built in: called by its init, before whip_init() */
+void whip_sink_available(void);
 
 /* 0 or one of the WHIP_ATTACH_ errors */
 int  whip_sink_attach(const char *name, const whip_sink_ops_t *ops, void *opaque);

@@ -43,6 +43,8 @@ AUD, Ogg Opus or raw mu-law).
 * Audio and video are synchronized by the arrival time of the first frames
   (RTCP sender reports are not evaluated), so the lip sync is as good as the
   publisher's own latency difference between audio and video.
+* The endpoint exists only in builds with IPTV and libavcodec 59 or newer
+  (the `whip://` input needs them).
 * Lost RTP packets are not retransmitted (no NACK); use a good network or
   rely on the next key frame.
 * B-frames are not supported (timestamps are decode timestamps).

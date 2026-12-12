@@ -81,6 +81,7 @@ struct whip_session {
   int              ws_pc, ws_vtr, ws_atr;
   whip_stream_info_t ws_info;
   char             ws_mid0[32];
+  char             ws_ufrag[260];    /* ICE username fragment of the offer */
   int64_t          ws_created, ws_t0;
 
   tvh_mutex_t      ws_mutex;
@@ -100,6 +101,8 @@ static tvh_mutex_t whip_mutex;
 static tvh_cond_t  whip_cond;
 static pthread_t   whip_tid;
 static int         whip_running, whip_exit;
+static int         whip_handlers;     /* HTTP requests in progress */
+static int         whip_has_sink;     /* a consumer can take the media */
 
 /* names ---------------------------------------------------------------- */
 
@@ -464,7 +467,7 @@ whip_http_options(http_connection_t *hc)
   char *link = NULL;
   int n;
 
-  if (!http_access_verify(hc, ACCESS_WHIP_PUBLISH)) {
+  if (whip_running && !http_access_verify(hc, ACCESS_WHIP_PUBLISH)) {
     n = whep_ice_current("whip", srv, WHEP_ICE_MAX);
     link = n > 0 ? whep_ice_link(srv, n) : NULL;
   }
@@ -480,6 +483,28 @@ whip_user(http_connection_t *hc)
 {
   const char *u = http_username(hc);
   return u ?: "";
+}
+
+/* the first a=ice-ufrag of an SDP (empty if none) */
+static void
+whip_sdp_ufrag(const char *sdp, char *buf, size_t size)
+{
+  const char *p = sdp;
+  size_t n;
+
+  buf[0] = '\0';
+  while ((p = strstr(p, "a=ice-ufrag:")) != NULL) {
+    if (p == sdp || p[-1] == '\n') {
+      p += 12;
+      n = strcspn(p, "\r\n");
+      if (n < size) {
+        memcpy(buf, p, n);
+        buf[n] = '\0';
+      }
+      return;
+    }
+    p += 12;
+  }
 }
 
 static void
@@ -522,6 +547,7 @@ whip_post(http_connection_t *hc, const char *name)
     return err[0] ? HTTP_STATUS_NOT_ACCEPTABLE : HTTP_STATUS_BAD_REQUEST;
   }
   strlcpy(ws->ws_mid0, mid0, sizeof(ws->ws_mid0));
+  whip_sdp_ufrag(sdp, ws->ws_ufrag, sizeof(ws->ws_ufrag));
 
   uuid_random(id, sizeof(id));
   bin2hex(ws->ws_id, sizeof(ws->ws_id), id, sizeof(id));
@@ -694,7 +720,7 @@ whip_patch(http_connection_t *hc, whip_session_t *ws)
     if (strncmp(line, "a=mid:", 6) == 0)
       strlcpy(midbuf, line + 6, sizeof(midbuf));
     else if (strncmp(line, "a=ice-ufrag:", 12) == 0)
-      restart = 1;
+      restart |= !ws->ws_ufrag[0] || strcmp(line + 12, ws->ws_ufrag) != 0;
   }
   free(body);
   if (restart)
@@ -715,7 +741,7 @@ whip_patch(http_connection_t *hc, whip_session_t *ws)
 }
 
 static int
-whip_request(http_connection_t *hc, const char *remain, void *opaque)
+whip_request0(http_connection_t *hc, const char *remain)
 {
   char *name, *id, *s;
   whip_session_t *ws;
@@ -760,6 +786,30 @@ whip_request(http_connection_t *hc, const char *remain, void *opaque)
   whip_session_destroy(ws);
   whip_reply(hc, HTTP_STATUS_OK, NULL, NULL, NULL);
   return 0;
+}
+
+/*
+ * A handler may own sessions which are not (or no longer) listed and use
+ * their entries: whip_done() waits for all of them before it frees anything.
+ */
+static int
+whip_request(http_connection_t *hc, const char *remain, void *opaque)
+{
+  int rc;
+
+  tvh_mutex_lock(&whip_mutex);
+  if (whip_exit) {
+    tvh_mutex_unlock(&whip_mutex);
+    return HTTP_STATUS_SERVICE;
+  }
+  whip_handlers++;
+  tvh_mutex_unlock(&whip_mutex);
+  rc = whip_request0(hc, remain);
+  tvh_mutex_lock(&whip_mutex);
+  if (--whip_handlers == 0)
+    tvh_cond_signal(&whip_cond, 1);
+  tvh_mutex_unlock(&whip_mutex);
+  return rc;
 }
 
 /* consumer ------------------------------------------------------------- */
@@ -823,12 +873,22 @@ whip_sink_detach(const char *name, void *opaque)
 /* init/done ------------------------------------------------------------ */
 
 void
+whip_sink_available(void)
+{
+  whip_has_sink = 1;
+}
+
+void
 whip_init(void)
 {
   http_path_t *hp;
 
   tvh_mutex_init(&whip_mutex, NULL);
   tvh_cond_init(&whip_cond, 1);
+  if (!whip_has_sink) {
+    tvhinfo(LS_WEBRTC, "whip: ingest disabled (needs IPTV and libavcodec 59 or newer)");
+    return;
+  }
   whip_exit = 0;
   whip_running = 1;
   tvh_thread_create(&whip_tid, NULL, whip_thread, NULL, "whip");
@@ -852,11 +912,9 @@ whip_done(void)
 
   tvh_mutex_lock(&whip_mutex);
   whip_running = 0;
+  while (whip_handlers > 0)            /* no new ones: whip_exit is set */
+    tvh_cond_wait(&whip_cond, &whip_mutex);
   while ((ws = TAILQ_FIRST(&whip_sessions)) != NULL) {
-    if (ws->ws_negotiating) {          /* the POST handler still uses it */
-      tvh_cond_timedwait(&whip_cond, &whip_mutex, getmonoclock() + 50000);
-      continue;
-    }
     TAILQ_REMOVE(&whip_sessions, ws, ws_link);
     tvh_mutex_unlock(&whip_mutex);
     whip_session_destroy(ws);

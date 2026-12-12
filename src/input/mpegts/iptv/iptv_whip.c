@@ -552,6 +552,7 @@ iptv_whip_init ( void )
     },
   };
   iptv_handler_register(ih, ARRAY_SIZE(ih));
+  whip_sink_available();
 }
 
 #else
