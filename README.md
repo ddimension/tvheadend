@@ -81,6 +81,18 @@ Running on Linux
 
 Instructions for popular distributions are in our public [documentation](https://docs.tvheadend.org/documentation/installation/linux).
 
+Running with TLS
+----------------
+
+Tvheadend can serve the web interface, API, streaming and HTSP over TLS itself,
+without a reverse proxy. For a quick test:
+
+	$ ./build.linux/tvheadend --https_port 9443 --htsps_port 9444 \
+	      --tls_cert fullchain.pem --tls_key privkey.pem
+
+The plain ports stay open unless `--tls_only` is given. The certificate files
+are re-read automatically when they change. See [docs/markdown/tls.md](docs/markdown/tls.md).
+
 Running in Docker
 -----------------
 

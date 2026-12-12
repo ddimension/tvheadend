@@ -27,11 +27,15 @@
 #include <sys/socket.h>
 #include <ifaddrs.h>
 #include <netdb.h>
+#ifdef __linux__
+#include <sys/sendfile.h>
+#endif
 
 #include "tvheadend.h"
 #include "tcp.h"
 #include "tvhpoll.h"
 #include "notify.h"
+#include "tcp_tls.h"
 #include "access.h"
 #include "dvr/dvr.h"
 #define COMPAT_IPTOS
@@ -275,6 +279,47 @@ tcp_write_queue(int fd, htsbuf_queue_t *q)
 
 
 /**
+ * One read() on a connection, TLS aware. Returns like read().
+ */
+static ssize_t
+tcp_recv_some(int fd, void *buf, size_t len)
+{
+  tls_conn_t *c = tls_conn_lookup(fd);
+  ssize_t r;
+
+  if (c)
+    return tls_conn_read(c, buf, len, -1);
+  do {
+    r = read(fd, buf, len);
+  } while (r < 0 && ERRNO_AGAIN(errno));
+  return r;
+}
+
+/**
+ * Read exactly len bytes (like recv MSG_WAITALL). Returns bytes read,
+ * which is short only at end of stream or on error (-1 if nothing).
+ */
+static ssize_t
+tcp_recv_all(int fd, void *buf, size_t len)
+{
+  tls_conn_t *c = tls_conn_lookup(fd);
+  size_t tot = 0;
+  ssize_t r;
+
+  if (c == NULL)
+    return recv(fd, buf, len, MSG_WAITALL);
+  while (tot < len) {
+    r = tls_conn_read(c, (char *)buf + tot, len - tot, -1);
+    if (r < 0)
+      return tot ? (ssize_t)tot : -1;
+    if (r == 0)
+      break;
+    tot += r;
+  }
+  return tot;
+}
+
+/**
  *
  */
 static int
@@ -289,9 +334,7 @@ tcp_fill_htsbuf_from_fd(int fd, htsbuf_queue_t *hq)
 
     if(c > 0) {
 
-      do {
-        r = read(fd, hd->hd_data + hd->hd_data_len, c);
-      } while (r < 0 && ERRNO_AGAIN(errno));
+      r = tcp_recv_some(fd, hd->hd_data + hd->hd_data_len, c);
       if(r < 1)
 	return -1;
 
@@ -306,9 +349,7 @@ tcp_fill_htsbuf_from_fd(int fd, htsbuf_queue_t *hq)
   hd->hd_data_size = 1000;
   hd->hd_data = tvh_malloc(hd->hd_data_size);
 
-  do {
-    r = read(fd, hd->hd_data, hd->hd_data_size);
-  } while (r < 0 && ERRNO_AGAIN(errno));
+  r = tcp_recv_some(fd, hd->hd_data, hd->hd_data_size);
   if(r < 1) {
     free(hd->hd_data);
     free(hd);
@@ -363,7 +404,7 @@ tcp_read_data(int fd, char *buf, const size_t bufsize, htsbuf_queue_t *spill)
   if(tot == bufsize)
     return 0;
 
-  x = recv(fd, buf + tot, bufsize - tot, MSG_WAITALL);
+  x = tcp_recv_all(fd, buf + tot, bufsize - tot);
   if(x != bufsize - tot)
     return -1;
 
@@ -376,7 +417,7 @@ tcp_read_data(int fd, char *buf, const size_t bufsize, htsbuf_queue_t *spill)
 int
 tcp_read(int fd, void *buf, size_t len)
 {
-  int x = recv(fd, buf, len, MSG_WAITALL);
+  int x = tcp_recv_all(fd, buf, len);
 
   if(x == -1)
     return errno;
@@ -396,6 +437,20 @@ tcp_read_timeout(int fd, void *buf, size_t len, int timeout)
   struct pollfd fds;
 
   assert(timeout > 0);
+
+  if (tls_conn_lookup(fd)) {
+    tls_conn_t *c = tls_conn_lookup(fd);
+    ssize_t r;
+    while (tot != len) {
+      r = tls_conn_read(c, (char *)buf + tot, len - tot, timeout);
+      if (r < 0)
+        return errno == ETIMEDOUT ? ETIMEDOUT : (errno ?: ECONNRESET);
+      if (r == 0)
+        return ECONNRESET;
+      tot += r;
+    }
+    return 0;
+  }
 
   fds.fd = fd;
   fds.events = POLLIN;
@@ -432,6 +487,56 @@ tcp_read_timeout(int fd, void *buf, size_t len, int timeout)
 }
 
 /**
+ * send(MSG_DONTWAIT) that also works on TLS connections
+ */
+ssize_t
+tcp_send_nb(int fd, const void *buf, size_t len, int more)
+{
+  tls_conn_t *c = tls_conn_lookup(fd);
+
+  if (c)
+    return tls_conn_send_nb(c, buf, len);
+  return send(fd, buf, len, MSG_DONTWAIT | (more ? MSG_MORE : 0));
+}
+
+/**
+ * Send up to count bytes of infd (from its current position) to fd.
+ * Plain sockets use sendfile(); TLS connections use kernel TLS
+ * (SSL_sendfile) when active and read()+SSL_write() otherwise.
+ * Returns bytes sent or -1.
+ */
+ssize_t
+tcp_sendfile(int fd, int infd, size_t count)
+{
+  tls_conn_t *c = tls_conn_lookup(fd);
+
+  if (c)
+    return tls_conn_sendfile(c, infd, count);
+#if defined(PLATFORM_LINUX)
+  return sendfile(fd, infd, NULL, count);
+#else
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+int
+tcp_is_tls(int fd)
+{
+  return tls_conn_lookup(fd) != NULL;
+}
+
+/**
+ * Close a connection socket, ending the TLS session first if any
+ */
+int
+tcp_close(int fd)
+{
+  tls_close(fd);
+  return close(fd);
+}
+
+/**
  *
  */
 int
@@ -439,6 +544,11 @@ tcp_socket_dead(int fd)
 {
   int err = 0;
   socklen_t errlen = sizeof(err);
+  tls_conn_t *tc = tls_conn_lookup(fd);
+
+  /* a TLS peer ends with an alert record, so peeking cannot see the FIN */
+  if (tc)
+    return tls_conn_dead(tc) ? -EIO : 0;
 
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen))
     return -errno;
@@ -760,15 +870,24 @@ tcp_server_start(void *aux)
   to.tv_usec =  0;
   setsockopt(tsl->fd, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof(to));
 
+  /* TLS handshake: done here, in the connection's own thread and before
+   * the global lock is taken, so a slow or hostile client cannot stall
+   * anything but its own thread. */
+  if (tsl->ops.tls && tls_accept(tsl->fd, tsl->ops.tls_http, 10000)) {
+    close(tsl->fd);
+    tsl->ops.start = NULL;
+  }
+
   /* Start */
   time(&tsl->started);
   tvh_mutex_lock(&global_lock);
   tsl->id = ++tcp_server_launch_id;
   if (!tsl->id) tsl->id = ++tcp_server_launch_id;
-  tsl->ops.start(tsl->fd, &tsl->opaque, &tsl->peer, &tsl->self);
+  if (tsl->ops.start)
+    tsl->ops.start(tsl->fd, &tsl->opaque, &tsl->peer, &tsl->self);
 
   /* Stop */
-  if (tsl->ops.stop) tsl->ops.stop(tsl->opaque);
+  if (tsl->ops.start && tsl->ops.stop) tsl->ops.stop(tsl->opaque);
   LIST_REMOVE(tsl, alink);
   LIST_INSERT_HEAD(&tcp_server_join, tsl, jlink);
   tvh_mutex_unlock(&global_lock);

@@ -28,6 +28,7 @@ Appendices
 
   - [Appendix 1 - URL syntax (Exports)](url)
   - [Appendix 2 - FAQ](faqs)
+  - [Appendix 3 - TLS (HTTPS / HTSPS)](tls)
   - [Appendix 3 - Command-line Options](cmdline_options)
   - [Appendix 4 - Updating this documentation](doc_update)
   - [Appendix 5 - Markdown Cribsheet](markdown_cribsheet)

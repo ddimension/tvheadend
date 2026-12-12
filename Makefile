@@ -236,6 +236,7 @@ SRCS-1 = \
 	src/tvhvfs.c \
 	src/access.c \
 	src/tcp.c \
+	src/tcp_tls.c \
 	src/udp.c \
 	src/udp_stream.c \
 	src/url.c \

@@ -1422,7 +1422,7 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
       ustream->us_global_lock = &global_lock;
       udp_stream_run(ustream);
       http_output_html(hc);
-      close(hc->hc_fd);
+      tcp_close(hc->hc_fd);
       return 0;
     }
   }
@@ -1671,7 +1671,7 @@ udp_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
       ustream->us_global_lock = &global_lock;
       udp_stream_run(ustream);
       http_output_html(hc);
-      close(hc->hc_fd);
+      tcp_close(hc->hc_fd);
       return 0;
     }
   }
@@ -1798,7 +1798,7 @@ stop_udp_stream(http_connection_t *hc, const char *remain, void *opaque) {
   }
 
   http_output_html(hc);
-  close(hc->hc_fd);
+  tcp_close(hc->hc_fd);
   return 0;
 }
 
@@ -2492,18 +2492,26 @@ http_serve_file(http_connection_t *hc, const char *fname,
     while(content_len > 0) {
       chunk = MIN(1024 * ((stats ? 1 : 1024) * 1024), content_len);
 #if defined(PLATFORM_LINUX)
-      r = sendfile(hc->hc_fd, fd, NULL, chunk);
+      r = tcp_sendfile(hc->hc_fd, fd, chunk);
       if (r < 0) {
         ret = -1;
         break;
       }
 #elif defined(PLATFORM_FREEBSD)
+      if (tcp_is_tls(hc->hc_fd)) {
+        r = tcp_sendfile(hc->hc_fd, fd, chunk);
+        ret = r < 0 ? -1 : 0;
+      } else
       ret = sendfile(fd, hc->hc_fd, o, chunk, NULL, &r, 0);
       if (ret < 0)
         break;
       o += r;
 #elif defined(PLATFORM_DARWIN)
       r = chunk;
+      if (tcp_is_tls(hc->hc_fd)) {
+        r = tcp_sendfile(hc->hc_fd, fd, chunk);
+        ret = r < 0 ? -1 : 0;
+      } else
       ret = sendfile(fd, hc->hc_fd, o, &r, NULL, 0);
       if (ret < 0)
         break;
