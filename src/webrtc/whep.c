@@ -6935,7 +6935,7 @@ whep_session_alloc(const char *username, const char *channel)
   ws->ws_early = 1;
   ws->ws_audio_first = 1;
   ws->ws_standby_ok = 1;
-  ws->ws_ts_on = 1;
+  ws->ws_ts_on = 0;            /* a timeshift buffer only for clients which ask for it */
   ws->ws_speed = ws->ws_rate = 100;
   ws->ws_dir = 1;
   ws->ws_pos = ws->ws_ts_start = ws->ws_ts_end = PTS_UNSET;

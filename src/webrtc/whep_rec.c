@@ -2141,7 +2141,7 @@ rec_reader_thread(void *aux)
   int *fd = rec_open(r);
   int64_t fpos = 0, last_status = 0, last_busy = 0, next_trick = 0, now, due;
   int64_t tpos = 0, trick_last = -1;
-  int at_eof = 0, eof_sent = 0, busy = 1, read_err = 0, i;
+  int at_eof = 0, eof_sent = 0, busy = 1, read_err = 0, seeked = 0, i;
   int64_t drain_until = 0;
   int64_t cur_t = -1;
   int64_t start_ms = r->r_start_ms;
@@ -2243,7 +2243,7 @@ rec_reader_thread(void *aux)
           tvh_mutex_lock(&r->r_mutex);
           tvh_mutex_unlock(&r->r_mutex);
           rec_goto_t(r, fd, r->r_pos_ms, &fpos, 0, 0);
-          at_eof = eof_sent = 0;
+          at_eof = eof_sent = seeked = 0;
         }
         tvh_mutex_lock(&r->r_mutex);
       } else {
@@ -2277,6 +2277,7 @@ rec_reader_thread(void *aux)
       if (rec_goto_t(r, fd, t, &fpos, r->r_trick, 1) >= 0) {
         cur_t = -1;
         at_eof = eof_sent = 0;
+        seeked = 1;
       }
       tvh_mutex_lock(&r->r_mutex);
       r->r_seeking = 0;
@@ -2378,7 +2379,7 @@ rec_reader_thread(void *aux)
           tvh_mutex_unlock(&r->r_mutex);
           rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, WHEP_REC_SPEED_AUTO + 100));
           rec_goto_e(r, &e, ni, fd, &fpos, 0, 0);
-          at_eof = eof_sent = 0;
+          at_eof = eof_sent = seeked = 0;
         }
         tvh_mutex_lock(&r->r_mutex);
         continue;
@@ -2502,6 +2503,18 @@ trick_wait:
         break;
       }
       eof_sent = 1;
+      if (seeked && !r->r_played && r->r_nidx > 0 && r->r_seg_t_ms < r->r_idx[r->r_nidx - 1].t_ms) {
+        /* a seek inside the recording gave nothing: an error, the reader waits for another seek */
+        streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
+
+        tvhwarn(LS_WEBRTC, "whep: recording %s: nothing playable after the seek to %"PRId64" ms",
+                r->r_uuid, r->r_seg_t_ms);
+        sk->type = SMT_SKIP_ERROR;
+        tvh_mutex_unlock(&r->r_mutex);
+        rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
+        tvh_mutex_lock(&r->r_mutex);
+        continue;
+      }
       tvh_mutex_unlock(&r->r_mutex);
       rec_status(r);
       if (r->r_ops && r->r_ops->eof)
