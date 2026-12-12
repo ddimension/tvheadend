@@ -434,6 +434,37 @@ int vainfo_init(int show_log)
 }
 
 /**
+ * VAINFO H.264 encoder is available in low power mode only.
+ *
+ * @note
+ * Works without vainfo_probe_enabled: probes the device on first use.
+ */
+int vainfo_h264_low_power_only(void)
+{
+#if ENABLE_VAAPI
+    if (!init_done && vainfo_init(VAINFO_DONT_SHOW_LOGS))
+        return 0;
+    return !encoder_h264_isavailable && encoder_h264lp_isavailable;
+#else
+    return 0;
+#endif
+}
+
+/**
+ * VAINFO H.265 encoder is available in low power mode only.
+ */
+int vainfo_hevc_low_power_only(void)
+{
+#if ENABLE_VAAPI
+    if (!init_done && vainfo_init(VAINFO_DONT_SHOW_LOGS))
+        return 0;
+    return !encoder_hevc_isavailable && encoder_hevclp_isavailable;
+#else
+    return 0;
+#endif
+}
+
+/**
  * VAINFO Encoder availablity.
  *
  * @note

@@ -433,6 +433,16 @@ tvh_video_context_encode(TVHContext *self, AVFrame *avframe)
                         avframe->pts, self->pts);
         return AVERROR(EAGAIN);
     }
+    /* the picture type of the decoded frame must not leak into the encoder
+     * (it is taken as a request for a frame type, like ffmpeg(1) does it) */
+    avframe->pict_type = AV_PICTURE_TYPE_NONE;
+    if (self->stream && self->stream->transcoder &&
+        __atomic_exchange_n(&self->stream->transcoder->force_keyframe, 0,
+                            __ATOMIC_RELAXED)) {
+        /* keyframe on demand (e.g. WebRTC PLI): the encoder emits an IDR */
+        avframe->pict_type = AV_PICTURE_TYPE_I;
+    }
+
     self->pts = avframe->pts;
 #if LIBAVUTIL_VERSION_MAJOR > 58 || (LIBAVUTIL_VERSION_MAJOR == 58 && LIBAVUTIL_VERSION_MINOR > 2)
     if (avframe->flags & AV_FRAME_FLAG_INTERLACED) {

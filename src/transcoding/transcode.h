@@ -36,6 +36,17 @@ transcoder_create(streaming_target_t *output,
 void
 transcoder_destroy(streaming_target_t *st);
 
+/* ask the video encoders of the transcoder (as returned by
+ * transcoder_create) for an IDR frame; callable from any thread */
+void
+transcoder_request_keyframe(streaming_target_t *st);
+
+
+/* the audio stream the transcoder converts: cb returns the es_index of the stream to take
+ * (called in the transcoder thread with the start message), -1 for the profile's own choice */
+void
+transcoder_set_audio_select(streaming_target_t *st,
+                            int (*cb)(void *opaque, const streaming_start_t *ss), void *opaque);
 
 /* module level ============================================================= */
 

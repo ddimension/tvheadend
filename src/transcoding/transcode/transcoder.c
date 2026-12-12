@@ -158,6 +158,17 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
         }
     }
 
+    /* the owner of the transcoder knows better (language, codec quality) */
+    if (self->audio_select && (i = self->audio_select(self->audio_select_opaque, ss_src)) >= 0) {
+        for (j = 0; j < ss_src->ss_num_components; j++)
+            if (ss_src->ss_components[j].es_index == i &&
+                ssc_get_media_type(&ss_src->ss_components[j]) == AVMEDIA_TYPE_AUDIO) {
+                audio_pindex[0] = j;
+                audio_pindex[1] = audio_pindex[2] = -1;
+                break;
+            }
+    }
+
     /* select the preferred audio stream */
     for (i = 0; i < ARRAY_SIZE(audio_pindex); i++) {
         if (audio_pindex[i] >= 0) {

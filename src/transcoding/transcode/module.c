@@ -44,6 +44,27 @@ transcoder_destroy(streaming_target_t *st)
 }
 
 
+void
+transcoder_request_keyframe(streaming_target_t *st)
+{
+    if (st)
+        __atomic_store_n(&((TVHTranscoder *)st)->force_keyframe, 1, __ATOMIC_RELAXED);
+}
+
+
+void
+transcoder_set_audio_select(streaming_target_t *st,
+                            int (*cb)(void *opaque, const streaming_start_t *ss), void *opaque)
+{
+    TVHTranscoder *tc = (TVHTranscoder *)st;
+
+    if (tc) {
+        tc->audio_select_opaque = opaque;
+        tc->audio_select = cb;
+    }
+}
+
+
 /* module level ============================================================= */
 
 void

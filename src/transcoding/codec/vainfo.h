@@ -102,6 +102,12 @@
  */
 int vainfo_init(int show_log);
 
+/* 1: the H.264 encoder is only available in low power mode */
+int vainfo_h264_low_power_only(void);
+
+/* 1: the H.265 encoder is only available in low power mode */
+int vainfo_hevc_low_power_only(void);
+
 
 /**
  * VAINFO Encoder availablity.
