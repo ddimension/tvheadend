@@ -5,12 +5,15 @@
 # add it with `git add -f`).
 name: Debian package (trixie amd64)
 
+# Builds only when needed: on a release-* tag or a manual start (not on every push).
 on:
   push:
-    branches: [whep]
     tags: ['release-*']
-  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: deb-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
