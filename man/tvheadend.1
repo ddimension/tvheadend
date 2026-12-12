@@ -93,6 +93,21 @@ Specify alternative HTSP port (default 9982).
 \fB\-\-htsp_port2
 Specify extra HTSP port.
 .TP
+\fB\-\-https_port
+Specify the HTTPS (HTTP over TLS) port. Requires a certificate.
+.TP
+\fB\-\-htsps_port
+Specify the HTSPS (HTSP over TLS) port. Requires a certificate.
+.TP
+\fB\-\-tls_cert
+PEM encoded certificate (chain) file for TLS.
+.TP
+\fB\-\-tls_key
+PEM encoded private key file for TLS (default: same file as the certificate).
+.TP
+\fB\-\-tls_only
+Do not open the plain HTTP and HTSP ports; serve only the TLS ports.
+.TP
 \fB\-\-useragent
 Specify User-Agent header for the http client.
 .TP
