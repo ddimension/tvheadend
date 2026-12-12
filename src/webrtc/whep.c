@@ -1219,6 +1219,7 @@ typedef struct whep_sub {
   int                  su_transcode;
   int                  su_vtc;
   int                  su_vcodec;          /* codec of the video this subscription delivers */
+  int                  su_vout;            /* recording: the video codec of the profile at the start */
   int                  su_bdet;            /* detect B frames when activated */
   int                  su_explicit;        /* the profile is the client's choice */
   int                  su_atc_ok;          /* the profile takes the audio bitrate (Opus 64 kbit/s) */
@@ -1267,7 +1268,7 @@ typedef struct whep_session {
   int                  ws_pc;
   int                  ws_dc;           /* control DataChannel, -1 if none */
   int                  ws_dc_offered;   /* the offer has a data m-line (set before the peer runs) */
-  htsmsg_t            *ws_start_pend;   /* the last start event (and its audio events) for a control
+  htsmsg_t            *ws_start_pend;   /* the last start event (its audio, timeline events) for a control
                                            channel which is not there yet (ws_mutex) */
   int                  ws_in_list;
 
@@ -1672,9 +1673,9 @@ whep_dc_send_str(whep_session_t *ws, const char *str)
 }
 
 /*
- * ws_mutex must be held: the start event (first) and the audio events which follow it. Before
- * the offered control channel is there they wait for it (the start of a recording may not wait
- * that long), only the ones of the last start.
+ * ws_mutex must be held: the start event (first) and the audio and timeline events which follow
+ * it. Before the offered control channel is there they wait for it (the start of a recording may
+ * not wait that long), only the ones of the last start.
  */
 static void
 whep_dc_send_start(whep_session_t *ws, const char *str, int first)
@@ -2053,7 +2054,7 @@ whep_timeline_event(whep_session_t *ws, int64_t from_tl)
            "\"pts0\":%"PRId64",\"rate\":%d,\"dir\":%d}", ws->ws_epoch, from_tl,
            ws->ws_base_pts - ws->ws_dir * ws->ws_tl_base * ws->ws_rate / 100,
            ws->ws_rate, ws->ws_dir);
-  whep_dc_send_str(ws, ev);
+  whep_dc_send_start(ws, ev, 0);
 }
 
 /*
@@ -2821,7 +2822,7 @@ whep_send_burst(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
     snprintf(ev, sizeof(ev), "{\"type\":\"timeline\",\"epoch\":%u,\"from_tl\":%"PRId64","
              "\"pts0\":%"PRId64",\"rate\":%d,\"dir\":1}", ws->ws_epoch, tl,
              pts - tl * rate / 100, rate);
-    whep_dc_send_str(ws, ev);
+    whep_dc_send_start(ws, ev, 0);
     ws->ws_hold_until = getmonoclock() + WHEP_TL_HOLD;
   }
 
@@ -5340,7 +5341,7 @@ whep_mbb_feed(whep_session_t *ws, whep_sub_t *su)
   snprintf(ev, sizeof(ev), "{\"type\":\"timeline\",\"epoch\":%u,\"from_tl\":%"PRId64","
            "\"pts0\":%"PRId64",\"rate\":%d,\"dir\":%d}", ws->ws_epoch, ws->ws_tl_base,
            ws->ws_base_pts - ws->ws_dir * ws->ws_tl_base * ws->ws_rate / 100, ws->ws_rate, ws->ws_dir);
-  whep_dc_send_str(ws, ev);
+  whep_dc_send_start(ws, ev, 0);
   ws->ws_hold_until = getmonoclock() + WHEP_TL_HOLD;
   ws->ws_mbb_feed = 1;
   TAILQ_FOREACH(pr, &su->su_gop, pr_link)
@@ -5369,6 +5370,7 @@ whep_activate_locked(whep_session_t *ws, whep_sub_t *su)
 
   ws->ws_epoch++;
   ws->ws_cur = su;
+  ws->ws_switch_tc = 0;         /* a request of the previous subscription (its start below asks again) */
   ws->ws_sub_failed = 0;
   ws->ws_nosub_since = 0;
   ws->ws_signal_last = 0;
@@ -5855,9 +5857,17 @@ static streaming_target_t *
 whep_rec_ev_rebuild(void *opaque)
 {
   whep_sub_t *su = opaque;
+  profile_t *pro = profile_find_by_uuid(su->su_prouuid);
 
   profile_chain_close(&su->su_prch);
   su->su_prch_open = 0;
+  /* the profile now converts to other codecs than the session negotiated: the seek fails */
+  if (pro && (whep_profile_out(pro, "pro_vcodec") != su->su_vout ||
+              whep_profile_out(pro, "pro_acodec") != su->su_aout)) {
+    tvherror(LS_WEBRTC, "whep: session %s: profile '%s' changed its codecs", su->su_ws->ws_id,
+             profile_get_name(pro));
+    return NULL;
+  }
   if (whep_rec_chain(su->su_ws, su, NULL))
     return NULL;
   return su->su_prch.prch_st;
@@ -5916,6 +5926,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   strlcpy(su->su_want, pname, sizeof(su->su_want));
   su->su_fallback = !ws->ws_pick_explicit && strcmp(su->su_profile, su->su_want);
   idnode_uuid_as_str(&pro->pro_id, su->su_prouuid);
+  su->su_vout = whep_profile_out(pro, "pro_vcodec");
   su->su_src_audio = src_audio;
   su->su_transcode = transcode;
   su->su_vtc = vtc;
