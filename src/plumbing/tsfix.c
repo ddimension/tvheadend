@@ -704,9 +704,8 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     step = tsfix_ts_fold(in - (tfs->tfs_disc_skip ? tfs->tfs_disc_in :
                                                     tfs->tfs_disc_last));
     elapsed = (now - tfs->tfs_last_in_time) * 9 / 100; /* us -> 90 kHz */
-    if ((step < -TSFIX_DISC_BACK ||
-         (step > TSFIX_DISC_FWD && step - elapsed > TSFIX_DISC_FWD)) &&
-        !tsfix_disc_resync(tf, tfs, in)) {
+    if (step < -TSFIX_DISC_BACK ||
+        (step > TSFIX_DISC_FWD && step - elapsed > TSFIX_DISC_FWD)) {
       alt = tsfix_ts_fold(tsfix_adj(pkt->pkt_dts, tf->tf_disc_adj) -
                           tfs->tfs_disc_last);
       if (tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
@@ -717,7 +716,7 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
         tfs->tfs_disc_skip = alt < 0;
         tvhwarn(LS_TSFIX, "%s: timestamp discontinuity (joined), step %"PRId64" ms",
                 streaming_component_type2txt(tfs->tfs_type), step / 90);
-      } else {
+      } else if (!tsfix_disc_resync(tf, tfs, in)) {
         int64_t exp = (pkt->pkt_duration >> pkt->v.pkt_field);
         if (exp < 0 || exp > 90000)
           exp = 0;
