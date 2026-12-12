@@ -1253,6 +1253,7 @@ typedef struct whep_sub {
   int                  su_redo;            /* prepare it again (B frames found, now transcoded) */
   int64_t              su_expire;          /* zap-back: release at this time (0 = never) */
   int                  su_back;            /* zap-back: displaced by the latest tune (whep_zap_back) */
+  int                  su_ts_used;         /* a pause or seek reached its timeshift (an on-demand buffer writes since) */
   streaming_start_t   *su_ss;              /* last start message */
   int                  su_vidx;            /* cached video component, -1 if none */
   int                  su_aidx;            /* cached audio component (Opus), -1 if none */
@@ -6279,9 +6280,10 @@ whep_demote_cur(whep_session_t *ws, const char *newch, int keep)
   ws->ws_video.es_index = -1;
   ws->ws_mp2t.es_index = -1;
   whep_audio_unassign(ws);
-  /* a continuous timeshift buffer is not kept for zap-back: it would fill the shared store */
+  /* a timeshift buffer that writes (continuous, or on demand after a pause) is not kept for
+     zap-back: it would fill the shared store */
   if (su && keep && !su->su_rec && !su->su_failed && su->su_ss && strcmp(su->su_chuuid, newch) &&
-      (whep_prch_timeshift(&su->su_prch) == NULL || whep_ts_ondemand()) &&
+      (whep_prch_timeshift(&su->su_prch) == NULL || (whep_ts_ondemand() && !su->su_ts_used)) &&
       !whep_prep_find(ws, su->su_chuuid, su->su_profile)) {
     su->su_expire = now + WHEP_ZAPBACK_TIME;
     su->su_listed = 0;
@@ -8496,6 +8498,7 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
   }
   if (err == NULL && su->su_rec == NULL) {
     tvhdebug(LS_WEBRTC, "whep: session %s: timeshift %s", ws->ws_id, type);
+    su->su_ts_used = 1;
     if (isspeed)
       subscription_set_speed(su->su_sub, speed);
     else
