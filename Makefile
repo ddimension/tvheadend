@@ -153,6 +153,10 @@ ifeq ($(CONFIG_LIBOPUS_STATIC),yes)
 FFMPEG_DEPS += libopus
 endif
 
+ifeq ($(CONFIG_LIBXML2_STATIC),yes)
+FFMPEG_DEPS += libxml2
+endif
+
 LDFLAGS += $(foreach lib,$(FFMPEG_LIBS),$(FFMPEG_LIBDIR)/$(lib).a)
 LDFLAGS += $(foreach lib,$(FFMPEG_DEPS),$(FFMPEG_LIBDIR)/$(lib).a)
 

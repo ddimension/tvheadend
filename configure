@@ -57,6 +57,8 @@ OPTIONS=(
   "libfdkaac_static:yes"
   "libopus:yes"
   "libopus_static:yes"
+  "libxml2:yes"
+  "libxml2_static:yes"
   "nvenc:no"
   "vaapi:auto"
   "mmal:no"
@@ -678,6 +680,15 @@ if enabled ffmpeg_static; then
     fi
   else
     disable libopus_static
+  fi
+
+  # libxml2 (DASH demuxer)
+  if enabled libxml2; then
+    if disabled libxml2_static; then
+      check_pkg libxml-2.0 ">=2.9.0" || die "libxml-2.0 package not found"
+    fi
+  else
+    disable libxml2_static
   fi
 
   # nvenc

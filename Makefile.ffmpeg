@@ -104,6 +104,12 @@ LIBOPUS_TB     = $(LIBOPUS).tar.gz
 LIBOPUS_URL    = https://archive.mozilla.org/pub/opus/$(LIBOPUS_TB)
 LIBOPUS_SHA1   = ed226536537861c9f0f1ef7ca79dffc225bc181b
 
+LIBXML2_VER    = 2.15.4
+LIBXML2        = libxml2-$(LIBXML2_VER)
+LIBXML2_TB     = $(LIBXML2).tar.xz
+LIBXML2_URL    = https://download.gnome.org/sources/libxml2/$(basename $(LIBXML2_VER))/$(LIBXML2_TB)
+LIBXML2_SHA1   = 84922543f46ec847958871ee9413df04412cc7b9
+
 FFNVCODEC_VER  = 12.1.14.0
 FFNVCODEC      = nv-codec-headers-$(FFNVCODEC_VER)
 FFNVCODEC_TB   = $(FFNVCODEC).tar.gz
@@ -144,6 +150,8 @@ LIB_FILES := \
 		$(LIB_ROOT)/$(LIBFDKAAC)/.tvh_build \
 		$(LIB_ROOT)/$(LIBOPUS)/.tvh_download \
 		$(LIB_ROOT)/$(LIBOPUS)/.tvh_build \
+		$(LIB_ROOT)/$(LIBXML2)/.tvh_download \
+		$(LIB_ROOT)/$(LIBXML2)/.tvh_build \
 		$(LIB_ROOT)/$(FFNVCODEC)/.tvh_download \
 		$(LIB_ROOT)/$(FFNVCODEC)/.tvh_build \
 		$(LIB_ROOT)/$(FFMPEG)/.tvh_download \
@@ -572,6 +580,52 @@ endif
 
 
 # ##############################################################################
+# LIBXML2
+#
+
+ifeq (yes,$(CONFIG_LIBXML2))
+
+EXTLIBS  += libxml2
+DEMUXERS += dash
+
+endif
+
+
+ifeq (yes,$(CONFIG_LIBXML2_STATIC))
+
+$(LIB_ROOT)/$(LIBXML2)/.tvh_download:
+	$(call DOWNLOAD,$(LIBXML2_URL),$(LIB_ROOT)/$(LIBXML2_TB),$(LIBXML2_SHA1))
+	$(call UNTAR,$(LIBXML2_TB),J)
+	@touch $@
+
+$(LIB_ROOT)/$(LIBXML2)/.tvh_build: \
+		$(LIB_ROOT)/$(LIBXML2)/.tvh_download
+	cd $(LIB_ROOT)/$(LIBXML2) && $(CONFIGURE_PI) \
+		--libdir=/$(EPREFIX0)/lib \
+		--with-pic \
+		--without-python \
+		--without-modules \
+		--without-zlib \
+		--without-icu \
+		--without-readline
+	DESTDIR=$(EBUILDIR) \
+		$(MAKE) -C $(LIB_ROOT)/$(LIBXML2) install
+	@touch $@
+
+else
+
+$(LIB_ROOT)/$(LIBXML2)/.tvh_download:
+	@mkdir -p $(LIB_ROOT)/$(LIBXML2)
+	@touch $@
+
+$(LIB_ROOT)/$(LIBXML2)/.tvh_build: \
+	$(LIB_ROOT)/$(LIBXML2)/.tvh_download
+	@touch $@
+
+endif
+
+
+# ##############################################################################
 # NVENC
 #
 
@@ -681,6 +735,7 @@ $(LIB_ROOT)/$(FFMPEG)/.tvh_build: \
 		$(LIB_ROOT)/$(LIBVORBIS)/.tvh_build \
 		$(LIB_ROOT)/$(LIBFDKAAC)/.tvh_build \
 		$(LIB_ROOT)/$(LIBOPUS)/.tvh_build \
+		$(LIB_ROOT)/$(LIBXML2)/.tvh_build \
 		$(LIB_ROOT)/$(FFNVCODEC)/.tvh_build \
 		$(LIB_ROOT)/$(FFMPEG)/.tvh_download
 	cd $(LIB_ROOT)/$(FFMPEG) && $(CONFIGURE_FFMPEG) \
