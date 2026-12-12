@@ -1944,7 +1944,6 @@ config_boot
   config.cookie_expires = 7;
   config.ticket_expires = 5 * 60;
   config.dscp = -1;
-  config.webrtc_allow_null_srtp = 1;
   config.webrtc_bwe_mode = 2;
   config.webrtc_turn_ttl = 3600;
   config.webrtc_max_sessions = 32;
@@ -2377,17 +2376,6 @@ config_class_http_auth_list ( void *o, const char *lang )
     { N_("Plain (insecure)"),      HTTP_AUTH_PLAIN },
     { N_("Digest"),                HTTP_AUTH_DIGEST },
     { N_("Both plain and digest"), HTTP_AUTH_PLAIN_DIGEST },
-  };
-  return strtab2htsmsg(tab, 1, lang);
-}
-
-static htsmsg_t *
-config_class_webrtc_null_srtp_list ( void *o, const char *lang )
-{
-  static const struct strtab tab[] = {
-    { N_("Off (always encrypted)"),                    0 },
-    { N_("Private peers only (loopback, RFC1918, ULA, link-local)"), 1 },
-    { N_("Always"),                                    2 },
   };
   return strtab2htsmsg(tab, 1, lang);
 }
@@ -2842,31 +2830,6 @@ const idclass_t config_class = {
       .list   = config_class_http_auth_algo_list,
       .off    = offsetof(config_t, http_auth_algo),
       .opts   = PO_EXPERT,
-      .group  = 5
-    },
-    {
-      .type   = PT_INT,
-      .id     = "webrtc_allow_null_srtp",
-      .name   = N_("WebRTC: unencrypted media (SRTP NULL cipher)"),
-      .desc   = N_("Offer the RFC 5764 SRTP profile SRTP_NULL_SHA1_80 to WebRTC/WHEP "
-                   "clients in addition to the encrypted AES profiles. A client "
-                   "which selects it receives its media unencrypted on the wire "
-                   "(only integrity-protected with HMAC-SHA1), which saves CPU "
-                   "on weak devices. Web browsers never offer it and stay "
-                   "encrypted. 'Private peers only' (default) decides by the "
-                   "address of the media peer, not by the HTTP client address "
-                   "(so a reverse proxy in front does not make remote clients "
-                   "private): the remote address of the selected ICE candidate "
-                   "pair; as long as that is not known, all remote candidates "
-                   "of the client must be loopback, RFC 1918, unique-local "
-                   "(fc00::/7) or link-local addresses (IPv4 or IPv6), "
-                   "otherwise the encrypting profiles only are used. "
-                   "'Always' offers it to every client: anyone "
-                   "who can see the traffic can watch the stream."),
-      .list   = config_class_webrtc_null_srtp_list,
-      .off    = offsetof(config_t, webrtc_allow_null_srtp),
-      .opts   = PO_EXPERT,
-      .def.i  = 1,
       .group  = 5
     },
     {

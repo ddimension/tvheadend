@@ -1132,8 +1132,6 @@ typedef struct whep_session {
   char                *ws_username;
   char                *ws_channel;      /* last tuned channel name (log) */
   char                *ws_peer;
-  char                ws_srtp[40];        /* negotiated SRTP profile (OpenSSL name) */
-  int                 ws_null_offered;    /* the SRTP NULL profile was in the list */
   char                *ws_ua;
   access_t            *ws_access;       /* copy of the creator's access */
   int                  ws_pc;
@@ -1397,8 +1395,6 @@ static int                      whep_running;
 static int                      whep_exit;
 static int                      whep_kick;
 
-static int whep_candidate_private(const char *cand);
-
 static const char *
 whep_state2str(rtcState state)
 {
@@ -1446,37 +1442,15 @@ static void
 whep_cb_state(int pc, rtcState state, void *ptr)
 {
   whep_session_t *ws = ptr;
-  int close_req = 0, wake = 0, null_denied = 0;
-  char srtp[40] = "";
-
-  if (state == RTC_CONNECTED && rtcGetSrtpProfile(pc, srtp, sizeof(srtp)) < 0)
-    srtp[0] = '\0';
-  if (state == RTC_CONNECTED && strstr(srtp, "NULL") && config.webrtc_allow_null_srtp < 2) {
-    /* the unencrypted profile is only for a media peer on a private network:
-     * check the remote address of the selected candidate pair */
-    char local[300] = "", remote[300] = "";
-
-    if (rtcGetSelectedCandidatePair(pc, local, sizeof(local), remote, sizeof(remote)) < 0 ||
-        !whep_candidate_private(remote)) {
-      null_denied = 1;
-      tvhwarn(LS_WEBRTC, "whep: session %s: SRTP NULL negotiated with a media peer which is not on a "
-              "private network (%s): closing", ws->ws_id, remote);
-    }
-  }
+  int close_req = 0, wake = 0;
 
   tvh_mutex_lock(&ws->ws_mutex);
   ws->ws_state = state;
   tvhtrace(LS_WEBRTC, "whep: session %s: state %s", ws->ws_id, whep_state2str(state));
-  if (null_denied)
-    close_req = 1;
   switch (state) {
   case RTC_CONNECTED:
     ws->ws_connected = 1;
     ws->ws_disconnected = 0;
-    strlcpy(ws->ws_srtp, srtp, sizeof(ws->ws_srtp));
-    tvhinfo(LS_WEBRTC, "whep: session %s: SRTP profile %s%s", ws->ws_id,
-            srtp[0] ? srtp : "?",
-            strstr(srtp, "NULL") ? " (media is NOT encrypted)" : "");
     if (ws->ws_standby) {
       /* the media of the standby subscription is cached: replay it */
       ws->ws_activate_req = 1;
@@ -7054,8 +7028,6 @@ whep_ctl_message(whep_session_t *ws, const char *text)
     r = whep_ctl_reply_new(id, 1, 1, NULL);
     htsmsg_add_u32(r, "version", 1);
     tvh_mutex_lock(&ws->ws_mutex);
-    if (ws->ws_srtp[0])
-      htsmsg_add_str(r, "srtp", ws->ws_srtp);
     tvh_mutex_unlock(&ws->ws_mutex);
     l = htsmsg_create_list();
     htsmsg_add_str(l, NULL, "tune");
@@ -7337,235 +7309,6 @@ whep_ctl_run(whep_session_t *ws)
 /* POST ---------------------------------------------------------------- */
 
 /* chid == NULL: session without a channel (the client tunes over the DataChannel) */
-/*
- * The SRTP NULL profile (media without encryption) is only offered to a
- * peer on a private network (config webrtc_allow_null_srtp: 0 off, 1 private
- * peers only, 2 always). "Private" is decided by the media peer, never by the
- * address of the HTTP client (which is a reverse proxy's address when there
- * is one):
- *  - the profiles are fixed when the PeerConnection is created, before ICE
- *    has selected a candidate pair, so NULL is only put in the list when the
- *    offer has a candidate on the server's own network (the other candidates
- *    are then removed from the offer, see whep_sdp_keep_onlink()), or when
- *    every candidate address is private (an mDNS name or a hostname counts
- *    as not private);
- *  - when the connection is up and the NULL profile was selected, the remote
- *    address of the selected candidate pair is checked once more and the
- *    session is closed if it is not private (see whep_cb_state()).
- * Private: loopback, RFC 1918, unique local fc00::/7, link local (169.254/16,
- * fe80::/10), IPv4-mapped IPv6 of those, and any address in a subnet of an
- * interface of the server (on-link: a global IPv6 address of the LAN prefix).
- */
-static int
-whep_peer_is_private(const struct sockaddr_storage *ss)
-{
-  const uint8_t *a;
-  struct in_addr v4;
-
-  if (ss == NULL)
-    return 0;
-  if (ss->ss_family == AF_INET6) {
-    a = ((const struct sockaddr_in6 *)ss)->sin6_addr.s6_addr;
-    if (IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)ss)->sin6_addr)) {
-      memcpy(&v4, a + 12, 4);
-    } else {
-      return IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)ss)->sin6_addr) ||
-             (a[0] & 0xfe) == 0xfc ||                       /* fc00::/7 */
-             (a[0] == 0xfe && (a[1] & 0xc0) == 0x80);       /* fe80::/10 */
-    }
-  } else if (ss->ss_family == AF_INET) {
-    v4 = ((const struct sockaddr_in *)ss)->sin_addr;
-  } else {
-    return 0;
-  }
-  a = (const uint8_t *)&v4;
-  return a[0] == 127 || a[0] == 10 ||
-         (a[0] == 172 && (a[1] & 0xf0) == 16) ||
-         (a[0] == 192 && a[1] == 168) ||
-         (a[0] == 169 && a[1] == 254);
-}
-
-/*
- * An address in a subnet of one of the server's own interfaces is on the
- * local network, whatever its range (a client with a global IPv6 address
- * from the prefix of the LAN is as private as one with 192.168.x.y).
- */
-static int
-whep_addr_onlink(const struct sockaddr_storage *ss)
-{
-  struct ifaddrs *ifa, *p;
-  int found = 0;
-
-  if (getifaddrs(&ifa))
-    return 0;
-  for (p = ifa; p && !found; p = p->ifa_next) {
-    const uint8_t *a, *l, *m;
-    size_t i, n;
-
-    if (p->ifa_addr == NULL || p->ifa_netmask == NULL || p->ifa_addr->sa_family != ss->ss_family)
-      continue;
-    if (ss->ss_family == AF_INET6) {
-      a = ((const struct sockaddr_in6 *)ss)->sin6_addr.s6_addr;
-      l = ((const struct sockaddr_in6 *)p->ifa_addr)->sin6_addr.s6_addr;
-      m = ((const struct sockaddr_in6 *)p->ifa_netmask)->sin6_addr.s6_addr;
-      n = 16;
-    } else if (ss->ss_family == AF_INET) {
-      a = (const uint8_t *)&((const struct sockaddr_in *)ss)->sin_addr;
-      l = (const uint8_t *)&((const struct sockaddr_in *)p->ifa_addr)->sin_addr;
-      m = (const uint8_t *)&((const struct sockaddr_in *)p->ifa_netmask)->sin_addr;
-      n = 4;
-    } else
-      continue;
-    for (i = 0; i < n; i++)
-      if ((a[i] & m[i]) != (l[i] & m[i]))
-        break;
-    found = i == n;
-  }
-  freeifaddrs(ifa);
-  return found;
-}
-
-/* the connection address of "candidate:<foundation> <comp> <proto> <prio> <addr> <port> typ ..." */
-static int
-whep_candidate_private(const char *cand)
-{
-  char ip[INET6_ADDRSTRLEN + 8];
-  struct sockaddr_storage ss;
-  const char *p = strstr(cand, "candidate:");
-  int i;
-
-  if (p == NULL)
-    return 0;
-  p += 10;
-  for (i = 0; i < 4; i++) {            /* skip foundation, component, transport, priority */
-    p = strchr(p, ' ');
-    if (p == NULL)
-      return 0;
-    while (*p == ' ')
-      p++;
-  }
-  for (i = 0; p[i] && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' && i < (int)sizeof(ip) - 1; i++)
-    ip[i] = p[i];
-  ip[i] = '\0';
-  memset(&ss, 0, sizeof(ss));
-  if (inet_pton(AF_INET, ip, &((struct sockaddr_in *)&ss)->sin_addr) == 1)
-    ss.ss_family = AF_INET;
-  else if (inet_pton(AF_INET6, ip, &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1)
-    ss.ss_family = AF_INET6;
-  else
-    return 0;
-  return whep_peer_is_private(&ss) || whep_addr_onlink(&ss);
-}
-
-/* all candidates of an SDP are private (and there is at least one) */
-static int
-whep_sdp_candidates_private(const char *sdp)
-{
-  const char *p = sdp;
-  int n = 0;
-
-  while ((p = strstr(p, "a=candidate:")) != NULL) {
-    const char *e = strpbrk(p, "\r\n");
-    char line[256];
-    size_t l = e ? (size_t)(e - p) : strlen(p);
-
-    strlcpy(line, p, MIN(l + 1, sizeof(line)));
-    if (l >= sizeof(line) || !whep_candidate_private(line))
-      return 0;
-    n++;
-    p += 12;
-  }
-  return n > 0;
-}
-
-/* the address of the candidate is in a subnet of one of the server's interfaces */
-static int
-whep_candidate_onlink(const char *cand)
-{
-  char ip[INET6_ADDRSTRLEN + 8];
-  struct sockaddr_storage ss;
-  const char *p = strstr(cand, "candidate:");
-  int i;
-
-  if (p == NULL)
-    return 0;
-  p += 10;
-  for (i = 0; i < 4; i++) {
-    p = strchr(p, ' ');
-    if (p == NULL)
-      return 0;
-    while (*p == ' ')
-      p++;
-  }
-  for (i = 0; p[i] && p[i] != ' ' && p[i] != '\r' && p[i] != '\n' && i < (int)sizeof(ip) - 1; i++)
-    ip[i] = p[i];
-  ip[i] = '\0';
-  memset(&ss, 0, sizeof(ss));
-  if (inet_pton(AF_INET, ip, &((struct sockaddr_in *)&ss)->sin_addr) == 1)
-    ss.ss_family = AF_INET;
-  else if (inet_pton(AF_INET6, ip, &((struct sockaddr_in6 *)&ss)->sin6_addr) == 1)
-    ss.ss_family = AF_INET6;
-  else
-    return 0;
-  return whep_addr_onlink(&ss);
-}
-
-/*
- * When the offer has a candidate on the server's own network, drop all other
- * candidates (in place): ICE can then only pair with the local network, which
- * makes the SRTP NULL profile safe for a client that also has public (e.g.
- * global IPv6) or relay candidates. Returns the number of candidates kept,
- * 0 (offer unchanged) when there is no on-link candidate.
- */
-static int
-whep_sdp_keep_onlink(char *sdp, unsigned int *len)
-{
-  char *p, *e, *line;
-  int onlink = 0;
-  char buf[256];
-
-  for (p = sdp; (p = strstr(p, "a=candidate:")) != NULL; p += 12) {
-    size_t l = strcspn(p, "\r\n");
-    if (l < sizeof(buf)) {
-      strlcpy(buf, p, l + 1);
-      onlink += whep_candidate_onlink(buf);
-    }
-  }
-  if (onlink == 0)
-    return 0;
-  for (p = sdp; (line = strstr(p, "a=candidate:")) != NULL; ) {
-    size_t l = strcspn(line, "\r\n");
-    int keep = 0;
-    if (l < sizeof(buf)) {
-      strlcpy(buf, line, l + 1);
-      keep = whep_candidate_onlink(buf);
-    }
-    e = line + l;
-    while (*e == '\r' || *e == '\n')
-      e++;
-    if (keep) {
-      p = e;
-      continue;
-    }
-    memmove(line, e, strlen(e) + 1);
-    p = line;
-  }
-  if (len)
-    *len = strlen(sdp);
-  return onlink;
-}
-
-static int
-whep_null_srtp_ok(char *offer_sdp, unsigned int *len)
-{
-  int mode = config.webrtc_allow_null_srtp;
-  if (mode >= 2)
-    return 1;
-  if (mode != 1)
-    return 0;
-  return whep_sdp_keep_onlink(offer_sdp, len) > 0 || whep_sdp_candidates_private(offer_sdp);
-}
-
 /* limits ---------------------------------------------------------------- */
 
 /* sessions being set up count against the limits (whep_mutex) */
@@ -7770,14 +7513,6 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
 
   memset(&cfg, 0, sizeof(cfg));
   cfg.disableAutoNegotiation = true;   /* the answer is made below, offers only by whep_reneg_offer() */
-  /* encrypted profiles first (the DTLS server takes the first match of its
-   * own preference list, browsers never offer NULL anyway) */
-  ws->ws_null_offered = whep_null_srtp_ok(hc->hc_post_data, &hc->hc_post_len);
-  tvhdebug(LS_WEBRTC, "whep: session %s: SRTP NULL profile %s (mode %d)", ws->ws_id,
-           ws->ws_null_offered ? "offered" : "not offered", config.webrtc_allow_null_srtp);
-  cfg.srtpProfiles = ws->ws_null_offered ?
-    "SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80:SRTP_NULL_SHA1_80" :
-    "SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80";
   {
     /* STUN/TURN servers of the configuration for the server side (libdatachannel notation) */
     whep_ice_server_t srv[WHEP_ICE_MAX];

@@ -68,7 +68,6 @@ typedef struct config {
   int tls_hsts;
   uint32_t cookie_expires;
   int dscp;
-  int webrtc_allow_null_srtp;
   int webrtc_bwe_mode;
   char *webrtc_stun_servers;
   char *webrtc_turn_server;

@@ -601,7 +601,6 @@ whip_post(http_connection_t *hc, const char *name)
 
   memset(&cfg, 0, sizeof(cfg));
   cfg.disableAutoNegotiation = true;
-  cfg.srtpProfiles = "SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80";
   n = whep_ice_current("whip", srv, WHEP_ICE_MAX);
   for (k = 0; k < n; k++) {
     whep_ice_rtc(&srv[k], ice_buf[k], sizeof(ice_buf[k]));
