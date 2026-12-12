@@ -1840,6 +1840,8 @@ config_boot
   config.ticket_expires = 5 * 60;
   config.dscp = -1;
   config.webrtc_allow_null_srtp = 1;
+  config.webrtc_bwe_mode = 2;
+  config.webrtc_turn_ttl = 3600;
   config.descrambler_buffer = 9000;
   config.epg_compress = 1;
   config.epg_cut_window = 5*60;
@@ -1999,6 +2001,8 @@ void config_done ( void )
   free(config.chicon_path);
   free(config.picon_path);
   free(config.cors_origin);
+  free(config.webrtc_ice_servers);
+  free(config.webrtc_turn_secret);
   free(config.date_mask);
   free(config.hdhomerun_ip);
   free(config.local_ip);
@@ -2203,6 +2207,17 @@ config_class_webrtc_null_srtp_list ( void *o, const char *lang )
     { N_("Off (always encrypted)"),                    0 },
     { N_("Private peers only (loopback, RFC1918, ULA, link-local)"), 1 },
     { N_("Always"),                                    2 },
+  };
+  return strtab2htsmsg(tab, 1, lang);
+}
+
+static htsmsg_t *
+config_class_webrtc_bwe_mode_list ( void *o, const char *lang )
+{
+  static const struct strtab tab[] = {
+    { N_("Off"),                                       0 },
+    { N_("Transcode only (follow the estimate when transcoding)"), 1 },
+    { N_("Full (also switch passthrough to transcoding)"),         2 },
   };
   return strtab2htsmsg(tab, 1, lang);
 }
@@ -2663,6 +2678,64 @@ const idclass_t config_class = {
       .off    = offsetof(config_t, webrtc_allow_null_srtp),
       .opts   = PO_EXPERT,
       .def.i  = 1,
+      .group  = 5
+    },
+    {
+      .type   = PT_INT,
+      .id     = "webrtc_bwe_mode",
+      .name   = N_("WebRTC: bandwidth adaptation"),
+      .desc   = N_("Adapt WebRTC/WHEP sessions to the bandwidth the client can "
+                   "receive (Google congestion control: transport-wide "
+                   "congestion control feedback, REMB as fallback). 'Transcode "
+                   "only' lets the bitrate of transcoded video follow the "
+                   "estimate. 'Full' also switches a passed through video to a "
+                   "transcode profile (H.264 clients) when the estimate stays "
+                   "below the stream bitrate x 1.1 for 3 s, and back when it "
+                   "exceeds the stream bitrate x 1.5 for 10 s. The audio is "
+                   "converted to Opus 64 kbit/s below 300 kbit/s. 'Off' "
+                   "disables all of it."),
+      .list   = config_class_webrtc_bwe_mode_list,
+      .off    = offsetof(config_t, webrtc_bwe_mode),
+      .opts   = PO_EXPERT,
+      .def.i  = 2,
+      .group  = 5
+    },
+    {
+      .type   = PT_STR,
+      .id     = "webrtc_ice_servers",
+      .name   = N_("WebRTC: ICE servers (STUN/TURN)"),
+      .desc   = N_("STUN and TURN servers for WebRTC/WHEP, one per line: "
+                   "'stun:host[:port]' or 'turn[s]:host[:port][?transport=udp|tcp]', "
+                   "for TURN optionally followed by a user name and a credential "
+                   "separated by spaces. They are used by the server and sent "
+                   "to the clients in 'Link: <...>; rel=\"ice-server\"' headers "
+                   "of the WHEP responses (RFC 9725 4.6)."),
+      .off    = offsetof(config_t, webrtc_ice_servers),
+      .opts   = PO_EXPERT | PO_MULTILINE,
+      .group  = 5
+    },
+    {
+      .type   = PT_STR,
+      .id     = "webrtc_turn_secret",
+      .name   = N_("WebRTC: TURN shared secret"),
+      .desc   = N_("Shared secret of a TURN server with time limited credentials "
+                   "(draft-uberti-behave-turn-rest, coturn use-auth-secret). When "
+                   "set, every TURN server of the list gets a generated user name "
+                   "'<expiry time>:<user>' and credential base64(HMAC-SHA1(secret, "
+                   "user name)) for each session; user names and credentials "
+                   "of the list are not used then."),
+      .off    = offsetof(config_t, webrtc_turn_secret),
+      .opts   = PO_EXPERT | PO_PASSWORD,
+      .group  = 5
+    },
+    {
+      .type   = PT_U32,
+      .id     = "webrtc_turn_ttl",
+      .name   = N_("WebRTC: TURN credential lifetime (s)"),
+      .desc   = N_("Lifetime of the generated TURN credentials in seconds."),
+      .off    = offsetof(config_t, webrtc_turn_ttl),
+      .opts   = PO_EXPERT,
+      .def.u32 = 3600,
       .group  = 5
     },
     {

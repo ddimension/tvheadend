@@ -26,7 +26,7 @@ index f7a76a1..bc4ae47 100644
  	void setLocalDescription(Description::Type type = Description::Type::Unspec, LocalDescriptionInit init = {});
  	void gatherLocalCandidates(std::vector<IceServer> additionalIceServers = {});
 diff --git a/include/rtc/rtc.h b/include/rtc/rtc.h
-index d3f3e4d..8cf2e0f 100644
+index d3f3e4d..d752d4a 100644
 --- a/include/rtc/rtc.h
 +++ b/include/rtc/rtc.h
 @@ -212,6 +212,7 @@ typedef struct {
@@ -47,7 +47,18 @@ index d3f3e4d..8cf2e0f 100644
  RTC_C_EXPORT int rtcGetSelectedCandidatePair(int pc, char *local, int localSize, char *remote,
                                               int remoteSize);
  
-@@ -482,6 +486,20 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
+@@ -461,6 +465,10 @@ RTC_C_EXPORT int rtcChainRtcpSrReporter(int tr);
+ // Chain RtcpNackResponder on track
+ RTC_C_EXPORT int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount);
+ 
++// tvheadend: retransmissions on NACK are limited to this many bits per second (0: no limit); a
++// packet is not retransmitted again within 100 ms (a congested path would see a NACK storm)
++RTC_C_EXPORT int rtcSetTrackNackBudget(int tr, int bitsPerSecond);
++
+ // Chain PliHandler on track
+ RTC_C_EXPORT int rtcChainPliHandler(int tr, rtcPliHandlerCallbackFunc cb);
+ 
+@@ -482,6 +490,34 @@ RTC_C_EXPORT int rtcGetCurrentTrackTimestamp(int id, uint32_t *timestamp);
  // Set RTP timestamp for track identified by given id
  RTC_C_EXPORT int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp);
  
@@ -65,8 +76,62 @@ index d3f3e4d..8cf2e0f 100644
 +// last sent packet, and a report is sent with the next packet
 +RTC_C_EXPORT int rtcSetTrackSrAnchor(int id, uint32_t rtpTs, int64_t monoUs, uint32_t clockRate);
 +
++// tvheadend: transport-wide congestion control sequence number extension (extId 1..255, 0 off)
++// in the RTP packets of a packetized track; rtcGetTrackTwccSent() returns the send time
++// (CLOCK_MONOTONIC, microseconds) and the packet size of a sequence number of the last 4096
++// packets, RTC_ERR_NOT_AVAIL if it is not known
++RTC_C_EXPORT int rtcSetTrackTwcc(int id, int extId);
++RTC_C_EXPORT int rtcGetTrackTwccSent(int id, uint16_t seq, int64_t *monoUs, int *size);
++// sequence number the next packet of the track gets
++RTC_C_EXPORT int rtcGetTrackTwccNext(int id, uint16_t *seq);
++
++// tvheadend: while padLen (0..255) > 0 an empty message sent on a packetized track becomes a
++// padding only RTP packet (RFC 3550 5.1) with that many padding octets, which uses the next
++// sequence number (bandwidth probing)
++RTC_C_EXPORT int rtcSetTrackRtpPadding(int id, int padLen);
++
  // Get timestamp of last RTCP SR, result is written to timestamp
  RTC_C_EXPORT int rtcGetLastTrackSenderReportTimestamp(int id, uint32_t *timestamp);
+ 
+diff --git a/include/rtc/rtcpnackresponder.hpp b/include/rtc/rtcpnackresponder.hpp
+index 045d956..ee05dbd 100644
+--- a/include/rtc/rtcpnackresponder.hpp
++++ b/include/rtc/rtcpnackresponder.hpp
+@@ -15,6 +15,7 @@
+ #include "description.hpp"
+ #include "rtp.hpp"
+ 
++#include <atomic>
+ #include <mutex>
+ #include <queue>
+ #include <unordered_map>
+@@ -31,6 +32,9 @@ public:
+ 	void incoming(message_vector &messages, const message_callback &send) override;
+ 	void outgoing(message_vector &messages, const message_callback &send) override;
+ 
++	/// tvheadend: retransmission budget in bits per second, 0 unlimited
++	void setBudget(int64_t bitsPerSecond) { mBudgetBps = bitsPerSecond; }
++
+ private:
+ 	message_ptr wrapInRtx(const message_ptr &original);
+ 
+@@ -41,6 +45,17 @@ private:
+ 	bool mRtxEnabled = false;
+ 	std::mutex mMutex;
+ 
++	// tvheadend: retransmission rate limit
++	std::atomic<int64_t> mBudgetBps{0};
++	std::mutex mLimitMutex;
++	double mTokens = 0;                  // bytes
++	int64_t mTokenUs = 0;
++	struct Resent {
++		uint16_t seq = 0;
++		int64_t us = 0;
++	};
++	Resent mResent[2048];
++
+ 	// Packet storage
+ 	class RTC_CPP_EXPORT Storage {
  
 diff --git a/include/rtc/rtcpsrreporter.hpp b/include/rtc/rtcpsrreporter.hpp
 index 70f05c2..f73b26b 100644
@@ -108,10 +173,37 @@ index 70f05c2..f73b26b 100644
  	uint32_t mPayloadOctets = 0;
  	uint32_t mLastReportedTimestamp = 0;
 diff --git a/include/rtc/rtppacketizationconfig.hpp b/include/rtc/rtppacketizationconfig.hpp
-index 238b919..9f02576 100644
+index 238b919..01a3a79 100644
 --- a/include/rtc/rtppacketizationconfig.hpp
 +++ b/include/rtc/rtppacketizationconfig.hpp
-@@ -103,6 +103,17 @@ public:
+@@ -14,8 +14,26 @@
+ #include "dependencydescriptor.hpp"
+ #include "rtp.hpp"
+ 
++#include <memory>
++#include <mutex>
++
+ namespace rtc {
+ 
++// tvheadend: transport-wide congestion control (draft-holmer-rmcat-transport-wide-cc-extensions)
++// state of the sender: the next transport-wide sequence number and the send time and size of
++// the last 4096 packets (the RTCP feedback refers to them by sequence number)
++struct RTC_CPP_EXPORT TwccState {
++	struct Record {
++		uint16_t seq = 0;
++		uint16_t size = 0;
++		int64_t us = 0; // steady clock (CLOCK_MONOTONIC), microseconds
++		bool valid = false;
++	};
++	std::mutex mutex;
++	uint16_t next = 0;
++	Record ring[4096];
++};
++
+ struct RTC_CPP_EXPORT VideoLayersAllocation;
+ 
+ // RTP configuration used in packetization process
+@@ -103,6 +121,26 @@ public:
  	// https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/abs-capture-time
  	uint8_t absCaptureTimeId = 0;
  
@@ -126,14 +218,55 @@ index 238b919..9f02576 100644
 +	// decides, 0 never, 1 always (rtcSetTrackRtpMarker())
 +	int8_t markerMode = -1;
 +
++	// tvheadend: transport-wide sequence number header extension (2 bytes) in every packet
++	// when twccId > 0 and twcc is set (rtcSetTrackTwcc())
++	uint8_t twccId = 0;
++	std::shared_ptr<TwccState> twcc;
++
++	// tvheadend: a message with an empty payload becomes a padding only RTP packet (RFC 3550
++	// 5.1, P bit) with padLen padding octets while padLen > 0 (rtcSetTrackRtpPadding())
++	uint8_t padLen = 0;
++
  	/// Construct RTP configuration used in packetization process
  	/// @param ssrc SSRC of source
  	/// @param cname CNAME of source
 diff --git a/src/capi.cpp b/src/capi.cpp
-index f3385b4..93f53a6 100644
+index f3385b4..a1e4e66 100644
 --- a/src/capi.cpp
 +++ b/src/capi.cpp
-@@ -441,6 +441,9 @@ int rtcCreatePeerConnection(const rtcConfiguration *config) {
+@@ -30,6 +30,7 @@ std::unordered_map<int, shared_ptr<DataChannel>> dataChannelMap;
+ std::unordered_map<int, shared_ptr<Track>> trackMap;
+ #if RTC_ENABLE_MEDIA
+ std::unordered_map<int, shared_ptr<RtcpSrReporter>> rtcpSrReporterMap;
++std::unordered_map<int, shared_ptr<RtcpNackResponder>> rtcpNackResponderMap;
+ std::unordered_map<int, shared_ptr<RtpPacketizationConfig>> rtpConfigMap;
+ std::unordered_map<int, shared_ptr<RtcpReceivingSession>> rtcpReceivingSessionMap;
+ #endif
+@@ -120,6 +121,7 @@ void eraseTrack(int tr) {
+ 		throw std::invalid_argument("Track ID does not exist");
+ #if RTC_ENABLE_MEDIA
+ 	rtcpSrReporterMap.erase(tr);
++	rtcpNackResponderMap.erase(tr);
+ 	rtpConfigMap.erase(tr);
+ 	rtcpReceivingSessionMap.erase(tr);
+ #endif
+@@ -135,6 +137,7 @@ size_t eraseAll() {
+ #if RTC_ENABLE_MEDIA
+ 	count += rtcpSrReporterMap.size() + rtpConfigMap.size() + rtcpReceivingSessionMap.size();
+ 	rtcpSrReporterMap.clear();
++	rtcpNackResponderMap.clear();
+ 	rtpConfigMap.clear();
+ 	rtcpReceivingSessionMap.clear();
+ #endif
+@@ -170,6 +173,7 @@ void eraseChannel(int id) {
+ 		userPointerMap.erase(id);
+ #if RTC_ENABLE_MEDIA
+ 		rtcpSrReporterMap.erase(id);
++		rtcpNackResponderMap.erase(id);
+ 		rtpConfigMap.erase(id);
+ 		rtcpReceivingSessionMap.erase(id);
+ #endif
+@@ -441,6 +445,9 @@ int rtcCreatePeerConnection(const rtcConfiguration *config) {
  		c.forceMediaTransport = config->forceMediaTransport;
  		c.disableFingerprintVerification = config->disableFingerprintVerification;
  
@@ -143,7 +276,7 @@ index f3385b4..93f53a6 100644
  		if (config->mtu > 0)
  			c.mtu = size_t(config->mtu);
  
-@@ -717,6 +720,15 @@ int rtcGetRemoteAddress(int pc, char *buffer, int size) {
+@@ -717,6 +724,15 @@ int rtcGetRemoteAddress(int pc, char *buffer, int size) {
  	});
  }
  
@@ -159,7 +292,33 @@ index f3385b4..93f53a6 100644
  int rtcGetSelectedCandidatePair(int pc, char *local, int localSize, char *remote, int remoteSize) {
  	return wrap([&] {
  		auto peerConnection = getPeerConnection(pc);
-@@ -1654,6 +1666,47 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
+@@ -1579,6 +1595,25 @@ int rtcChainRtcpNackResponder(int tr, unsigned int maxStoredPacketsCount) {
+ 		auto track = getTrack(tr);
+ 		auto responder = std::make_shared<RtcpNackResponder>(maxStoredPacketsCount);
+ 		track->chainMediaHandler(responder);
++		{
++			std::lock_guard lock(mutex);
++			rtcpNackResponderMap[tr] = responder;
++		}
++		return RTC_ERR_SUCCESS;
++	});
++}
++
++int rtcSetTrackNackBudget(int tr, int bitsPerSecond) {
++	return wrap([&] {
++		shared_ptr<RtcpNackResponder> responder;
++		{
++			std::lock_guard lock(mutex);
++			if (auto it = rtcpNackResponderMap.find(tr); it != rtcpNackResponderMap.end())
++				responder = it->second;
++		}
++		if (!responder)
++			return RTC_ERR_NOT_AVAIL;
++		responder->setBudget(bitsPerSecond);
+ 		return RTC_ERR_SUCCESS;
+ 	});
+ }
+@@ -1654,6 +1689,97 @@ int rtcSetTrackRtpTimestamp(int id, uint32_t timestamp) {
  	});
  }
  
@@ -191,6 +350,56 @@ index f3385b4..93f53a6 100644
 +	return wrap([&] {
 +		auto config = getRtpConfig(id);
 +		config->markerMode = mode < 0 ? -1 : (mode > 0 ? 1 : 0);
++		return RTC_ERR_SUCCESS;
++	});
++}
++
++int rtcSetTrackTwcc(int id, int extId) {
++	return wrap([&] {
++		auto config = getRtpConfig(id);
++		if (extId < 0 || extId > 255)
++			return RTC_ERR_INVALID;
++		if (extId > 0 && !config->twcc)
++			config->twcc = std::make_shared<TwccState>();
++		config->twccId = uint8_t(extId);
++		return RTC_ERR_SUCCESS;
++	});
++}
++
++int rtcGetTrackTwccSent(int id, uint16_t seq, int64_t *monoUs, int *size) {
++	return wrap([&] {
++		auto config = getRtpConfig(id);
++		if (!config->twcc)
++			return RTC_ERR_NOT_AVAIL;
++		std::lock_guard<std::mutex> lock(config->twcc->mutex);
++		const auto &rec = config->twcc->ring[seq & 4095];
++		if (!rec.valid || rec.seq != seq)
++			return RTC_ERR_NOT_AVAIL;
++		if (monoUs)
++			*monoUs = rec.us;
++		if (size)
++			*size = rec.size;
++		return RTC_ERR_SUCCESS;
++	});
++}
++
++int rtcGetTrackTwccNext(int id, uint16_t *seq) {
++	return wrap([&] {
++		auto config = getRtpConfig(id);
++		if (!config->twcc || !seq)
++			return RTC_ERR_NOT_AVAIL;
++		std::lock_guard<std::mutex> lock(config->twcc->mutex);
++		*seq = config->twcc->next;
++		return RTC_ERR_SUCCESS;
++	});
++}
++
++int rtcSetTrackRtpPadding(int id, int padLen) {
++	return wrap([&] {
++		auto config = getRtpConfig(id);
++		if (padLen < 0 || padLen > 255)
++			return RTC_ERR_INVALID;
++		config->padLen = uint8_t(padLen);
 +		return RTC_ERR_SUCCESS;
 +	});
 +}
@@ -424,6 +633,51 @@ index 53af4b6..829fe56 100644
  bool PeerConnection::getSelectedCandidatePair(Candidate *local, Candidate *remote) {
  	auto iceTransport = impl()->getIceTransport();
  	return iceTransport ? iceTransport->getSelectedCandidatePair(local, remote) : false;
+diff --git a/src/rtcpnackresponder.cpp b/src/rtcpnackresponder.cpp
+index da33cb4..0c634d8 100644
+--- a/src/rtcpnackresponder.cpp
++++ b/src/rtcpnackresponder.cpp
+@@ -15,6 +15,7 @@
+ #include "impl/utils.hpp"
+ 
+ #include <cassert>
++#include <chrono>
+ #include <cstring>
+ #include <functional>
+ #include <random>
+@@ -104,6 +105,32 @@ void RtcpNackResponder::incoming(message_vector &messages, const message_callbac
+ 
+ 			for (auto sequenceNumber : missingSequenceNumbers) {
+ 				if (auto packet = mStorage->get(sequenceNumber)) {
++					{
++						// tvheadend: not again within 100 ms, and within the budget
++						auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
++						                 std::chrono::steady_clock::now().time_since_epoch())
++						                 .count();
++						std::lock_guard<std::mutex> limit(mLimitMutex);
++						auto &r = mResent[sequenceNumber & 2047];
++						if (r.us && r.seq == sequenceNumber && nowUs - r.us < 100000)
++							continue;
++						int64_t budget = mBudgetBps;
++						if (budget > 0) {
++							double rate = double(budget) / 8.0;
++							if (mTokenUs)
++								mTokens += rate * double(nowUs - mTokenUs) / 1e6;
++							else
++								mTokens = rate * 0.1;
++							mTokenUs = nowUs;
++							if (mTokens > rate * 0.2)
++								mTokens = rate * 0.2;
++							if (mTokens < double(packet->size()))
++								continue;
++							mTokens -= double(packet->size());
++						}
++						r.seq = sequenceNumber;
++						r.us = nowUs;
++					}
+ 					if (rtxEnabled) {
+ 						// RTX sender mode: wrap in RTX before sending
+ 						auto rtxPacket = wrapInRtx(packet);
 diff --git a/src/rtcpsrreporter.cpp b/src/rtcpsrreporter.cpp
 index c61fcdb..9602423 100644
 --- a/src/rtcpsrreporter.cpp
@@ -480,38 +734,67 @@ index c61fcdb..9602423 100644
  		mLastReportedTimestamp = timestamp;
  		mLastReportTime = now;
 diff --git a/src/rtppacketizer.cpp b/src/rtppacketizer.cpp
-index b0153ac..b52d71d 100644
+index b0153ac..7765cdb 100644
 --- a/src/rtppacketizer.cpp
 +++ b/src/rtppacketizer.cpp
-@@ -32,6 +32,9 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+@@ -11,6 +11,7 @@
+ #include "rtppacketizer.hpp"
+ #include "video_layers_allocation.hpp"
+ 
++#include <chrono>
+ #include <cmath>
+ #include <cstring>
+ 
+@@ -32,6 +33,12 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
  	const bool setVideoRotation =
  	    (rtpConfig->videoOrientationId != 0) && mark && (rtpConfig->videoOrientation != 0);
  
 +	const bool setCustomExt = rtpConfig->customExtId > 0 && rtpConfig->customExtLen > 0 &&
 +	                          rtpConfig->customExtLen <= sizeof(rtpConfig->customExtData);
 +
++	const bool setTwcc = rtpConfig->twccId > 0 && rtpConfig->twcc;
++	const size_t padLen = payload.empty() ? rtpConfig->padLen : 0;
++
  	const bool setAbsCaptureTime =
  	    rtpConfig->absCaptureTimeId > 0 && frameInfo && frameInfo->absCaptureTimeNtp.has_value();
  
-@@ -64,6 +67,7 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+@@ -64,6 +71,8 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
  	    (rtpConfig->rid.has_value() && rtpConfig->ridId > 14) ||
  	    (videoLayersAllocationBuf.size() > 14 || rtpConfig->videoLayersAllocationId > 14) ||
  	    rtpConfig->playoutDelayId > 14 ||
 +	    (setCustomExt && rtpConfig->customExtId > 14) ||
++	    (setTwcc && rtpConfig->twccId > 14) ||
  	    (setAbsCaptureTime && rtpConfig->absCaptureTimeId > 14)) {
  		twoByteHeader = true;
  	}
-@@ -81,6 +85,9 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+@@ -81,6 +90,12 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
  	if (setColorSpace)
  		rtpExtHeaderSize += headerSize + 4;
  
 +	if (setCustomExt)
 +		rtpExtHeaderSize += headerSize + rtpConfig->customExtLen;
 +
++	if (setTwcc)
++		rtpExtHeaderSize += headerSize + 2;
++
  	if (setAbsCaptureTime)
  		rtpExtHeaderSize += headerSize + 8;
  
-@@ -110,7 +117,7 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+@@ -103,14 +118,20 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+ 	// according to RFC 3550, sec. 5.3.1.
+ 	rtpExtHeaderSize = (rtpExtHeaderSize + 3) & ~3;
+ 
+-	auto message = make_message(RtpHeaderSize + rtpExtHeaderSize + payload.size());
++	uint16_t twccSeq = 0;
++	if (setTwcc) {
++		std::lock_guard<std::mutex> lock(rtpConfig->twcc->mutex);
++		twccSeq = rtpConfig->twcc->next++;
++	}
++
++	auto message = make_message(RtpHeaderSize + rtpExtHeaderSize + payload.size() + padLen);
+ 	auto *rtp = reinterpret_cast<RtpHeader *>(message->data());
+ 	rtp->setPayloadType(rtpConfig->payloadType);
+ 	rtp->setSeqNumber(rtpConfig->sequenceNumber++); // increase sequence number
  	rtp->setTimestamp(rtpConfig->timestamp);
  	rtp->setSsrc(rtpConfig->ssrc);
  
@@ -520,7 +803,7 @@ index b0153ac..b52d71d 100644
  		rtp->setMarker(true);
  	}
  
-@@ -182,6 +189,14 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+@@ -182,6 +203,19 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
  			    twoByteHeader, offset, rtpConfig->colorSpaceId, data, 4);
  		}
  
@@ -532,6 +815,47 @@ index b0153ac..b52d71d 100644
 +			    twoByteHeader, offset, rtpConfig->customExtId, data, rtpConfig->customExtLen);
 +		}
 +
++		if (setTwcc) {
++			byte data[2] = {byte(twccSeq >> 8), byte(twccSeq & 0xFF)};
++			offset += extHeader->writeHeader(twoByteHeader, offset, rtpConfig->twccId, data, 2);
++		}
++
  		if (setAbsCaptureTime) {
  			// 8-byte (shortened) form: 64-bit NTP timestamp, network order.
  			// https://webrtc.googlesource.com/src/+/refs/heads/main/docs/native-code/rtp-hdrext/abs-capture-time
+@@ -201,6 +235,22 @@ message_ptr RtpPacketizer::packetize(const binary &payload, bool mark, shared_pt
+ 
+ 	std::memcpy(message->data() + RtpHeaderSize + rtpExtHeaderSize, payload.data(), payload.size());
+ 
++	if (padLen > 0) {
++		// padding: P bit, the last octet counts the padding octets (RFC 3550 5.1)
++		reinterpret_cast<uint8_t *>(message->data())[0] |= 0x20;
++		reinterpret_cast<uint8_t *>(message->data())[message->size() - 1] = uint8_t(padLen);
++	}
++
++	if (setTwcc) {
++		auto now = std::chrono::steady_clock::now().time_since_epoch();
++		std::lock_guard<std::mutex> lock(rtpConfig->twcc->mutex);
++		auto &rec = rtpConfig->twcc->ring[twccSeq & 4095];
++		rec.seq = twccSeq;
++		rec.size = uint16_t(message->size());
++		rec.us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
++		rec.valid = true;
++	}
++
+ 	return message;
+ }
+ 
+@@ -223,6 +273,12 @@ void RtpPacketizer::outgoing(message_vector &messages,
+ 				rtpConfig->timestamp = frameInfo->timestamp;
+ 		}
+ 
++		if (rtpConfig->padLen > 0 && message->empty()) {
++			// padding only packet (rtcSetTrackRtpPadding())
++			result.push_back(packetize(binary(), false, message->frameInfo));
++			continue;
++		}
++
+ 		auto payloads = fragment(std::move(*message));
+ 		for (size_t i = 0; i < payloads.size(); i++) {
+ 			if (rtpConfig->dependencyDescriptorContext.has_value()) {

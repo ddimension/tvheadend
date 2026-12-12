@@ -260,6 +260,42 @@ tvh_context_setup(TVHContext *self, const AVCodec *iavcodec, const AVCodec *oavc
 
 // open
 
+/* the bitrate the transcoder asks for (transcoder_set_bitrate()) replaces the one of the codec profile */
+static void
+_context_bitrate_override(TVHContext *self, AVDictionary **opts)
+{
+    TVHTranscoder *tc = self->stream ? self->stream->transcoder : NULL;
+    const char *name = self->oavctx && self->oavctx->codec ? self->oavctx->codec->name : "";
+    int kbps;
+    int64_t b;
+
+    if (tc == NULL)
+        return;
+    if (self->oavctx->codec_type == AVMEDIA_TYPE_AUDIO) {
+        kbps = __atomic_load_n(&tc->audio_kbps, __ATOMIC_RELAXED);
+        if (kbps > 0)
+            av_dict_set_int(opts, "b", (int64_t)kbps * 1000, 0);
+        return;
+    }
+    kbps = __atomic_load_n(&tc->video_kbps, __ATOMIC_RELAXED);
+    if (kbps <= 0 || !(strstr(name, "vaapi") || !strcmp(name, "libx264") || !strcmp(name, "libx265")))
+        return;
+    b = (int64_t)kbps * 1000;
+    if (strstr(name, "vaapi")) {
+        /* constant QP ignores the bitrate: use variable bitrate rate control */
+        AVDictionaryEntry *e = av_dict_get(*opts, "rc_mode", NULL, 0);
+
+        if (e && atoi(e->value) == 1) {
+            av_dict_set_int(opts, "rc_mode", 3, 0);
+            av_dict_set(opts, "qp", NULL, 0);
+        }
+    }
+    av_dict_set_int(opts, "b", b, 0);
+    av_dict_set_int(opts, "maxrate", b * 16 / 10, 0);
+    av_dict_set_int(opts, "bufsize", b * 6 / 10, 0);
+    tvh_context_log(self, LOG_INFO, "bitrate %d kbit/s (requested by the client's bandwidth estimate)", kbps);
+}
+
 static int
 tvh_context_open(TVHContext *self, TVHOpenPhase phase)
 {
@@ -285,6 +321,8 @@ tvh_context_open(TVHContext *self, TVHOpenPhase phase)
             }
             helper = self->helper = tvh_encoder_helper_find(avctx->codec);
             ret = tvh_codec_profile_open(self->profile, &opts);
+            if (!ret)
+                _context_bitrate_override(self, &opts);
             break;
         default:
             tvh_context_log(self, LOG_ERR, "invalid open phase");

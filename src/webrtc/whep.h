@@ -24,6 +24,11 @@ void whep_init(void);
 /* Registers GET /whep/player (browser test page) */
 void whep_player_init(void);
 
+struct http_connection;
+
+/* OPTIONS on /whep/...: the ICE servers as Link headers (RFC 9725 4.6) */
+int whep_http_options(struct http_connection *hc);
+
 /* Tears down all sessions; must not be called with global_lock held */
 void whep_done(void);
 

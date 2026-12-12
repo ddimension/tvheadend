@@ -63,6 +63,10 @@ typedef struct config {
   uint32_t cookie_expires;
   int dscp;
   int webrtc_allow_null_srtp;
+  int webrtc_bwe_mode;
+  char *webrtc_ice_servers;
+  char *webrtc_turn_secret;
+  uint32_t webrtc_turn_ttl;
   uint32_t descrambler_buffer;
   int caclient_ui;
   int parser_backlog;

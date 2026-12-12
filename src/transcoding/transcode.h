@@ -42,6 +42,13 @@ void
 transcoder_request_keyframe(streaming_target_t *st);
 
 
+/* bitrate override of the encoders (kbit/s, 0: the codec profile's own): applied when an encoder is
+ * opened; libx264 follows later changes of the video bitrate while it runs (rate control
+ * reconfiguration without an IDR frame); callable from any thread */
+void
+transcoder_set_bitrate(streaming_target_t *st, int video_kbps, int audio_kbps);
+
+
 /* the audio stream the transcoder converts: cb returns the es_index of the stream to take
  * (called in the transcoder thread with the start message), -1 for the profile's own choice */
 void

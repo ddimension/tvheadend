@@ -443,6 +443,19 @@ tvh_video_context_encode(TVHContext *self, AVFrame *avframe)
         avframe->pict_type = AV_PICTURE_TYPE_I;
     }
 
+    if (self->stream && self->stream->transcoder && self->oavctx->codec &&
+        !strcmp(self->oavctx->codec->name, "libx264")) {
+        /* libx264 reconfigures its rate control when these change: no IDR frame needed */
+        int kbps = __atomic_load_n(&self->stream->transcoder->video_kbps, __ATOMIC_RELAXED);
+
+        if (kbps > 0 && self->oavctx->bit_rate != (int64_t)kbps * 1000) {
+            self->oavctx->bit_rate = (int64_t)kbps * 1000;
+            self->oavctx->rc_max_rate = (int64_t)kbps * 1600;
+            self->oavctx->rc_buffer_size = kbps * 600;
+            tvh_context_log(self, LOG_DEBUG, "bitrate changed to %d kbit/s", kbps);
+        }
+    }
+
     self->pts = avframe->pts;
 #if LIBAVUTIL_VERSION_MAJOR > 58 || (LIBAVUTIL_VERSION_MAJOR == 58 && LIBAVUTIL_VERSION_MINOR > 2)
     if (avframe->flags & AV_FRAME_FLAG_INTERLACED) {

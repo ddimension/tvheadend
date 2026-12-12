@@ -53,6 +53,18 @@ transcoder_request_keyframe(streaming_target_t *st)
 
 
 void
+transcoder_set_bitrate(streaming_target_t *st, int video_kbps, int audio_kbps)
+{
+    TVHTranscoder *tc = (TVHTranscoder *)st;
+
+    if (tc == NULL)
+        return;
+    __atomic_store_n(&tc->video_kbps, video_kbps > 0 ? video_kbps : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&tc->audio_kbps, audio_kbps > 0 ? audio_kbps : 0, __ATOMIC_RELAXED);
+}
+
+
+void
 transcoder_set_audio_select(streaming_target_t *st,
                             int (*cb)(void *opaque, const streaming_start_t *ss), void *opaque)
 {

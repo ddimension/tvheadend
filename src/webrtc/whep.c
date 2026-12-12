@@ -105,6 +105,8 @@
 #include "dvr/dvr.h"
 #include "webrtc/h264_idr.h"
 #include "webrtc/whep_rtpfmt.h"
+#include "webrtc/whep_bwe.h"
+#include "webrtc/whep_ice.h"
 #if ENABLE_LIBAV
 #include "lang_codes.h"
 #include "transcoding/codec.h"
@@ -189,6 +191,9 @@ typedef struct whep_media {
   char         mid[64];
   int          playout_id;   /* extmap id of the playout-delay extension, 0 if none */
   int          pts_id;       /* extmap id of the PTS offset extension, 0 if none */
+  int          twcc_id;      /* extmap id of the transport-wide sequence number extension, 0 if none */
+  int          fb_twcc;      /* a=rtcp-fb transport-cc */
+  int          fb_remb;      /* a=rtcp-fb goog-remb */
   int          dir;          /* 0 sendrecv/unspecified, 1 sendonly, 2 recvonly, 3 inactive */
   int          ncodecs;
   whep_codec_t codecs[WHEP_MAX_CODECS];
@@ -240,6 +245,8 @@ typedef struct whep_choice {
   char fmtp[256];
   int  playout_id;
   int  pts_id;
+  int  twcc_id;              /* video: transport-wide-cc extension id when the offer has it and transport-cc feedback */
+  int  remb;                 /* video: the offer has goog-remb */
   int  vcodec;               /* video: SCT_H264 or SCT_HEVC */
   whep_acodec_t ac[WA_NUM];  /* audio: the formats of the offer we can send */
 } whep_choice_t;
@@ -327,6 +334,13 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
         m->playout_id = id;
       else if (uri && strstr(uri, WHEP_PTS_URN) && id >= 1 && id <= 255)
         m->pts_id = id;
+      else if (uri && strstr(uri, "transport-wide-cc-extensions") && id >= 1 && id <= 255)
+        m->twcc_id = id;
+    } else if (strncmp(line, "a=rtcp-fb:", 10) == 0) {
+      if (strstr(line, " transport-cc"))
+        m->fb_twcc = 1;
+      else if (strstr(line, " goog-remb"))
+        m->fb_remb = 1;
     } else if (strncmp(line, "a=rtpmap:", 9) == 0) {
       chans = 0;
       if (sscanf(line + 9, "%d %15[^/]/%d/%d", &pt, name, &clock, &chans) >= 3 &&
@@ -436,6 +450,8 @@ whep_choose(const whep_offer_t *o, int src_video,
         strlcpy(video->mid, m->mid, sizeof(video->mid));
         video->playout_id = m->playout_id;
         video->pts_id = m->pts_id;
+        video->twcc_id = m->fb_twcc ? m->twcc_id : 0;
+        video->remb = m->fb_remb;
       }
     } else if (!audio->found && strcmp(m->kind, "audio") == 0) {
       for (j = 0; j < m->ncodecs; j++) {
@@ -504,6 +520,7 @@ whep_source_video(channel_t *ch)
   return SCT_NONE;
 }
 
+static int whep_vaapi_norc;   /* the VAAPI driver has no bitrate rate control (CQP only): bandwidth adaptation uses libx264 */
 static int whep_vaapi_ok;     /* the vaapi video codec profile exists */
 static int whep_sw_ok;        /* the libx264 video codec profile exists */
 static int whep_hevc_vaapi_ok; /* the hevc_vaapi video codec profile exists */
@@ -1022,6 +1039,7 @@ typedef struct whep_track {
   int      tr;            /* libdatachannel track id, -1 if none */
   int      playout_id;    /* playout-delay extension id, 0 if not negotiated */
   int      pts_id;        /* PTS offset extension id, 0 if not negotiated */
+  int      twcc_id;       /* transport-wide sequence number extension id, 0 if not negotiated */
   int      es_index;      /* selected elementary stream index, -1 if none */
   int      akind;         /* audio: WA_* format sent */
   uint32_t clock;         /* RTP clock rate */
@@ -1188,6 +1206,29 @@ typedef struct whep_session {
   unsigned             ws_bdet_aus, ws_bdet_i;
   int64_t              ws_bdet_start;
   int                  ws_switch_tc;      /* B frames found: switch to the transcode profile */
+
+  /* bandwidth estimation and adaptation (whep_bwe_tick()) */
+  whep_bwe_t           ws_bwe;
+  tvh_mutex_t          ws_bwe_mutex;      /* ws_bwe: the feedback arrives in a libdatachannel thread */
+  int                  ws_bwe_on;         /* transport-wide feedback or REMB negotiated */
+  int                  ws_twcc_tr;        /* the track with the transport-wide sequence numbers, -1 */
+  int                  ws_remb_ok;
+  int64_t              ws_bwe_tick;
+  uint64_t             ws_bwe_vbytes;     /* video bytes at ws_bwe_vprev */
+  int64_t              ws_bwe_vprev;
+  int64_t              ws_bwe_vbps;       /* video bitrate sent in passthrough (smoothed) */
+  int64_t              ws_bwe_src_bps;    /* the same, kept while transcoding */
+  int                  ws_bwe_tc;         /* video transcoded because of the bandwidth */
+  int                  ws_bwe_atc;        /* audio converted to Opus 64k because of the bandwidth */
+  int                  ws_bwe_vkbps;      /* video encoder target (kbit/s), 0 profile's own */
+  int                  ws_bwe_req;        /* resubscribe: the profile or its bitrate changed */
+  int                  ws_force_new;      /* the next whep_do_tune() makes a new subscription */
+  int                  ws_bwe_nom;        /* nominal (maximum) video bitrate of the encoder profile (kbit/s) */
+  int                  ws_bwe_vaapi;      /* the encoder is VAAPI: the bitrate changes with a new subscription only */
+  int64_t              ws_bwe_low, ws_bwe_high, ws_bwe_alow, ws_bwe_ahigh;
+  int64_t              ws_bwe_reinit, ws_bwe_up, ws_bwe_evt;
+  int64_t              ws_bwe_est_min, ws_bwe_est_max, ws_bwe_est;
+  unsigned             ws_bwe_switches, ws_bwe_reinits, ws_bwe_aswitches;
   int64_t              ws_pli_last;       /* last forced keyframe */
   char                 ws_profile[48];
 
@@ -3090,7 +3131,11 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
     /* the VAAPI encoder could not be opened: use the software encoder from now on */
     tvhwarn(LS_WEBRTC, "whep: session %s: the VAAPI encoder does not work (no video from "
             "profile '%s'), falling back to the software encoder", ws->ws_id, ws->ws_profile);
-    *whep_vaapi_flag(ws) = 0;
+    if (ws->ws_bwe_on && !whep_vaapi_norc) {
+      tvhwarn(LS_WEBRTC, "whep: bandwidth adaptation: the VAAPI driver has no bitrate rate control, using libx264");
+      whep_vaapi_norc = 1;
+    } else
+      *whep_vaapi_flag(ws) = 0;
     ws->ws_switch_tc = 1;
     whep_wakeup();
     return;
@@ -3987,6 +4032,10 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   } else if (!offer_has_src && src_audio != SCT_NONE) {
     tvhwarn(LS_WEBRTC, "whep: source audio %s is not in the offer and the offer has "
             "no Opus either, video only", streaming_component_type2txt(src_audio));
+  } else if (ws->ws_bwe_atc && ws->ws_xkind == WA_OPUS && ws->ws_have_audio_pt && src_audio != SCT_NONE) {
+#if ENABLE_LIBAV
+    *transcode = 1;         /* little bandwidth: Opus 64 kbit/s (see whep_bwe_tick()) */
+#endif
   }
 
   *vtc = 0;
@@ -4008,6 +4057,11 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
     /* the client decodes MPEG-1/2 video (MPV, RFC 2250): B frames and all */
     ws->ws_pick_mpv = 1;
     *vmode = "video passthrough (MPEG-2 as MPV, RFC 2250)";
+  } else if (ws->ws_bwe_tc && ws->ws_have_video_pt && ws->ws_vcodec == SCT_H264) {
+#if ENABLE_LIBAV
+    *vtc = 1;
+    *vmode = "video transcode (bandwidth estimate)";
+#endif
   } else if (ws->ws_have_video_pt && src_video != SCT_NONE && src_video != ws->ws_vcodec &&
              SCT_ISVIDEO(src_video)) {
 #if ENABLE_LIBAV
@@ -4055,7 +4109,7 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   if (*vtc) {
     int hevc = ws->ws_vcodec == SCT_HEVC;
 
-    if (*whep_vaapi_flag(ws))
+    if (*whep_vaapi_flag(ws) && !(ws->ws_bwe_on && whep_vaapi_norc))
       name = hevc ? (*transcode ? WHEP_HEVC_VAAPI_NAME : WHEP_HEVC_VAAPI_ACOPY) :
                     (*transcode ? WHEP_VAAPI_PROFILE_NAME : WHEP_VAAPI_ACOPY_NAME);
     else if (hevc ? whep_hevc_sw_ok : whep_sw_ok)
@@ -4311,6 +4365,8 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
  * global_lock must be held. Returns 0 or a negative code:
  * -1 profile not allowed, -2 profile chain, -3 subscribe failed (*error)
  */
+static int whep_bwe_nominal(const char *pname, int *vaapi);
+
 static int
 whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
                 int src_audio, int transcode, int vtc, int bdet, int weight,
@@ -4349,9 +4405,18 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
     whep_sub_destroy(su);
     return -2;
   }
-  if (su->su_prch.prch_sharer && su->su_prch.prch_sharer->prsh_transcoder)
+  if (su->su_prch.prch_sharer && su->su_prch.prch_sharer->prsh_transcoder) {
     transcoder_set_audio_select(su->su_prch.prch_sharer->prsh_transcoder,
                                 whep_xcode_audio_select, ws);
+    /* the bitrates the bandwidth estimate asks for (see whep_bwe_tick()) */
+    if (vtc) {
+      ws->ws_bwe_nom = whep_bwe_nominal(profile_get_name(pro), &ws->ws_bwe_vaapi);
+      if (ws->ws_bwe_vkbps > ws->ws_bwe_nom)
+        ws->ws_bwe_vkbps = ws->ws_bwe_nom;
+    }
+    transcoder_set_bitrate(su->su_prch.prch_sharer->prsh_transcoder, vtc ? ws->ws_bwe_vkbps : 0,
+                           ws->ws_bwe_atc ? 64 : 0);
+  }
   if (su->su_prch.prch_timeshift)   /* no big read ahead: the RTP timeline follows the delivery */
     timeshift_set_play_buf(su->su_prch.prch_timeshift, WHEP_TS_PLAY_BUF);
   if (ws->ws_early && su->su_prch.prch_gh) {
@@ -4787,6 +4852,17 @@ whep_session_destroy(whep_session_t *ws)
           ws->ws_id, ws->ws_username, ws->ws_channel,
           ws->ws_video.frames, ws->ws_video.bytes,
           ws->ws_audio.frames, ws->ws_audio.bytes);
+  if (ws->ws_bwe_on) {
+    const whep_bwe_t *b = &ws->ws_bwe;
+
+    tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth estimate (%s) last %"PRId64" kbit/s (min %"PRId64", max %"PRId64"), "
+            "delay based %"PRId64", loss based %"PRId64" kbit/s, acked %"PRId64" kbit/s, %d overuses, "
+            "%d/%d probes ok (last %"PRId64" kbit/s), %u transcode/audio switches (%u audio), %u encoder changes",
+            ws->ws_id, b->have_twcc ? "transport-wide-cc" : (b->have_remb ? "REMB" : "no feedback"),
+            ws->ws_bwe_est / 1000, ws->ws_bwe_est_min / 1000, ws->ws_bwe_est_max / 1000, b->delay_bps / 1000,
+            b->loss_bps / 1000, b->acked_bps / 1000, b->overuses, b->probes_ok, b->probes,
+            b->last_probe_bps / 1000, ws->ws_bwe_switches, ws->ws_bwe_aswitches, ws->ws_bwe_reinits);
+  }
   for (int i = 1; i < ws->ws_naud; i++)
     tvhinfo(LS_WEBRTC, "whep: session %s: audio m-line %s: %"PRIu64" frames/%"PRIu64" bytes",
             ws->ws_id, whep_atr(ws, i)->mid, whep_atr(ws, i)->frames, whep_atr(ws, i)->bytes);
@@ -4810,12 +4886,312 @@ whep_session_destroy(whep_session_t *ws)
     access_destroy(ws->ws_access);
   tvh_cond_destroy(&ws->ws_cond);
   tvh_mutex_destroy(&ws->ws_mutex);
+  tvh_mutex_destroy(&ws->ws_bwe_mutex);
   free(ws->ws_vheader);
   free(ws->ws_username);
   free(ws->ws_channel);
   free(ws->ws_peer);
   free(ws->ws_ua);
   free(ws);
+}
+
+/* ------------------------------------------------------------------ */
+/* Bandwidth estimation and adaptation                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The receiver reports what it received: transport-wide feedback (RTCP
+ * RTPFB 15, draft-holmer-rmcat-transport-wide-cc-extensions-01) or REMB
+ * (PSFB 15, draft-alvestrand-rmcat-remb-03). Both come with the RTCP of the
+ * video track (libdatachannel thread).
+ */
+static int
+whep_bwe_sent(void *opaque, uint16_t seq, int64_t *us, int *size)
+{
+  whep_session_t *ws = opaque;
+
+  return rtcGetTrackTwccSent(ws->ws_twcc_tr, seq, us, size) == 0 ? 0 : -1;
+}
+
+static void
+whep_cb_rtcp(int tr, const char *msg, int size, void *ptr)
+{
+  whep_session_t *ws = ptr;
+  const uint8_t *p = (const uint8_t *)msg;
+  int64_t now = getmonoclock();
+  int off = 0;
+
+  (void)tr;
+  if (size < 0 || ws->ws_closing)
+    return;
+  while (off + 4 <= size) {
+    int len = (((p[off + 2] << 8) | p[off + 3]) + 1) * 4;
+
+    if (off + len > size)
+      break;
+    if ((p[off] >> 6) == 2 && p[off + 1] == 205 && (p[off] & 0x1f) == 15 && ws->ws_twcc_tr >= 0) {
+      tvh_mutex_lock(&ws->ws_bwe_mutex);
+      whep_bwe_twcc(&ws->ws_bwe, now, p + off, len, whep_bwe_sent, ws);
+      tvh_mutex_unlock(&ws->ws_bwe_mutex);
+    } else if ((p[off] >> 6) == 2 && p[off + 1] == 206 && (p[off] & 0x1f) == 15 && len >= 20 &&
+               !memcmp(p + off + 12, "REMB", 4)) {
+      int exp = p[off + 17] >> 2;
+      int64_t mant = ((p[off + 17] & 3) << 16) | (p[off + 18] << 8) | p[off + 19];
+
+      tvh_mutex_lock(&ws->ws_bwe_mutex);
+      whep_bwe_remb(&ws->ws_bwe, now, exp < 40 ? mant << exp : 0);
+      tvh_mutex_unlock(&ws->ws_bwe_mutex);
+    }
+    off += len;
+  }
+}
+
+/* nominal video bitrate (kbit/s) of the encoder profile of a stream profile name; global_lock held */
+static int
+whep_bwe_nominal(const char *pname, int *vaapi)
+{
+#if ENABLE_LIBAV
+  const char *cn;
+  TVHCodecProfile *cp;
+  int hevc = !strncmp(pname, "webrtc-hevc", 11), va = strstr(pname, "vaapi") != NULL;
+
+  *vaapi = va;
+  cn = hevc ? (va ? WHEP_HEVC_VAAPI_CODEC : WHEP_HEVC_SW_CODEC) : (va ? WHEP_VAAPI_CODEC : WHEP_SW_CODEC);
+  cp = codec_find_profile(cn);
+  if (cp && cp->bit_rate >= 100)
+    return (int)cp->bit_rate;
+#else
+  *vaapi = 0;
+#endif
+  return 5000;
+}
+
+/* the VAAPI encoder gets its bitrate when it is opened: these are the steps */
+static const int whep_bwe_tiers[] = { 300, 500, 800, 1200, 1800, 2500, 3500, 5000, 6500, 8000, 12000 };
+
+static int
+whep_bwe_tier(int kbps, int nom)
+{
+  int i, t = whep_bwe_tiers[0];
+
+  for (i = 0; i < (int)ARRAY_SIZE(whep_bwe_tiers); i++)
+    if (whep_bwe_tiers[i] <= kbps && whep_bwe_tiers[i] <= nom)
+      t = whep_bwe_tiers[i];
+  return t;
+}
+
+/* ws_mutex held: a cluster of padding only RTP packets sent back to back, measured by the receiver */
+static void
+whep_bwe_probe_send(whep_session_t *ws, int64_t target, int64_t now)
+{
+  uint16_t first;
+  int tr = ws->ws_twcc_tr, i, n = MINMAX((int)(target * 15 / 8000 / 275), 5, 200), sent = 0;
+
+  if (tr < 0 || !rtcIsOpen(tr) || rtcGetTrackTwccNext(tr, &first) < 0)
+    return;
+  rtcSetTrackRtpMarker(tr, 0);
+  rtcSetTrackRtpPadding(tr, 255);
+  for (i = 0; i < n; i++)
+    if (rtcSendMessage(tr, "", 0) == 0)
+      sent++;
+  rtcSetTrackRtpPadding(tr, 0);
+  rtcSetTrackRtpMarker(tr, -1);
+  tvh_mutex_lock(&ws->ws_bwe_mutex);
+  whep_bwe_probe_sent(&ws->ws_bwe, now, first, sent, sent * 275);
+  tvh_mutex_unlock(&ws->ws_bwe_mutex);
+  tvhdebug(LS_WEBRTC, "whep: session %s: probe cluster %d packets for %"PRId64" kbit/s (first seq %u; last: %d of %d received, %d lost, span %"PRId64" us)",
+           ws->ws_id, sent, target / 1000, first, ws->ws_bwe.lp_got, ws->ws_bwe.lp_n, ws->ws_bwe.lp_lost, ws->ws_bwe.lp_span);
+}
+
+/* ws_mutex held */
+static void
+whep_bwe_event(whep_session_t *ws, int64_t est, int64_t now)
+{
+  htsmsg_t *m;
+  const whep_bwe_t *b = &ws->ws_bwe;
+
+  ws->ws_bwe_evt = now;
+  if (ws->ws_dc < 0 || !rtcIsOpen(ws->ws_dc))
+    return;
+  m = htsmsg_create_map();
+  htsmsg_add_str(m, "type", "bandwidth");
+  htsmsg_add_s64(m, "estimate", est / 1000);                 /* kbit/s */
+  htsmsg_add_s64(m, "delay_based", b->delay_bps / 1000);
+  htsmsg_add_s64(m, "loss_based", b->loss_bps / 1000);
+  htsmsg_add_s64(m, "acked", b->acked_bps / 1000);
+  htsmsg_add_s64(m, "video", ws->ws_bwe_vbps / 1000);
+  htsmsg_add_s64(m, "encoder", ws->ws_bwe_vkbps);
+  htsmsg_add_str(m, "source", b->have_twcc ? "twcc" : "remb");
+  htsmsg_add_str(m, "video_mode", ws->ws_vtc ? (ws->ws_bwe_tc ? "transcode-bandwidth" : "transcode") : "passthrough");
+  htsmsg_add_bool(m, "audio_opus64", ws->ws_bwe_atc);
+  whep_dc_send_msg(ws, m);
+}
+
+/* ws_mutex held: ask the housekeeping thread to subscribe again */
+static void
+whep_bwe_resub(whep_session_t *ws, int64_t now, const char *why)
+{
+  ws->ws_bwe_req = 1;
+  ws->ws_bwe_reinit = now;
+  ws->ws_bwe_switches++;
+  tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: %s", ws->ws_id, ws->ws_bwe_est / 1000, why);
+  whep_wakeup();
+}
+
+/*
+ * Housekeeping thread, ws_mutex held. The estimate drives
+ *  - the bitrate of the video encoder when the video is transcoded: libx264 follows in place, the
+ *    VAAPI encoder gets it when it is opened (steps, a new subscription at most every 2.5 s down /
+ *    10 s up),
+ *  - passthrough -> transcoding when the estimate is below 1.1 x the bitrate of the stream for more
+ *    than 3 s, back when it is above 1.5 x for more than 10 s,
+ *  - the audio -> Opus 64 kbit/s below 300 kbit/s (back above 600 kbit/s for 10 s).
+ */
+static void
+whep_bwe_tick(whep_session_t *ws, int64_t now)
+{
+  int mode = config.webrtc_bwe_mode;
+  int64_t est, probe = 0, vref, dt;
+  int have, up = 0, age_ok;
+
+  if (!ws->ws_bwe_on || ws->ws_closing || !ws->ws_connected || now - ws->ws_bwe_tick < 250000)
+    return;
+  ws->ws_bwe_tick = now;
+  tvh_mutex_lock(&ws->ws_bwe_mutex);
+  have = ws->ws_bwe.have_twcc || ws->ws_bwe.have_remb;
+  est = whep_bwe_estimate(&ws->ws_bwe, now);
+  age_ok = ws->ws_bwe.have_twcc ? now - ws->ws_bwe.start_us > 6000000 :
+           ws->ws_bwe.have_remb && now - ws->ws_bwe.remb_us < 6000000;
+  if (have && mode > 0)
+    probe = whep_bwe_probe_due(&ws->ws_bwe, now);
+  tvh_mutex_unlock(&ws->ws_bwe_mutex);
+  if (!have)
+    return;
+  ws->ws_bwe_est = est;
+  /* retransmissions on NACK may use a fifth of the estimate (a congested path gets no NACK storm) */
+  if (ws->ws_twcc_tr >= 0)
+    rtcSetTrackNackBudget(ws->ws_twcc_tr, (int)MIN(est / 5, 100000000));
+  if (ws->ws_bwe_est_min == 0 || est < ws->ws_bwe_est_min)
+    ws->ws_bwe_est_min = est;
+  if (est > ws->ws_bwe_est_max)
+    ws->ws_bwe_est_max = est;
+  if (probe > 0)
+    whep_bwe_probe_send(ws, probe, now);
+
+  /* the bitrate of the video sent (smoothed over a few seconds) */
+  dt = now - ws->ws_bwe_vprev;
+  if (ws->ws_bwe_vprev && dt > 0 && ws->ws_video.bytes >= ws->ws_bwe_vbytes) {
+    int64_t cur = (int64_t)(ws->ws_video.bytes - ws->ws_bwe_vbytes) * 8 * 1000000 / dt;
+
+    ws->ws_bwe_vbps = ws->ws_bwe_vbps ? ws->ws_bwe_vbps + (cur - ws->ws_bwe_vbps) / 8 : cur;
+  }
+  ws->ws_bwe_vprev = now;
+  ws->ws_bwe_vbytes = ws->ws_video.bytes;
+  if (!ws->ws_vtc && ws->ws_cur && ws->ws_video.epoch_frames > 50 && ws->ws_bwe_vbps > 0)
+    ws->ws_bwe_src_bps = ws->ws_bwe_vbps;
+  vref = ws->ws_bwe_src_bps;
+
+  if (now - ws->ws_bwe_evt >= (est != ws->ws_bwe.est_bps ? 1000000 : 3000000))
+    whep_bwe_event(ws, est, now);
+  if (mode == 0 || !age_ok || ws->ws_bwe_req || ws->ws_cur == NULL || ws->ws_cur->su_rec ||
+      ws->ws_closing || ws->ws_ctl_busy || ws->ws_standby)
+    return;
+
+  /* audio */
+  if (ws->ws_xkind == WA_OPUS && ws->ws_have_audio_pt) {
+    if (!ws->ws_bwe_atc) {
+      if (est >= 300000)
+        ws->ws_bwe_alow = 0;
+      else if (!ws->ws_bwe_alow)
+        ws->ws_bwe_alow = now;
+      else if (now - ws->ws_bwe_alow > 3000000) {
+        ws->ws_bwe_atc = 1;
+        ws->ws_bwe_aswitches++;
+        ws->ws_bwe_alow = ws->ws_bwe_ahigh = 0;
+        whep_bwe_resub(ws, now, "audio to Opus 64 kbit/s");
+        return;
+      }
+    } else {
+      if (est <= 600000)
+        ws->ws_bwe_ahigh = 0;
+      else if (!ws->ws_bwe_ahigh)
+        ws->ws_bwe_ahigh = now;
+      else if (now - ws->ws_bwe_ahigh > 10000000) {
+        ws->ws_bwe_atc = 0;
+        ws->ws_bwe_aswitches++;
+        ws->ws_bwe_alow = ws->ws_bwe_ahigh = 0;
+        whep_bwe_resub(ws, now, "audio back to the source codec");
+        return;
+      }
+    }
+  }
+
+#if ENABLE_LIBAV
+  /* video: passthrough <-> transcoding */
+  if (mode == 2 && ws->ws_have_video_pt && vref > 0 && ws->ws_vcodec == SCT_H264 && whep_encoder_ok(ws) &&
+      ws->ws_video.es_index >= 0) {
+    if (!ws->ws_vtc && !ws->ws_bwe_tc) {
+      if (est >= vref * 11 / 10)
+        ws->ws_bwe_low = 0;
+      else if (!ws->ws_bwe_low)
+        ws->ws_bwe_low = now;
+      else if (now - ws->ws_bwe_low > 3000000) {
+        ws->ws_bwe_tc = 1;
+        ws->ws_bwe_low = ws->ws_bwe_high = 0;
+        ws->ws_bwe_vkbps = (int)MAX(est * 75 / 100000 - (ws->ws_bwe_atc ? 64 : 128), 250);
+        whep_bwe_resub(ws, now, "video passthrough -> transcoding");
+        return;
+      }
+    } else if (ws->ws_bwe_tc) {
+      if (est <= vref * 3 / 2)
+        ws->ws_bwe_high = 0;
+      else if (!ws->ws_bwe_high)
+        ws->ws_bwe_high = now;
+      else if (now - ws->ws_bwe_high > 10000000) {
+        ws->ws_bwe_tc = 0;
+        ws->ws_bwe_vkbps = 0;
+        ws->ws_bwe_low = ws->ws_bwe_high = 0;
+        whep_bwe_resub(ws, now, "video transcoding -> passthrough");
+        return;
+      }
+    }
+  }
+
+  /* the bitrate of transcoded video follows the estimate */
+  if (ws->ws_vtc && ws->ws_cur->su_vtc && ws->ws_bwe_nom > 0) {
+    int nom = ws->ws_bwe_nom, cur = ws->ws_bwe_vkbps ? ws->ws_bwe_vkbps : nom;
+    int desired = (int)MINMAX(est * 75 / 100000 - (ws->ws_bwe_atc ? 64 : 128), 250, nom), nk = cur;
+
+    if (desired < cur * 9 / 10) {
+      nk = desired;
+    } else if (desired > cur * 11 / 10 && now - ws->ws_bwe_up >= 1000000) {
+      nk = MIN(desired, cur * 115 / 100 + 1);
+      ws->ws_bwe_up = now;
+    }
+    if (ws->ws_bwe_vaapi) {
+      int t = whep_bwe_tier(nk, nom), ct = whep_bwe_tier(cur, nom);
+
+      if (t < ct && now - ws->ws_bwe_reinit >= 2500000) {
+        ws->ws_bwe_vkbps = t;
+        ws->ws_bwe_reinits++;
+        whep_bwe_resub(ws, now, "VAAPI encoder bitrate down");
+      } else if (t > ct && now - ws->ws_bwe_reinit >= 10000000 && desired >= t) {
+        ws->ws_bwe_vkbps = t;
+        ws->ws_bwe_reinits++;
+        whep_bwe_resub(ws, now, "VAAPI encoder bitrate up");
+      }
+    } else if (nk != cur && (nk > cur ? nk - cur : cur - nk) * 20 >= cur) {
+      ws->ws_bwe_vkbps = nk;
+      if (ws->ws_cur->su_prch.prch_sharer)
+        transcoder_set_bitrate(ws->ws_cur->su_prch.prch_sharer->prsh_transcoder, nk, ws->ws_bwe_atc ? 64 : 0);
+      tvhdebug(LS_WEBRTC, "whep: session %s: bandwidth %"PRId64" kbit/s: encoder %d kbit/s", ws->ws_id, est / 1000, nk);
+      up = 1;
+    }
+  }
+  (void)up;
+#else
+  (void)vref;
+#endif
 }
 
 static void *
@@ -4840,7 +5216,7 @@ whep_thread(void *aux)
       work = NULL;
       TAILQ_FOREACH(ws, &whep_sessions, ws_link) {
         tvh_mutex_lock(&ws->ws_mutex);
-        if (!ws->ws_closing && (ws->ws_ctl_n || ws->ws_sub_failed || ws->ws_switch_tc ||
+        if (!ws->ws_closing && (ws->ws_ctl_n || ws->ws_sub_failed || ws->ws_switch_tc || ws->ws_bwe_req ||
                                 ws->ws_activate_req || ws->ws_prep_work ||
                                 whep_reneg_due(ws) || (ws->ws_retune && ws->ws_cur) ||
                                 whep_pend_due(ws, getmonoclock()) ||
@@ -4879,6 +5255,8 @@ whep_thread(void *aux)
                 ws->ws_id);
         dead = 1;
       }
+      if (!dead)
+        whep_bwe_tick(ws, now);
       if (!dead && !ws->ws_connected &&
           now - ws->ws_created > WHEP_CONNECT_TIMEOUT) {
         tvhinfo(LS_WEBRTC, "whep: session %s: no connection established", ws->ws_id);
@@ -4935,6 +5313,9 @@ whep_session_alloc(const char *username, const char *channel)
   ws->ws_audio.akind = -1;
   ws->ws_xkind = -1;
   ws->ws_aindex = -1;
+  ws->ws_twcc_tr = -1;
+  tvh_mutex_init(&ws->ws_bwe_mutex, NULL);
+  whep_bwe_init(&ws->ws_bwe, 3000000, 100000, 100000000);
   ws->ws_state = RTC_NEW;
   ws->ws_vcodec = SCT_H264;
   ws->ws_idr_rewrite = whep_idr_rewrite_default;
@@ -4973,6 +5354,8 @@ whep_cb_pli(int tr, void *ptr)
   __atomic_store_n(&ws->ws_idr_need_key, 1, __ATOMIC_RELAXED);
 }
 
+static void whep_cb_rtcp(int tr, const char *msg, int size, void *ptr);
+
 static int
 whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
                  rtcCodec codec, const char *profile, const char *trackid,
@@ -4994,14 +5377,14 @@ whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
   ti.trackId     = trackid;
   ti.profile     = profile;
   t->rtp_off = whep_random32();
-  if (video && (ch->playout_id > 0 || ch->pts_id > 0)) {
+  if (video && (ch->playout_id > 0 || ch->pts_id > 0 || ch->twcc_id > 0)) {
     /*
      * rtcAddTrackEx() cannot declare RTP header extensions: without the
      * extmap lines in the answer the receiver ignores the header
      * extensions. Describe the track by hand (the same media description
      * libdatachannel generates for H264/H265, plus the extmap lines).
      */
-    char sdp[1600], fmtp[300] = "", ext[300] = "";
+    char sdp[1800], fmtp[300] = "", ext[400] = "", fb[80] = "";
     int n = 0;
 
     if (profile && profile[0])
@@ -5012,22 +5395,27 @@ whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
                     ch->playout_id);
     if (ch->pts_id > 0)
       n += snprintf(ext + n, sizeof(ext) - n, "a=extmap:%d %s\r\n", ch->pts_id, WHEP_PTS_URN);
+    if (ch->twcc_id > 0) {
+      n += snprintf(ext + n, sizeof(ext) - n, "a=extmap:%d " WHEP_BWE_TWCC_URI "\r\n", ch->twcc_id);
+      snprintf(fb, sizeof(fb), "a=rtcp-fb:%d transport-cc\r\n", ch->pt);
+    }
     snprintf(sdp, sizeof(sdp),
              "m=video 9 UDP/TLS/RTP/SAVPF %d\r\nc=IN IP4 0.0.0.0\r\na=mid:%s\r\n%s"
              "a=sendonly\r\na=ssrc:%u cname:%s\r\na=ssrc:%u msid:tvheadend %s\r\n"
              "a=msid:tvheadend %s\r\na=rtcp-mux\r\na=rtpmap:%d %s/90000\r\n"
              "a=rtcp-fb:%d nack\r\na=rtcp-fb:%d nack pli\r\na=rtcp-fb:%d ccm fir\r\n"
-             "a=rtcp-fb:%d goog-remb\r\n%s",
+             "a=rtcp-fb:%d goog-remb\r\n%s%s",
              ch->pt, ch->mid, ext, ssrc, cname, ssrc, trackid, trackid,
              ch->pt, codec == RTC_CODEC_H265 ? "H265" : "H264",
-             ch->pt, ch->pt, ch->pt, ch->pt, fmtp);
+             ch->pt, ch->pt, ch->pt, ch->pt, fb, fmtp);
     t->tr = rtcAddTrack(ws->ws_pc, sdp);
     if (t->tr >= 0) {
       t->playout_id = ch->playout_id;
       t->pts_id = ch->pts_id;
+      t->twcc_id = ch->twcc_id;
     }
   }
-  if (t->tr < 0 || (t->playout_id == 0 && t->pts_id == 0))
+  if (t->tr < 0 || (t->playout_id == 0 && t->pts_id == 0 && t->twcc_id == 0))
     t->tr = rtcAddTrackEx(ws->ws_pc, &ti);
   if (t->tr < 0) {
     tvherror(LS_WEBRTC, "whep: rtcAddTrackEx(%s) failed: %d", trackid, t->tr);
@@ -5064,6 +5452,17 @@ whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
   if (r == 0 && video) {
     rtcSetUserPointer(t->tr, ws);
     r = rtcChainPliHandler(t->tr, whep_cb_pli);
+    if (r == 0) {
+      /* RTCP feedback of the receiver we do not chain a handler for: transport-wide feedback, REMB */
+      rtcSetMessageCallback(t->tr, whep_cb_rtcp);
+      if (t->twcc_id > 0 && rtcSetTrackTwcc(t->tr, t->twcc_id) == 0) {
+        ws->ws_twcc_tr = t->tr;
+        ws->ws_bwe_on = 1;
+      } else if (ch->remb) {
+        ws->ws_remb_ok = 1;
+        ws->ws_bwe_on = 1;
+      }
+    }
   }
   if (r < 0) {
     tvherror(LS_WEBRTC, "whep: setting up media handlers for %s failed: %d", trackid, r);
@@ -5660,18 +6059,54 @@ whep_reneg_due(const whep_session_t *ws)
 
 /* HTTP --------------------------------------------------------------- */
 
+/* link: the value of a Link header (RFC 9725 4.6, ICE servers), NULL none */
+static void
+whep_reply_link(http_connection_t *hc, int rc, const char *content,
+                const char *location, const char *link)
+{
+  size_t size = hc->hc_reply.hq_size;
+  http_arg_list_t args;
+
+  TAILQ_INIT(&args);
+  if (link && link[0]) {
+    http_arg_set(&args, "Link", link);
+    if (config.cors_origin && config.cors_origin[0])
+      http_arg_set(&args, "Access-Control-Expose-Headers", "Location, Link");
+  }
+  http_send_begin(hc);
+  http_send_header(hc, rc, content, size ? (int64_t)size : INT64_MIN,
+                   NULL, location, 0, NULL, NULL, &args);
+  http_arg_flush(&args);
+  if (!hc->hc_no_output && size)
+    tcp_write_queue(hc->hc_fd, &hc->hc_reply);
+  http_send_end(hc);
+}
+
 static void
 whep_reply(http_connection_t *hc, int rc, const char *content,
            const char *location)
 {
-  size_t size = hc->hc_reply.hq_size;
+  whep_reply_link(hc, rc, content, location, NULL);
+}
 
-  http_send_begin(hc);
-  http_send_header(hc, rc, content, size ? (int64_t)size : INT64_MIN,
-                   NULL, location, 0, NULL, NULL, NULL);
-  if (!hc->hc_no_output && size)
-    tcp_write_queue(hc->hc_fd, &hc->hc_reply);
-  http_send_end(hc);
+/*
+ * OPTIONS on the WHEP endpoints (RFC 9725 4.6): the ICE servers of the configuration with
+ * credentials for this client, only for clients which are allowed to stream.
+ */
+int
+whep_http_options(http_connection_t *hc)
+{
+  whep_ice_server_t srv[WHEP_ICE_MAX];
+  char *link = NULL;
+  int n;
+
+  if (!http_access_verify(hc, ACCESS_STREAMING)) {
+    n = whep_ice_current("whep", srv, WHEP_ICE_MAX);
+    link = n > 0 ? whep_ice_link(srv, n) : NULL;
+  }
+  whep_reply_link(hc, HTTP_STATUS_OK, NULL, NULL, link);
+  free(link);
+  return 0;
 }
 
 static const char *
@@ -5785,7 +6220,7 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
 {
   const char *mode, *vmode, *pname;
   char chuuid[UUID_HEX_SIZE];
-  int src_audio, src_video, transcode, vtc, bdet, rc;
+  int src_audio, src_video, transcode, vtc, bdet, rc, fresh;
   uint32_t ts_period;
   whep_sub_t *su;
 
@@ -5805,13 +6240,15 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
   if (want_ts == 0 && !ws->ws_ts_on)
     want_ts = -1;
   ts_period = want_ts >= 0 ? whep_ts_period() : 0;
-  su = (explicit_pro || switch_tc || standby) ? NULL : whep_prep_find(ws, chuuid, pname);
+  fresh = switch_tc || ws->ws_force_new;
+  ws->ws_force_new = 0;
+  su = (explicit_pro || fresh || standby) ? NULL : whep_prep_find(ws, chuuid, pname);
   if (su && want_ts > 0 && ts_period && su->su_prch.prch_timeshift == NULL)
     su = NULL;                  /* a timeshift buffer is required: this one has none */
   if (su)
     TAILQ_REMOVE(&ws->ws_preps, su, su_link);
   tvh_mutex_unlock(&ws->ws_mutex);
-  whep_demote_cur(ws, chuuid, !switch_tc && !standby);
+  whep_demote_cur(ws, chuuid, !fresh && !standby);
   if (su) {
     su->su_expire = 0;
     su->su_listed = 0;
@@ -6287,12 +6724,14 @@ whep_ctl_run(whep_session_t *ws)
 {
   whep_ctl_msg_t *cm;
   whep_sub_t *standby = NULL;
-  int failed, sw, prep_work, retune;
+  int failed, sw, bw, prep_work, retune;
 
   tvh_mutex_lock(&ws->ws_mutex);
   failed = ws->ws_sub_failed;
   sw = ws->ws_switch_tc;
   ws->ws_switch_tc = 0;
+  bw = ws->ws_bwe_req;
+  ws->ws_bwe_req = 0;
   if (ws->ws_activate_req) {
     standby = ws->ws_standby;
     ws->ws_standby = NULL;
@@ -6312,16 +6751,22 @@ whep_ctl_run(whep_session_t *ws)
     whep_rec_switch_tc(ws);
     sw = 0;
   }
-  if (sw && !failed) {
+  if (bw && !sw && ws->ws_cur && ws->ws_cur->su_rec)
+    bw = 0;
+  if ((sw || bw) && !failed) {
     channel_t *ch;
     int error = 0, prepared;
 
     tvh_mutex_lock(&ws->ws_mutex);
-    whep_dc_event_stop(ws, "codec-change", "switching to video transcoding");
+    if (bw && !sw)
+      whep_dc_event_stop(ws, "bandwidth", "adapting to the bandwidth of the client");
+    else
+      whep_dc_event_stop(ws, "codec-change", "switching to video transcoding");
+    ws->ws_force_new = 1;
     tvh_mutex_unlock(&ws->ws_mutex);
     tvh_mutex_lock(&global_lock);
     ch = ws->ws_cur ? channel_find_by_uuid(ws->ws_chuuid) : NULL;
-    if (ch && !whep_do_tune(ws, ch, NULL, 1, 0, 0, &prepared, &error)) {
+    if (ch && !whep_do_tune(ws, ch, NULL, sw, 0, 0, &prepared, &error)) {
       tvh_mutex_unlock(&global_lock);
     } else {
       tvh_mutex_unlock(&global_lock);
@@ -6553,7 +6998,21 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   cfg.srtpProfiles = whep_null_srtp_ok(hc) ?
     "SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80:SRTP_NULL_SHA1_80" :
     "SRTP_AEAD_AES_256_GCM:SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80";
-  ws->ws_pc = rtcCreatePeerConnection(&cfg);
+  {
+    /* STUN/TURN servers of the configuration for the server side (libdatachannel notation) */
+    whep_ice_server_t srv[WHEP_ICE_MAX];
+    static __thread char ice_buf[WHEP_ICE_MAX][420];
+    const char *ice[WHEP_ICE_MAX];
+    int n = whep_ice_current("tvh", srv, WHEP_ICE_MAX), k;
+
+    for (k = 0; k < n; k++) {
+      whep_ice_rtc(&srv[k], ice_buf[k], sizeof(ice_buf[k]));
+      ice[k] = ice_buf[k];
+    }
+    cfg.iceServers = n > 0 ? ice : NULL;
+    cfg.iceServersCount = n;
+    ws->ws_pc = rtcCreatePeerConnection(&cfg);
+  }
   if (ws->ws_pc < 0) {
     tvherror(LS_WEBRTC, "whep: rtcCreatePeerConnection failed: %d", ws->ws_pc);
     ws->ws_pc = -1;
@@ -6689,7 +7148,16 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
            tvheadend_webroot ?: "", ws->ws_id);
   htsbuf_append_str(&hc->hc_reply, sdp);
   free(sdp);
-  whep_reply(hc, HTTP_STATUS_CREATED, "application/sdp", location);
+  {
+    whep_ice_server_t srv[WHEP_ICE_MAX];
+    char *link = NULL;
+    int n = whep_ice_current(ws->ws_id, srv, WHEP_ICE_MAX);
+
+    if (n > 0)
+      link = whep_ice_link(srv, n);
+    whep_reply_link(hc, HTTP_STATUS_CREATED, "application/sdp", location, link);
+    free(link);
+  }
   return 0;
 
 fail:
