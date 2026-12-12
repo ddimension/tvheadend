@@ -327,7 +327,7 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
   char *copy, *line, *save = NULL;
   whep_media_t *m = NULL;
   whep_codec_t *c;
-  int pt, clock, chans, i;
+  int pt, clock, chans, i, sdir = 0;
   char name[16];
 
   memset(o, 0, sizeof(*o));
@@ -343,6 +343,7 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
       }
       m = &o->media[o->nmedia++];
       memset(m, 0, sizeof(*m));
+      m->dir = sdir;            /* the session-level direction until the m-line has its own */
       if (sscanf(line + 2, "%15s %d", m->kind, &m->port) != 2) {
         free(copy);
         return -1;
@@ -370,6 +371,14 @@ whep_parse_offer(const char *sdp, whep_offer_t *o)
     } else if (m == NULL) {
       if (strncmp(line, "a=group:BUNDLE", 14) == 0 && o->bundle[0] == '\0')
         strlcpy(o->bundle, line + 14, sizeof(o->bundle));
+      else if (strcmp(line, "a=sendonly") == 0)
+        sdir = 1;
+      else if (strcmp(line, "a=recvonly") == 0)
+        sdir = 2;
+      else if (strcmp(line, "a=inactive") == 0)
+        sdir = 3;
+      else if (strcmp(line, "a=sendrecv") == 0)
+        sdir = 0;
       continue;
     } else if (strcmp(line, "a=bundle-only") == 0) {
       m->bundle_only = 1;
@@ -1692,7 +1701,7 @@ whep_dc_send_str(whep_session_t *ws, const char *str)
 }
 
 /*
- * ws_mutex must be held: the start event (first) and the audio, timeline and eof events which
+ * ws_mutex must be held: the start event (first) and the audio, timeline, eof and stop events which
  * follow it. Before the offered control channel is there they wait for it (the start of a recording may
  * not wait that long), only the ones of the last start.
  */
@@ -1816,11 +1825,16 @@ static void
 whep_dc_event_stop(whep_session_t *ws, const char *reason, const char *text)
 {
   htsmsg_t *m = htsmsg_create_map();
+  char *str;
 
   htsmsg_add_str(m, "type", "stop");
   htsmsg_add_str(m, "reason", reason);
   htsmsg_add_str(m, "text", text ?: reason);
-  whep_dc_send_msg(ws, m);
+  str = htsmsg_json_serialize_to_str(m, 0);
+  htsmsg_destroy(m);
+  if (str)
+    whep_dc_send_start(ws, str, 0);     /* a start waiting for the control channel is followed by it */
+  free(str);
 }
 
 static void
@@ -6015,6 +6029,12 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   pro = whep_profile_allowed(ws, pname, vtc, src_audio, whep_ss_audio_types(ss));
   if (pro == NULL)
     return -1;
+  /* a recording without video of which no audio codec reaches the offer would play nothing */
+  if (src_video == SCT_NONE && !whep_profile_audio_reaches(ws, pro, whep_ss_audio_types(ss))) {
+    tvhwarn(LS_WEBRTC, "whep: session %s: recording '%s': no audio codec of the offer, profile '%s'",
+            ws->ws_id, title, profile_get_name(pro));
+    return -4;
+  }
 
   whep_demote_cur(ws, uuid, 0);
 
@@ -8346,6 +8366,28 @@ whep_ctl_prepare(whep_session_t *ws, htsmsg_t *m, int64_t id)
   whep_ctl_reply_send(ws, r);
 }
 
+/* housekeeping thread: subscribe again (the start message of the running subscription lacks
+   audio streams (early start), or hello asked for a timeshift buffer) */
+static void
+whep_retune_run(whep_session_t *ws)
+{
+  channel_t *ch;
+  int retune, error = 0, prepared;
+
+  tvh_mutex_lock(&ws->ws_mutex);
+  retune = ws->ws_retune && ws->ws_cur && !ws->ws_closing;
+  if (retune)
+    ws->ws_retune = 0;
+  tvh_mutex_unlock(&ws->ws_mutex);
+  if (!retune)
+    return;
+  tvh_mutex_lock(&global_lock);
+  ch = channel_find_by_uuid(ws->ws_chuuid);
+  if (ch)       /* the profile the client asked for stays */
+    whep_do_tune(ws, ch, ws->ws_tune_pro, 0, 0, ws->ws_tune_ts, &prepared, &error);
+  tvh_mutex_unlock(&global_lock);
+}
+
 /*
  * pause, resume, speed, seek, live: the requests go to the timeshift reader
  * of the active subscription; the reply comes with its answer (the effective
@@ -8360,6 +8402,7 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
   int speed = 100, isspeed = 1, kind = WHEP_PEND_SPEED;
   int64_t v;
 
+  whep_retune_run(ws);        /* the buffer a hello queued with this request asked for */
   memset(&skip, 0, sizeof(skip));
   if (!strcmp(type, "pause")) {
     speed = 0;
@@ -8825,7 +8868,7 @@ static void
 whep_ctl_run(whep_session_t *ws)
 {
   whep_ctl_msg_t *cm;
-  int failed, fail_back, sw, bw, prep_work, retune, nextdue, wake = 0;
+  int failed, fail_back, sw, bw, prep_work, nextdue, wake = 0;
 
   tvh_mutex_lock(&ws->ws_mutex);
   failed = ws->ws_sub_failed;
@@ -8901,22 +8944,7 @@ whep_ctl_run(whep_session_t *ws)
   whep_reneg_check(ws);
   whep_reneg_offer(ws);
 
-  /* the start message of the running subscription lacks audio streams (early start): subscribe again */
-  tvh_mutex_lock(&ws->ws_mutex);
-  retune = ws->ws_retune && ws->ws_cur && !ws->ws_closing;
-  if (retune)
-    ws->ws_retune = 0;
-  tvh_mutex_unlock(&ws->ws_mutex);
-  if (retune) {
-    channel_t *ch;
-    int error = 0, prepared;
-
-    tvh_mutex_lock(&global_lock);
-    ch = channel_find_by_uuid(ws->ws_chuuid);
-    if (ch)       /* the profile the client asked for stays */
-      whep_do_tune(ws, ch, ws->ws_tune_pro, 0, 0, ws->ws_tune_ts, &prepared, &error);
-    tvh_mutex_unlock(&global_lock);
-  }
+  whep_retune_run(ws);
 }
 
 /* POST ---------------------------------------------------------------- */
@@ -9225,6 +9253,8 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
     tvh_mutex_unlock(&global_lock);
     if (r == -1)
       rc = HTTP_STATUS_FORBIDDEN;
+    else if (r == -4)
+      rc = HTTP_STATUS_NOT_ACCEPTABLE;
     if (r)
       goto fail;
   } else if (chid_in) {
