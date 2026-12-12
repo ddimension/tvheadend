@@ -690,6 +690,26 @@ tsfix_disc_resync(tsfix_t *tf, tfstream_t *tfs, int64_t in)
   return 0;
 }
 
+/* The first packet of a stream that starts after a correction: it may
+ * still be before the splice. It joins the correction only when that
+ * brings it closer to the other audio/video streams. */
+static int
+tsfix_disc_first_joins(tsfix_t *tf, tfstream_t *tfs, int64_t dts)
+{
+  tfstream_t *tfs2;
+  int64_t raw, adj, d_raw = INT64_MAX, d_adj = INT64_MAX;
+
+  raw = tsfix_adj(dts, tfs->tfs_disc_adj);
+  adj = tsfix_adj(dts, tf->tf_disc_adj);
+  LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
+    if (tfs2 != tfs && (tfs2->tfs_video || tfs2->tfs_audio) &&
+        tfs2->tfs_disc_last != PTS_UNSET) {
+      d_raw = MIN(d_raw, llabs(tsfix_ts_fold(raw - tfs2->tfs_disc_last)));
+      d_adj = MIN(d_adj, llabs(tsfix_ts_fold(adj - tfs2->tfs_disc_last)));
+    }
+  return d_adj < d_raw;
+}
+
 static int
 tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 {
@@ -740,7 +760,9 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     } else if (step > 0 && step <= TSFIX_DISC_FWD) {
       tfs->tfs_last_step = step;
     }
-  } else if (tfs->tfs_video || tfs->tfs_audio) {
+  } else if ((tfs->tfs_video || tfs->tfs_audio) &&
+             tfs->tfs_disc_adj != tf->tf_disc_adj &&
+             tsfix_disc_first_joins(tf, tfs, pkt->pkt_dts)) {
     /* a stream that starts after a correction is on the same timeline */
     tfs->tfs_disc_adj = tf->tf_disc_adj;
   }
