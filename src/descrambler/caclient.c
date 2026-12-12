@@ -186,34 +186,91 @@ caclient_service_same(service_t *a, service_t *b)
          ma->s_dvb_mux->mm_tsid == mb->s_dvb_mux->mm_tsid;
 }
 
+static int
+caclient_same_server(caclient_t *a, caclient_t *b)
+{
+  const char *sa, *sb;
+
+  if (a == b)
+    return 1;
+  if (a->cac_server == NULL || b->cac_server == NULL)
+    return 0;
+  sa = a->cac_server(a);
+  sb = b->cac_server(b);
+  return sa && sb && strcasecmp(sa, sb) == 0;
+}
+
 /*
- * Return 1 when the client must not take another service.
- * The same service counts only once and may always be (re)started.
+ * Number of different services descrambled by the client (server = 0) or
+ * by all clients of its server (server = 1). Called with caclients_mutex
+ * and caclients_td_mutex held. *found is set when t is among them.
  */
 static int
-caclient_limit_reached(caclient_t *cac, service_t *t)
+caclient_services_count(caclient_t *cac, service_t *t, int server, int *found)
 {
+  caclient_t *c, *p;
   th_descrambler_t *td, *td2;
-  int count = 0, r = 1;
+  int count = 0, first;
 
-  if (cac->cac_max_services <= 0)
+  TAILQ_FOREACH(c, &caclients, cac_link) {
+    if (c != cac && !(server && caclient_same_server(cac, c)))
+      continue;
+    LIST_FOREACH(td, &c->cac_descramblers, td_caclient_link) {
+      if (caclient_service_same(td->td_service, t))
+        *found = 1;
+      /* a service counts only at its first descrambler */
+      first = 1;
+      TAILQ_FOREACH(p, &caclients, cac_link) {
+        if (p != cac && !(server && caclient_same_server(cac, p)))
+          continue;
+        LIST_FOREACH(td2, &p->cac_descramblers, td_caclient_link) {
+          if (td2 == td)
+            break;
+          if (caclient_service_same(td2->td_service, td->td_service)) {
+            first = 0;
+            break;
+          }
+        }
+        if (td2 || !first)
+          break;
+      }
+      count += first;
+    }
+  }
+  return count;
+}
+
+/*
+ * Return 1 when the limit is reached and t is not yet counted, so the
+ * same service may always be (re)started.
+ */
+static int
+caclient_limit_reached(caclient_t *cac, service_t *t, int server, int max)
+{
+  int found = 0, count;
+
+  if (max <= 0)
     return 0;
   tvh_mutex_lock(&caclients_td_mutex);
-  LIST_FOREACH(td, &cac->cac_descramblers, td_caclient_link) {
-    if (caclient_service_same(td->td_service, t)) {
-      r = 0;
-      break;
-    }
-    LIST_FOREACH(td2, &cac->cac_descramblers, td_caclient_link)
-      if (td2 == td || caclient_service_same(td2->td_service, td->td_service))
-        break;
-    if (td2 == td)
-      count++;
-  }
-  if (r)
-    r = count >= cac->cac_max_services;
+  count = caclient_services_count(cac, t, server, &found);
   tvh_mutex_unlock(&caclients_td_mutex);
-  return r;
+  return !found && count >= max;
+}
+
+/*
+ * The smallest non-zero server limit of the clients of the same server.
+ */
+static int
+caclient_server_limit(caclient_t *cac)
+{
+  caclient_t *c;
+  int max = 0;
+
+  TAILQ_FOREACH(c, &caclients, cac_link)
+    if (caclient_same_server(cac, c) && c->cac_server_max_services > 0 &&
+        (max == 0 || c->cac_server_max_services < max))
+      max = c->cac_server_max_services;
+  return max;
 }
 
 /*
@@ -468,15 +525,23 @@ caclient_start ( struct service *t )
 {
   caclient_t *cac;
   th_descrambler_t *head;
+  int smax;
 
   tvh_mutex_lock(&caclients_mutex);
   TAILQ_FOREACH(cac, &caclients, cac_link) {
     if (!cac->cac_enabled)
       continue;
-    if (caclient_limit_reached(cac, t)) {
+    if (caclient_limit_reached(cac, t, 0, cac->cac_max_services)) {
       tvhinfo(LS_CACLIENT, "%s: parallel services limit (%d) reached, "
                            "not used for service \"%s\"",
               cac->cac_name ?: "", cac->cac_max_services, t->s_nicename);
+      continue;
+    }
+    smax = caclient_server_limit(cac);
+    if (caclient_limit_reached(cac, t, 1, smax)) {
+      tvhinfo(LS_CACLIENT, "%s: server parallel services limit (%d) "
+                           "reached, not used for service \"%s\"",
+              cac->cac_name ?: "", smax, t->s_nicename);
       continue;
     }
     head = LIST_FIRST(&t->s_descramblers);

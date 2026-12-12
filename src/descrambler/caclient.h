@@ -61,9 +61,11 @@ typedef struct caclient {
   char *cac_comment;
   int cac_status;
   int cac_max_services;
+  int cac_server_max_services;
   LIST_HEAD(, th_descrambler) cac_descramblers;
 
   void (*cac_free)(struct caclient *cac);
+  const char *(*cac_server)(struct caclient *cac);
   void (*cac_start)(struct caclient *cac, struct service *t);
   void (*cac_conf_changed)(struct caclient *cac);
   void (*cac_cat_update)(struct caclient *cac,
