@@ -440,6 +440,26 @@ cccam_handle_keys(cccam_t *cccam, cc_service_t *ct, cc_ecm_section_t *es,
 }
 
 /**
+ * The request held after the last service stopped is answered: the ECMs
+ * refused meanwhile are not sent again on their own (unchanged sections
+ * are filtered), so ask for them once more.
+ */
+static void
+cccam_rerequest(cccam_t *cccam)
+{
+  cc_service_t *ct;
+  cc_ecm_pid_t *ep;
+  cc_ecm_section_t *es;
+
+  LIST_FOREACH(ct, &cccam->cc_services, cs_link) {
+    LIST_FOREACH(ep, &ct->cs_ecm_pids, ep_link)
+      LIST_FOREACH(es, &ep->ep_sections, es_link)
+        es->es_data_len = 0;
+    descrambler_flush_table_data(ct->td_service);
+  }
+}
+
+/**
  * A non-extended ECM reply which resolves no section: the receive cipher
  * still has to advance over the control words (see cccam_handle_keys).
  */
@@ -515,7 +535,12 @@ cccam_running_reply(cccam_t *cccam, uint8_t *buf, int len)
       break;
     case MSG_EMM_REQUEST:   /* emm ack */
       tvhtrace(cccam->cc_subsys, "%s: EMM message ACK received", cccam->cc_name);
-      cccam_unset_busy(cccam);
+      if (cccam->cccam_hold) {
+        cccam_unset_busy(cccam);
+        cccam_rerequest(cccam);
+      } else {
+        cccam_unset_busy(cccam);
+      }
       break;
     case MSG_SLEEPSEND:
       tvhtrace(cccam->cc_subsys, "%s: Sleep send received", cccam->cc_name);
@@ -552,6 +577,7 @@ req:
                    cccam->cc_name);
           cccam_skip_reply(cccam, buf, len);
           cccam_unset_busy(cccam);
+          cccam_rerequest(cccam);
           return 0;
         }
         es = cc_find_pending_section_any((cclient_t *)cccam, &ct);

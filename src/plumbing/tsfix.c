@@ -695,7 +695,8 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 
   if (!config.tsfix_correct_discontinuities)
     return 0;                     /* switched off: timestamps pass unchanged */
-  if (pkt->pkt_dts == PTS_UNSET)
+  /* an errored packet's DTS is not trusted (tsfix_normalize drops it) */
+  if (pkt->pkt_dts == PTS_UNSET || pkt->pkt_err)
     goto apply;
 
   if (tfs->tfs_disc_last != PTS_UNSET && (tfs->tfs_video || tfs->tfs_audio)) {
@@ -717,7 +718,8 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
         tvhwarn(LS_TSFIX, "%s: timestamp discontinuity (joined), step %"PRId64" ms",
                 streaming_component_type2txt(tfs->tfs_type), step / 90);
       } else if (!tsfix_disc_resync(tf, tfs, in)) {
-        int64_t exp = (pkt->pkt_duration >> pkt->v.pkt_field);
+        int64_t exp = tfs->tfs_video ? (pkt->pkt_duration >> pkt->v.pkt_field)
+                                     : pkt->pkt_duration;
         if (exp < 0 || exp > 90000)
           exp = 0;
         if (exp == 0 && tfs->tfs_last_step > 0)
@@ -750,7 +752,7 @@ apply:
     pkt->pkt_pts = tsfix_adj(pkt->pkt_pts, tfs->tfs_disc_adj);
     pkt->pkt_pcr = tsfix_adj(pkt->pkt_pcr, tfs->tfs_disc_adj);
   }
-  if (pkt->pkt_dts != PTS_UNSET)
+  if (pkt->pkt_dts != PTS_UNSET && !pkt->pkt_err)
     tfs->tfs_disc_last = pkt->pkt_dts;
   return 0;
 }
