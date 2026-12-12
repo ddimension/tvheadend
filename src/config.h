@@ -60,12 +60,6 @@ typedef struct config {
   int tvhtime_ntp_enabled;
   uint32_t tvhtime_tolerance;
   char *cors_origin;
-  char *tls_cert_file;
-  char *tls_key_file;
-  int https_port;
-  int htsps_port;
-  int tls_only;
-  int tls_hsts;
   uint32_t cookie_expires;
   int dscp;
   int webrtc_bwe_mode;

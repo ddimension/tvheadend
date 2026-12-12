@@ -38,11 +38,6 @@ Usage: `tvheadend [OPTIONS]`
       --http_root             Specify alternative http webroot
       --htsp_port             Specify alternative htsp port
       --htsp_port2            Specify extra htsp port
-      --https_port            Specify https (HTTP over TLS) port
-      --htsps_port            Specify htsps (HTSP over TLS) port
-      --tls_cert              PEM certificate (chain) file for TLS
-      --tls_key               PEM private key file for TLS
-      --tls_only              Do not open the plain http/htsp ports
       --useragent             Specify User-Agent header for the http client
       --xspf                  Use XSPF playlist instead of M3U
 ```

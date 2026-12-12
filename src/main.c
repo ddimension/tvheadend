@@ -90,7 +90,6 @@
 #endif
 #include <sys/resource.h>
 #include <openssl/ssl.h>
-#include "tcp_tls.h"
 #include <openssl/conf.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
@@ -152,11 +151,6 @@ int              tvheadend_running; /* do not use directly: tvheadend_is_running
 int              tvheadend_mainloop;
 int              tvheadend_webui_port;
 int              tvheadend_webui_debug;
-int              tvheadend_https_port = -1;
-int              tvheadend_htsps_port = -1;
-int              tvheadend_tls_only;
-char            *tvheadend_tls_cert;
-char            *tvheadend_tls_key;
 int              tvheadend_htsp_port;
 int              tvheadend_htsp_port_extra;
 const char      *tvheadend_cwd0;
@@ -952,16 +946,6 @@ main(int argc, char **argv)
       OPT_INT, &tvheadend_htsp_port },
     {   0, "htsp_port2", N_("Specify extra htsp port"),
       OPT_INT, &tvheadend_htsp_port_extra },
-    {   0, "https_port", N_("Specify https (HTTP over TLS) port"),
-      OPT_INT, &tvheadend_https_port },
-    {   0, "htsps_port", N_("Specify htsps (HTSP over TLS) port"),
-      OPT_INT, &tvheadend_htsps_port },
-    {   0, "tls_cert",   N_("PEM certificate (chain) file for TLS"),
-      OPT_STR, &tvheadend_tls_cert },
-    {   0, "tls_key",    N_("PEM private key file for TLS"),
-      OPT_STR, &tvheadend_tls_key },
-    {   0, "tls_only",   N_("Do not open the plain http/htsp ports"),
-      OPT_BOOL, &tvheadend_tls_only },
     {   0, "useragent",  N_("Specify User-Agent header for the http client"),
       OPT_STR, &opt_user_agent },
     {   0, "xspf",       N_("Use XSPF playlist instead of M3U"),
@@ -1199,7 +1183,6 @@ main(int argc, char **argv)
   idnode_boot();
   config_boot(opt_config, gid, uid, opt_user_agent);
   tcp_server_preinit(opt_ipv6);
-  tls_init();                        // load certificate (before dropping privileges)
   http_server_init(opt_bindaddr);    // bind to ports only
   htsp_init(opt_bindaddr);	     // bind to ports only
   satip_server_init(opt_satip_bindaddr, opt_satip_rtsp); // bind to ports only
@@ -1440,7 +1423,6 @@ main(int argc, char **argv)
   tvhftrace(LS_MAIN, fsmonitor_done);
   tvhftrace(LS_MAIN, http_client_done);
   tvhftrace(LS_MAIN, tcp_server_done);
-  tls_done();
 
   // Note: the locking is obviously a bit redundant, but without
   //       we need to disable the gtimer_arm call in epg_save()

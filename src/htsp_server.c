@@ -26,8 +26,6 @@
 #include "channels.h"
 #include "subscriptions.h"
 #include "tcp.h"
-#include "tcp_tls.h"
-#include "config.h"
 #include "packet.h"
 #include "access.h"
 #include "htsp_server.h"
@@ -52,7 +50,7 @@
  * Datatypes and variables
  * *************************************************************************/
 
-static void *htsp_server, *htsp_server_2, *htsps_server;
+static void *htsp_server, *htsp_server_2;
 
 #define HTSP_PROTO_VERSION 46
 
@@ -3722,7 +3720,7 @@ htsp_serve(int fd, void **opaque, struct sockaddr_storage *source,
   while((hf = LIST_FIRST(&htsp.htsp_files)) != NULL)
     htsp_file_destroy(hf);
 
-  tcp_close(fd);
+  close(fd);
 
   /* Free memory (leave lock in place, for parent method) */
   tvh_mutex_lock(&global_lock);
@@ -3759,21 +3757,9 @@ htsp_init(const char *bindaddr)
     .stop   = NULL,
     .cancel = htsp_server_cancel
   };
-  static tcp_server_ops_t tls_ops = {
-    .tls    = 1,
-    .start  = htsp_serve,
-    .stop   = NULL,
-    .cancel = htsp_server_cancel
-  };
-  extern int tvheadend_htsps_port;
-  int tls_port = tls_listen_port(tvheadend_htsps_port, config.htsps_port);
-  int plain = !tls_plain_disabled();
-
-  if (tls_port > 0)
-    htsps_server = tcp_server_create(LS_HTSP, "HTSPS", bindaddr, tls_port, &tls_ops, NULL);
-  if (plain && tvheadend_htsp_port > 0)
+  if (tvheadend_htsp_port > 0)
     htsp_server = tcp_server_create(LS_HTSP, "HTSP", bindaddr, tvheadend_htsp_port, &ops, NULL);
-  if (plain && tvheadend_htsp_port_extra > 0)
+  if (tvheadend_htsp_port_extra > 0)
     htsp_server_2 = tcp_server_create(LS_HTSP, "HTSP2", bindaddr, tvheadend_htsp_port_extra, &ops, NULL);
 }
 
@@ -3787,8 +3773,6 @@ htsp_register(void)
     tcp_server_register(htsp_server);
   if (htsp_server_2)
     tcp_server_register(htsp_server_2);
-  if (htsps_server)
-    tcp_server_register(htsps_server);
 }
 
 /**
@@ -3800,9 +3784,6 @@ htsp_done(void)
   tvh_mutex_lock(&global_lock);
   if (htsp_server_2)
     tcp_server_delete(htsp_server_2);
-  if (htsps_server)
-    tcp_server_delete(htsps_server);
-  htsps_server = NULL;
   if (htsp_server)
     tcp_server_delete(htsp_server);
   tvh_mutex_unlock(&global_lock);

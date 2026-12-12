@@ -18,7 +18,6 @@
 
 #include "tvheadend.h"
 #include "tcp.h"
-#include "tcp_tls.h"
 #include "http.h"
 #include "access.h"
 #include "notify.h"
@@ -38,7 +37,6 @@
 #endif
 
 void *http_server;
-void *https_server;
 static int http_server_running;
 
 static tvh_mutex_t http_paths_mutex = TVH_THREAD_MUTEX_INITIALIZER;
@@ -487,9 +485,6 @@ http_send_header(http_connection_t *hc, int rc, const char *content,
   if(hc->hc_session && !sess)
     htsbuf_qprintf(&hdrs, "Session: %s\r\n", hc->hc_session);
 
-  if (tls_hsts_enabled() && tcp_is_tls(hc->hc_fd))
-    htsbuf_append_str(&hdrs, "Strict-Transport-Security: max-age=31536000\r\n");
-
   htsbuf_append_str(&hdrs, "\r\n");
 
   tcp_write_queue(hc->hc_fd, &hdrs);
@@ -893,9 +888,9 @@ http_extra_flush(http_connection_t *hc)
     if (hd == NULL)
       goto unlock;
     do {
-      r = tcp_send_nb(hc->hc_fd, hd->hd_data + hd->hd_data_off,
-                      hd->hd_data_size - hd->hd_data_off,
-                      TAILQ_NEXT(hd, hd_link) != NULL);
+      r = send(hc->hc_fd, hd->hd_data + hd->hd_data_off,
+               hd->hd_data_size - hd->hd_data_off,
+               MSG_DONTWAIT | (TAILQ_NEXT(hd, hd_link) ? MSG_MORE : 0));
       serr = errno;
     } while (r < 0 && serr == EINTR);
     if (r > 0 && r + hd->hd_data_off >= hd->hd_data_size) {
@@ -995,10 +990,8 @@ http_get_hostpath(http_connection_t *hc, char *buf, size_t buflen)
           http_arg_get(&hc->hc_args, "X-Forwarded-Host");
   proto = http_arg_get(&hc->hc_args, "X-Forwarded-Proto");
 
-  if (proto == NULL)
-    proto = tcp_is_tls(hc->hc_fd) ? "https" : "http";
   snprintf(buf, buflen, "%s://%s%s",
-           proto, host ?: "localhost", tvheadend_webroot ?: "");
+           proto ?: "http", host ?: "localhost", tvheadend_webroot ?: "");
 
   return buf;
 }
@@ -2157,7 +2150,7 @@ http_serve(int fd, void **opaque, struct sockaddr_storage *peer,
 
   http_serve_requests(&hc);
 
-  tcp_close(fd);
+  close(fd);
 
   // Note: leave global_lock held for parent
   tvh_mutex_lock(&global_lock);
@@ -2186,22 +2179,9 @@ http_server_init(const char *bindaddr)
     .stop   = NULL,
     .cancel = http_cancel
   };
-  static tcp_server_ops_t tls_ops = {
-    .tls      = 1,
-    .tls_http = 1,
-    .start    = http_serve,
-    .stop     = NULL,
-    .cancel   = http_cancel
-  };
-  int tls_port = tls_listen_port(tvheadend_https_port, config.https_port);
-
   RB_INIT(&http_nonces);
-  if (tvheadend_webui_port > 0 && !tls_plain_disabled()) {
+  if (tvheadend_webui_port > 0) {
     http_server = tcp_server_create(LS_HTTP, "HTTP", bindaddr, tvheadend_webui_port, &ops, NULL);
-    atomic_set(&http_server_running, 1);
-  }
-  if (tls_port > 0) {
-    https_server = tcp_server_create(LS_HTTP, "HTTPS", bindaddr, tls_port, &tls_ops, NULL);
     atomic_set(&http_server_running, 1);
   }
 }
@@ -2209,10 +2189,7 @@ http_server_init(const char *bindaddr)
 void
 http_server_register(void)
 {
-  if (http_server)
-    tcp_server_register(http_server);
-  if (https_server)
-    tcp_server_register(https_server);
+  tcp_server_register(http_server);
 }
 
 void
@@ -2226,9 +2203,6 @@ http_server_done(void)
   if (http_server)
     tcp_server_delete(http_server);
   http_server = NULL;
-  if (https_server)
-    tcp_server_delete(https_server);
-  https_server = NULL;
   tvh_mutex_lock(&http_paths_mutex);
   while ((hp = LIST_FIRST(&http_paths)) != NULL) {
     LIST_REMOVE(hp, hp_link);
