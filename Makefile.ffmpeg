@@ -673,6 +673,12 @@ ifneq (,$(filter yes,$(CONFIG_NVENC) $(CONFIG_LIBFDKAAC)))
 
 EXTLIBS += nonfree
 
+else
+
+# OpenSSL 3 (Apache-2.0) is compatible with the GPL version 3: without the non-free
+# parts the result stays redistributable
+EXTLIBS += version3
+
 endif
 
 
@@ -701,7 +707,6 @@ $(LIB_ROOT)/$(FFMPEG)/.tvh_build: \
 	cd $(LIB_ROOT)/$(FFMPEG) && $(CONFIGURE_FFMPEG) \
 		--disable-all \
 		--enable-gpl \
-		--enable-nonfree \
 		--extra-cflags="$(ECFLAGS)" \
 		--extra-libs="$(ELIBS)" \
 		--pkg-config="$(ROOTDIR)/support/pkg-config.ffmpeg" \
