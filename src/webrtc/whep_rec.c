@@ -2541,8 +2541,7 @@ whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *chain,
   r->r_start_ms = start_ms;
   r->r_cmd_seek = 0;
   r->r_seeking = 0;
-  r->r_cmd_speed = INT_MIN;
-  r->r_speed = 100;
+  r->r_speed = 100;             /* r_cmd_speed: a command queued before (whep_rec_stop() clears it) */
   r->r_trick = 0;
   r->r_sent_start = 0;
   r->r_run = r->r_rd_run = 1;
@@ -2630,6 +2629,7 @@ whep_rec_stop(whep_rec_t *r)
   }
   tvh_mutex_lock(&r->r_mutex);
   rec_q_clear(r);
+  r->r_cmd_speed = INT_MIN;
   tvh_mutex_unlock(&r->r_mutex);
 }
 
