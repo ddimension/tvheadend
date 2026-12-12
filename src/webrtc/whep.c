@@ -1437,6 +1437,7 @@ typedef struct whep_session {
   int                  ws_aindex;         /* audio stream chosen by the client for this source, -1 none */
   int                  ws_apid;           /* its PID (another service of the channel has its own indices) */
   char                 ws_aclang[4];      /* its language (PIDs are local to a mux) */
+  uint8_t              ws_aatype;         /* its audio type (es_audio_type) */
   char                 ws_pbuf[64];       /* name of a stream profile (whep_pick_profile) */
   char                *ws_tune_pro;       /* profile of the client's last channel tune, NULL automatic; global_lock */
   int                  ws_tune_ts;        /* its timeshift: 1 on, -1 off, 0 the session option; global_lock */
@@ -1690,8 +1691,8 @@ whep_dc_send_str(whep_session_t *ws, const char *str)
 }
 
 /*
- * ws_mutex must be held: the start event (first) and the audio and timeline events which follow
- * it. Before the offered control channel is there they wait for it (the start of a recording may
+ * ws_mutex must be held: the start event (first) and the audio, timeline and eof events which
+ * follow it. Before the offered control channel is there they wait for it (the start of a recording may
  * not wait that long), only the ones of the last start.
  */
 static void
@@ -3073,11 +3074,11 @@ whep_aindex_for(const whep_session_t *ws, const char *uuid)
   return ws->ws_cur && !strcmp(ws->ws_chuuid, uuid) ? ws->ws_aindex : -1;
 }
 
-/* aindex when the stream has the PID and language of the chosen one, else -1 */
+/* aindex when the stream has the PID, language and audio type of the chosen one, else -1 */
 static int
-whep_achosen(const whep_session_t *ws, int aindex, int pid, const char *lang)
+whep_achosen(const whep_session_t *ws, int aindex, int pid, const char *lang, int atype)
 {
-  return pid == ws->ws_apid && !strcmp(lang, ws->ws_aclang) ? aindex : -1;
+  return pid == ws->ws_apid && !strcmp(lang, ws->ws_aclang) && atype == ws->ws_aatype ? aindex : -1;
 }
 
 /*
@@ -3124,7 +3125,8 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
     TAILQ_FOREACH(es, &t->s_components.set_all, es_link)
       if (SCT_ISAUDIO(es->es_type) && !es->es_receiver_mix) {
         sc = whep_audio_score(ws, es->es_type, es->es_lang, es->es_audio_type,
-                              es->es_channels, es->es_index, whep_achosen(ws, aindex, es->es_pid, es->es_lang));
+                              es->es_channels, es->es_index,
+                              whep_achosen(ws, aindex, es->es_pid, es->es_lang, es->es_audio_type));
         if (sc > bsc) {
           bsc = sc;
           type = es->es_type;
@@ -3199,7 +3201,8 @@ whep_audio_pick2(const whep_session_t *ws, const streaming_start_t *ss, int *kin
       continue;
     k = whep_akind_for(ws, ssc->es_type);
     score = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
-                             ssc->es_channels, ssc->es_index, whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang));
+                             ssc->es_channels, ssc->es_index,
+                             whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang, ssc->es_audio_type));
     if (n < sizeof(cand) - 80)
       n += snprintf(cand + n, sizeof(cand) - n, "%s#%d %s %s %s %dch%s", n ? ", " : "",
                     ssc->es_index, streaming_component_type2txt(ssc->es_type),
@@ -3246,7 +3249,8 @@ whep_audio_select_best(const whep_session_t *ws, const whep_sub_t *su, const str
     if (ssc->ssc_disabled || !SCT_ISAUDIO(ssc->es_type) || ssc->es_receiver_mix)
       continue;
     sc = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
-                          ssc->es_channels, ssc->es_index, whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang));
+                          ssc->es_channels, ssc->es_index,
+                          whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang, ssc->es_audio_type));
     if (su) {
       out = ssc->es_type <= SCT_LAST && (su->su_aconv & SCT_MASK(ssc->es_type)) ? su->su_aout : ssc->es_type;
       if (whep_akind_for(ws, out) >= 0)
@@ -3373,7 +3377,7 @@ whep_audio_list(const whep_session_t *ws, const streaming_start_t *ss,
     {
       int64_t score = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
                                        ssc->es_channels, ssc->es_index,
-                                       whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang));
+                                       whep_achosen(ws, ws->ws_aindex, ssc->es_pid, ssc->es_lang, ssc->es_audio_type));
       for (j = n; j > 0 && sc[j - 1] < score; j--) {
         if (j < max) {
           out[j] = out[j - 1];
@@ -5791,7 +5795,7 @@ whep_rec_src_audio(const whep_session_t *ws, whep_rec_t *rec, const char *uuid)
     if (!SCT_ISAUDIO(c->es_type) || c->es_receiver_mix)
       continue;
     sc = whep_audio_score(ws, c->es_type, c->es_lang, c->es_audio_type, c->es_channels, c->es_index,
-                          whep_achosen(ws, whep_aindex_for(ws, uuid), c->es_pid, c->es_lang));
+                          whep_achosen(ws, whep_aindex_for(ws, uuid), c->es_pid, c->es_lang, c->es_audio_type));
     if (sc > bsc) {
       bsc = sc;
       type = c->es_type;
@@ -5809,7 +5813,7 @@ whep_rec_eof_send(whep_session_t *ws, int64_t pos)
   tvhinfo(LS_WEBRTC, "whep: session %s: end of the recording at %"PRId64" ms", ws->ws_id, pos);
   snprintf(out, sizeof(out), "{\"type\":\"eof\",\"pos\":%"PRId64"}", pos);
   whep_ts_event(ws, 1);
-  whep_dc_send_str(ws, out);
+  whep_dc_send_start(ws, out, 0);     /* a late control channel gets it after the start event */
 }
 
 /*
@@ -8211,6 +8215,7 @@ whep_ctl_audio(whep_session_t *ws, htsmsg_t *m, int64_t id)
     ws->ws_aindex = sel->es_index;
     ws->ws_apid = sel->es_pid;
     strlcpy(ws->ws_aclang, sel->es_lang, sizeof(ws->ws_aclang));
+    ws->ws_aatype = sel->es_audio_type;
     whep_queue_free(&ws->ws_audio);
     whep_audio_apply(ws, &ws->ws_audio, sel, kind);
     ws->ws_audio.epoch_frames = 0;
