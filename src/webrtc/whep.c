@@ -185,6 +185,7 @@
 #define WHEP_GOP_MAX_PKTS        400
 #define WHEP_GOP_MAX_BYTES       (6 * 1024 * 1024)
 #define WHEP_TL_HOLD             15000  /* us the first packets of a segment are held back after its timeline event */
+#define WHEP_EV_HOLD             1000000 /* us the media waits at most for the control channel of its start / timeline events */
 #define WHEP_REPLAY_AHOLD_MIN    27000         /* audio of the cached GOP behind its video by more than this (300 ms): wait for it */
 #define WHEP_REPLAY_AHOLD_MAX    ms2mono(3000)
 #define WHEP_REPLAY_STEP         90           /* timeline (90 kHz) between replayed frames: 1 ms */
@@ -1270,6 +1271,7 @@ typedef struct whep_session {
   int                  ws_dc_offered;   /* the offer has a data m-line (set before the peer runs) */
   htsmsg_t            *ws_start_pend;   /* the last start event (its audio, timeline events) for a control
                                            channel which is not there yet (ws_mutex) */
+  int64_t              ws_start_pend_since; /* the media waits for them until WHEP_EV_HOLD after this */
   int                  ws_in_list;
 
   tvh_mutex_t          ws_mutex;          /* protects everything below */
@@ -1687,9 +1689,19 @@ whep_dc_send_start(whep_session_t *ws, const char *str, int first)
   if (first) {
     htsmsg_destroy(ws->ws_start_pend);
     ws->ws_start_pend = htsmsg_create_list();
+    ws->ws_start_pend_since = getmonoclock();
   }
   if (ws->ws_start_pend)
     htsmsg_add_str(ws->ws_start_pend, NULL, str);
+}
+
+static int whep_queued(whep_session_t *ws);
+
+/* ws_mutex must be held: the media waits for the start / timeline events queued for the control channel */
+static int
+whep_ev_pending(const whep_session_t *ws, int64_t now)
+{
+  return ws->ws_start_pend && now - ws->ws_start_pend_since < WHEP_EV_HOLD;
 }
 
 /* ws_mutex must be held */
@@ -1839,6 +1851,10 @@ whep_cb_datachannel(int pc, int dc, void *ptr)
           whep_dc_send_str(ws, str);
       htsmsg_destroy(ws->ws_start_pend);
       ws->ws_start_pend = NULL;
+      if (whep_queued(ws)) {
+        ws->ws_pace_q = 1;      /* the media held for them follows */
+        whep_wakeup();
+      }
     }
   }
   tvh_mutex_unlock(&ws->ws_mutex);
@@ -2185,8 +2201,13 @@ whep_send_now(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t tl,
   int r;
 
   whep_anchor(ws, t);
-  if (t == &ws->ws_video && ws->ws_vmpv && t->pts_id <= 0) {
-    /* RFC 2250: the presentation time, without the PTS extension (on the timeline, scaled like it) */
+  if (t == &ws->ws_video && (ws->ws_vmpv || ws->ws_bframes_ok) && t->pts_id <= 0) {
+    /*
+     * RFC 2250 / 6184 / 7798: the presentation time, without the PTS
+     * extension (on the timeline, scaled like it); only for receivers which
+     * reorder (browsers drop pictures with older timestamps and get no B
+     * pictures, their PTS - DTS stays ws_vdelay)
+     */
     int64_t d = (int64_t)off - ws->ws_vdelay;
 
     if (ws->ws_rate > 0)
@@ -2281,7 +2302,7 @@ whep_flush(whep_session_t *ws)
   for (i = 0; i < ws->ws_naud; i++)
     tt[n++] = whep_atr(ws, i);
   for (i = 0; i < n; i++)
-    while ((pp = tt[i]->q_head) != NULL && pp->pp_due <= now) {
+    while ((pp = tt[i]->q_head) != NULL && pp->pp_due <= now && !whep_ev_pending(ws, now)) {
       if (ws->ws_rt) {
         /* real time start: the offset may have grown since the packet was queued */
         int64_t due = whep_rt_due(ws, pp->pp_tl, pp->pp_due);
@@ -2349,16 +2370,17 @@ whep_send_or_hold(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t tl,
 
   if (ws->ws_rt) {
     due = whep_rt_due(ws, tl, MAX(now, ws->ws_hold_until));
-    if (due - now >= 2000 || t->q_head) {
+    if (due - now >= 2000 || t->q_head || whep_ev_pending(ws, now)) {
       whep_enqueue(ws, t, due, pts, tl, ts, off, data, len);
       ws->ws_pace_q = 1;
     } else
       whep_send_now(ws, t, pts, tl, ts, off, data, len);
     return;
   }
-  if (ws->ws_hold_until > now || t->q_head)
+  if (ws->ws_hold_until > now || t->q_head || whep_ev_pending(ws, now)) {
     whep_enqueue(ws, t, ws->ws_hold_until, pts, tl, ts, off, data, len);
-  else
+    ws->ws_pace_q = 1;
+  } else
     whep_send_now(ws, t, pts, tl, ts, off, data, len);
 }
 
@@ -2568,7 +2590,7 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
     delay = MAX(delay, ws->ws_hold_until - now);
   if (ws->ws_rt)
     delay = whep_rt_due(ws, tl, now + delay) - now;
-  if (delay < 2000 && t->q_head == NULL)
+  if (delay < 2000 && t->q_head == NULL && !whep_ev_pending(ws, now))
     whep_send_now(ws, t, pts, tl, ts, off, data, len);
   else {
     whep_enqueue(ws, t, now + delay, pts, tl, ts, off, data, len);
@@ -4684,6 +4706,8 @@ whep_sub_input(whep_sub_t *su, streaming_message_t *sm)
       break;
     if (su->su_gop_n >= WHEP_GOP_MAX_PKTS || su->su_gop_bytes + len > WHEP_GOP_MAX_BYTES) {
       whep_sub_gop_clear(su);     /* no keyframes: nothing worth caching */
+      if (su == su->su_ws->ws_next)
+        su->su_ws->ws_next_ready = 0;   /* no keyframe to take over with: ready again with the next one */
       break;
     }
     pkt_ref_inc(pkt);
@@ -5857,18 +5881,29 @@ static streaming_target_t *
 whep_rec_ev_rebuild(void *opaque)
 {
   whep_sub_t *su = opaque;
+  whep_session_t *ws = su->su_ws;
   profile_t *pro = profile_find_by_uuid(su->su_prouuid);
+  int vout, aout;
 
   profile_chain_close(&su->su_prch);
   su->su_prch_open = 0;
-  /* the profile now converts to other codecs than the session negotiated: the seek fails */
-  if (pro && (whep_profile_out(pro, "pro_vcodec") != su->su_vout ||
-              whep_profile_out(pro, "pro_acodec") != su->su_aout)) {
-    tvherror(LS_WEBRTC, "whep: session %s: profile '%s' changed its codecs", su->su_ws->ws_id,
-             profile_get_name(pro));
-    return NULL;
+  /* the profile now converts to codecs the session did not negotiate: the seek fails */
+  if (pro) {
+    vout = whep_profile_out(pro, "pro_vcodec");
+    aout = whep_profile_out(pro, "pro_acodec");
+    if ((vout != su->su_vout && vout != SCT_UNKNOWN &&
+         !(vout == SCT_H264 && ws->ws_vpt264 > 0) && !(vout == SCT_HEVC && ws->ws_vpt265 > 0)) ||
+        (aout != su->su_aout && aout != SCT_UNKNOWN && whep_akind_for(ws, aout) < 0 &&
+         (su->su_src_audio == SCT_NONE ||
+          !whep_profile_audio_reaches(ws, pro, SCT_MASK(su->su_src_audio))))) {
+      tvherror(LS_WEBRTC, "whep: session %s: profile '%s' changed its codecs", ws->ws_id,
+               profile_get_name(pro));
+      return NULL;
+    }
+    su->su_vout = vout;
+    whep_sub_audio_conv(su, pro, 0);
   }
-  if (whep_rec_chain(su->su_ws, su, NULL))
+  if (whep_rec_chain(ws, su, NULL))
     return NULL;
   return su->su_prch.prch_st;
 }
@@ -8631,6 +8666,11 @@ whep_next_finish(whep_session_t *ws)
     if (wake)
       whep_wakeup();
     whep_sub_destroy(old);
+    return;
+  }
+  if (!next->su_failed && getmonoclock() - since <= WHEP_NEXT_TIMEOUT) {
+    /* its cache was cleared since it was due: it waits for the next keyframe */
+    tvh_mutex_unlock(&ws->ws_mutex);
     return;
   }
   tvh_mutex_unlock(&ws->ws_mutex);
