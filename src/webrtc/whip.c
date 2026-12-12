@@ -260,6 +260,9 @@ whip_cb_frame(int tr, const char *data, int size, const rtcFrameInfo *fi, void *
 
   if (size <= 0)
     return;
+  /* media of a section the offer did not send in (inactive, recvonly): not ingested */
+  if (video ? ws->ws_info.vcodec == WHIP_V_NONE : ws->ws_info.acodec == WHIP_A_NONE)
+    return;
   tvh_mutex_lock(&ws->ws_mutex);
   ws->ws_last_media = now;
   if (video) {
@@ -528,7 +531,7 @@ whip_post(http_connection_t *hc, const char *name)
   char *sdp = NULL, *answer = NULL, *link = NULL, err[160] = "";
   char location[160], mid0[32];
   uint8_t id[16];
-  int rc = HTTP_STATUS_INTERNAL, r, n, k, size, refuse = 0, admin;
+  int rc = HTTP_STATUS_INTERNAL, r, n, k, size, refuse = 0, admin, gathered;
   unsigned limit;
   int64_t until;
 
@@ -662,7 +665,12 @@ whip_post(http_connection_t *hc, const char *name)
   tvh_mutex_lock(&ws->ws_mutex);
   while (!ws->ws_gathered && !ws->ws_closing && getmonoclock() < until)
     tvh_cond_timedwait(&ws->ws_cond, &ws->ws_mutex, until);
+  gathered = ws->ws_gathered;
   tvh_mutex_unlock(&ws->ws_mutex);
+  if (!gathered)
+    /* like WHEP: the host and STUN candidates found so far usually do, a slow TURN server must not fail it */
+    tvhwarn(LS_WEBRTC, "whip: '%s': ICE gathering not complete after %d ms, answering with the candidates found",
+            name, (int)mono2ms(WHIP_GATHER_TIMEOUT));
 
   size = 16384;
   answer = malloc(size);

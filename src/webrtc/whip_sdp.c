@@ -70,6 +70,65 @@ whip_codec_match(const whip_line_t *l, const char *name)
   return i + nl < l->n && strncasecmp(l->p + i, name, nl) == 0 && l->p[i + nl] == '/';
 }
 
+/* is pt in the format list of the m= line (m=<media> <port> <proto> <fmt> ...)? */
+static int
+whip_mline_has_pt(const whip_line_t *l, int pt)
+{
+  size_t i = 0;
+  int sp = 0;
+
+  while (i < l->n && sp < 3) {
+    if (l->p[i] == ' ')
+      sp++;
+    i++;
+  }
+  while (i < l->n) {
+    int v = 0, digits = 1;
+    size_t k = i;
+
+    for (; k < l->n && l->p[k] != ' '; k++) {
+      if (l->p[k] < '0' || l->p[k] > '9' || v > 1000)
+        digits = 0;
+      else
+        v = v * 10 + (l->p[k] - '0');
+    }
+    if (k > i && digits && v == pt)
+      return 1;
+    i = k + 1;
+  }
+  return 0;
+}
+
+/* does the section (lines first..last) have an a=rtpmap for pt? */
+static int
+whip_has_rtpmap(const whip_line_t *ln, int first, int last, int pt)
+{
+  int i;
+
+  for (i = first + 1; i <= last; i++)
+    if (whip_line_is(&ln[i], "a=rtpmap:") && whip_line_pt(&ln[i], 9) == pt)
+      return 1;
+  return 0;
+}
+
+/*
+ * the publisher sends in this section: not a=inactive / a=recvonly (sdir: the
+ * session level default). Port 0 is no criterion: a=bundle-only sections have it.
+ */
+static int
+whip_sec_sends(const whip_line_t *ln, int first, int last, int sdir)
+{
+  int i, send = sdir;
+
+  for (i = first + 1; i <= last; i++) {
+    if (whip_line_is(&ln[i], "a=inactive") || whip_line_is(&ln[i], "a=recvonly"))
+      send = 0;
+    else if (whip_line_is(&ln[i], "a=sendonly") || whip_line_is(&ln[i], "a=sendrecv"))
+      send = 1;
+  }
+  return send;
+}
+
 /*
  * Reduces every audio/video section to one payload type. Returns the new SDP
  * (malloc'd) or NULL with the reason in err.
@@ -79,8 +138,8 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
                 char *err, size_t errsize)
 {
   whip_line_t *ln;
-  int nl = 0, i, j, sec = -1, nsec = 0;
-  struct { int first, last, kind, pt; } secs[16] = { { 0 } };
+  int nl = 0, i, j, sec = -1, nsec = 0, sdir = 1;
+  struct { int first, last, kind, pt; const char *map; } secs[16] = { { 0 } };
   const char *p = offer, *e;
   char *out = NULL;
   size_t olen = 0, ocap;
@@ -123,14 +182,27 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
     }
     if (sec >= 0)
       secs[sec].last = i;
+    else if (whip_line_is(&ln[i], "a=inactive") || whip_line_is(&ln[i], "a=recvonly"))
+      sdir = 0;                       /* session level: the default of the sections */
   }
 
   /* the choice per section */
   for (j = 0; j < nsec; j++) {
-    int best = -1, bestscore = 0;
+    int best = -1, bestscore = 0, bestcodec = 0;
 
     if (secs[j].kind == 0)
       continue;
+    /* static G.711 payload types need no a=rtpmap: the mapping is added to the answer */
+    if (secs[j].kind == 2) {
+      if (whip_mline_has_pt(&ln[secs[j].first], 0) && !whip_has_rtpmap(ln, secs[j].first, secs[j].last, 0)) {
+        best = 0; bestscore = 5; bestcodec = WHIP_A_PCMU;
+        secs[j].map = "a=rtpmap:0 PCMU/8000";
+      } else if (whip_mline_has_pt(&ln[secs[j].first], 8) &&
+                 !whip_has_rtpmap(ln, secs[j].first, secs[j].last, 8)) {
+        best = 8; bestscore = 4; bestcodec = WHIP_A_PCMA;
+        secs[j].map = "a=rtpmap:8 PCMA/8000";
+      }
+    }
     for (i = secs[j].first + 1; i <= secs[j].last; i++) {
       int pt, score = 0, codec = 0;
 
@@ -167,8 +239,16 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
       if (codec && score > bestscore) {
         bestscore = score;
         best = pt;
-        if (secs[j].kind == 1) info->vcodec = codec; else info->acodec = codec;
+        bestcodec = codec;
+        secs[j].map = NULL;
       }
+    }
+    /* a section without media from the publisher (inactive, recvonly) is answered but not ingested */
+    if (best >= 0 && whip_sec_sends(ln, secs[j].first, secs[j].last, sdir)) {
+      if (secs[j].kind == 1)
+        info->vcodec = bestcodec;
+      else
+        info->acodec = bestcodec;
     }
     if (best < 0) {
       snprintf(err, errsize, "no supported %s codec (H.264/H.265 and Opus/PCMU/PCMA are)",
@@ -190,9 +270,11 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
    * least its text plus a terminator, except the last one: text + 2 is at
    * most (offer bytes of the line) + 2 for each of the nl lines. The m=
    * rewrite can add up to 11 digits to a line with fewer than three blanks.
-   * ocap is the exact upper bound; each write is checked against it anyway.
+   * A section may get an a=rtpmap line of a static payload type (< 24
+   * bytes). ocap is the exact upper bound; each write is checked against it
+   * anyway.
    */
-  ocap = strlen(offer) + (size_t)nl * (2 + 12) + 64;
+  ocap = strlen(offer) + (size_t)nl * (2 + 12) + 64 + (size_t)nsec * 24;
   out = malloc(ocap);
   if (out == NULL) {
     snprintf(err, errsize, "out of memory");
@@ -200,7 +282,7 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
   }
   sec = -1;
   for (i = 0; i < nl; i++) {
-    int skip = 0;
+    int skip = 0, mline = 0;
 
     if (whip_line_is(&ln[i], "m=") && sec + 1 < nsec)    /* always: the same m= lines as above */
       sec++;
@@ -220,7 +302,7 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
         memcpy(out + olen, ln[i].p, k);
         olen += k;
         olen += snprintf(out + olen, ocap - olen, "%d\r\n", secs[sec].pt);
-        continue;
+        mline = 1;
       }
       if (whip_line_is(&ln[i], "a=rtpmap:") || whip_line_is(&ln[i], "a=fmtp:") ||
           whip_line_is(&ln[i], "a=rtcp-fb:")) {
@@ -236,14 +318,25 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
       memcpy(mid0, ln[i].p + 6, ln[i].n - 6);
       mid0[ln[i].n - 6] = '\0';
     }
-    if (skip || drop_ssrc_group)
-      continue;
-    if (olen + ln[i].n + 3 > ocap)
-      goto toolong;
-    memcpy(out + olen, ln[i].p, ln[i].n);
-    olen += ln[i].n;
-    out[olen++] = '\r';
-    out[olen++] = '\n';
+    if (!mline && !skip && !drop_ssrc_group) {
+      if (olen + ln[i].n + 3 > ocap)
+        goto toolong;
+      memcpy(out + olen, ln[i].p, ln[i].n);
+      olen += ln[i].n;
+      out[olen++] = '\r';
+      out[olen++] = '\n';
+    }
+    if (sec >= 0 && i == secs[sec].last && secs[sec].map && secs[sec].pt >= 0) {
+      /* the static payload type chosen without a=rtpmap in the offer: its mapping ends the section */
+      size_t ml = strlen(secs[sec].map);
+
+      if (olen + ml + 3 > ocap)
+        goto toolong;
+      memcpy(out + olen, secs[sec].map, ml);
+      olen += ml;
+      out[olen++] = '\r';
+      out[olen++] = '\n';
+    }
   }
   out[olen] = '\0';
   free(ln);

@@ -1561,8 +1561,17 @@ rec_reader_thread(void *aux)
   int64_t cur_t = -1;
   int64_t start_ms = r->r_start_ms;
 
-  if (fd < 0 || buf == NULL)
+  if (fd < 0 || buf == NULL) {
+    /* the file is gone (removed after the probe) or no memory: a terminal error, like no keyframe */
+    if (r->r_run) {
+      tvhwarn(LS_WEBRTC, "whep: recording %s: %s", r->r_uuid,
+              fd < 0 ? "unable to open the file" : "out of memory");
+      rec_wait_ready(r);
+      if (r->r_run)
+        rec_deliver_msg(r, streaming_msg_create_code(SMT_NOSTART, SM_CODE_NO_INPUT));
+    }
     goto out;
+  }
 
   /* wait for the first keyframe of the index */
   tvh_mutex_lock(&r->r_mutex);

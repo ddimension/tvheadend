@@ -89,6 +89,55 @@ main(void)
                                 sizeof(mid0), err, sizeof(err));
     free(out);
   }
+  /* an inactive video section: answered, but the stream info has audio only (no keyframe gate) */
+  {
+    char err[160] = "", mid0[32];
+    whip_stream_info_t info;
+    char *out = whip_sdp_filter("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 97\r\na=mid:0\r\na=inactive\r\n"
+                                "a=rtpmap:97 H264/90000\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\n"
+                                "a=sendonly\r\na=rtpmap:111 opus/48000/2\r\n", &info, mid0,
+                                sizeof(mid0), err, sizeof(err));
+    CHECK(out != NULL);
+    if (out) {
+      CHECK(info.vcodec == WHIP_V_NONE);
+      CHECK(info.acodec == WHIP_A_OPUS);
+      CHECK(strstr(out, "m=video 9 UDP/TLS/RTP/SAVPF 97\r\n") != NULL);
+    }
+    free(out);
+    /* nothing sent at all (session level recvonly) */
+    out = whip_sdp_filter("v=0\r\na=recvonly\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+                          "a=rtpmap:111 opus/48000/2\r\n", &info, mid0, sizeof(mid0), err, sizeof(err));
+    CHECK(out == NULL);
+    free(out);
+  }
+
+  /* static G.711 payload types without a=rtpmap; Opus still preferred when offered */
+  {
+    char err[160] = "", mid0[32];
+    whip_stream_info_t info;
+    char *out = whip_sdp_filter("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0 8\r\na=mid:0\r\na=sendonly\r\n",
+                                &info, mid0, sizeof(mid0), err, sizeof(err));
+    CHECK(out != NULL);
+    if (out) {
+      CHECK(info.acodec == WHIP_A_PCMU && info.arate == 8000);
+      CHECK(strstr(out, "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=mid:0\r\na=sendonly\r\na=rtpmap:0 PCMU/8000\r\n") != NULL);
+    }
+    free(out);
+    out = whip_sdp_filter("v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 8\na=mid:0\n", &info, mid0, sizeof(mid0),
+                          err, sizeof(err));
+    CHECK(out != NULL && info.acodec == WHIP_A_PCMA && strstr(out, "a=rtpmap:8 PCMA/8000\r\n") != NULL);
+    free(out);
+    out = whip_sdp_filter("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0 111\r\na=rtpmap:111 opus/48000/2\r\n",
+                          &info, mid0, sizeof(mid0), err, sizeof(err));
+    CHECK(out != NULL && info.acodec == WHIP_A_OPUS && strstr(out, "PCMU") == NULL &&
+          strstr(out, "SAVPF 111\r\n") != NULL);
+    free(out);
+    /* 10 and 80 are not 0 / 8 */
+    out = whip_sdp_filter("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 10 80\r\n", &info, mid0, sizeof(mid0),
+                          err, sizeof(err));
+    CHECK(out == NULL);
+    free(out);
+  }
   printf(fails ? "whip_sdp_test: %d FAILED\n" : "whip_sdp_test: all ok\n", fails);
   return fails != 0;
 }

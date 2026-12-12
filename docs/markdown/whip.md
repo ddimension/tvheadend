@@ -27,7 +27,9 @@ channels, recording, timeshift and all output formats (HTSP, HTTP, WHEP).
 Create an IPTV network (or use an existing one) and add a mux with the URL
 `whip://<name>`. Scan it while the publisher is live; the service then can be
 mapped to a channel like any other. The publisher may disconnect and come
-back: the transport stream continues, the mux stays tuned.
+back: the transport stream continues, the mux stays tuned. A `whip://` URL
+is always served by the WHIP input, also when the network or the mux has
+*Use A/V library* enabled.
 
 Inside, the video is muxed unchanged into an MPEG transport stream and the
 audio is converted to AAC (Opus and G.711 are decoded and encoded again).
