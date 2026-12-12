@@ -9247,20 +9247,41 @@ whep_channel_post(http_connection_t *hc, const char *remain, void *opaque)
   return whep_post(hc, remain, NULL);
 }
 
-/* global_lock held: the files of a recording (several when it was restarted without a clone) */
-static int
-whep_dvr_file_count(dvr_entry_t *de)
+/* global_lock held: the files of a recording in their order (several when it was restarted
+   without a clone), copied; the count in *n */
+static char **
+whep_dvr_files(dvr_entry_t *de, int *n)
 {
   htsmsg_field_t *f;
   htsmsg_t *m;
-  int n = 0;
+  const char *fn;
+  char **v;
+  int c = 0;
 
+  *n = 0;
   if (de->de_files == NULL)
-    return 0;
+    return NULL;
   HTSMSG_FOREACH(f, de->de_files)
     if ((m = htsmsg_field_get_map(f)) != NULL && htsmsg_get_str(m, "filename") != NULL)
-      n++;
-  return n;
+      c++;
+  if (c == 0)
+    return NULL;
+  v = tvh_calloc(c, sizeof(*v));
+  HTSMSG_FOREACH(f, de->de_files)
+    if ((m = htsmsg_field_get_map(f)) != NULL && (fn = htsmsg_get_str(m, "filename")) != NULL &&
+        *n < c)
+      v[(*n)++] = tvh_strdup(fn);
+  return v;
+}
+
+static void
+whep_dvr_files_free(char **v, int n)
+{
+  int i;
+
+  for (i = 0; i < n; i++)
+    free(v[i]);
+  free(v);
 }
 
 /*
@@ -9273,9 +9294,9 @@ whep_recording_post(http_connection_t *hc, const char *remain, void *opaque)
 {
   dvr_entry_t *de;
   whep_rec_t *rec;
-  const char *err = NULL, *fn;
-  char *id, *path, title[256], uuid[UUID_HEX_SIZE];
-  int rc, num;
+  const char *err = NULL;
+  char *id, **paths, title[256], uuid[UUID_HEX_SIZE];
+  int rc, num, npaths;
 
   if (hc->hc_cmd != HTTP_CMD_POST)
     return HTTP_STATUS_NOT_ALLOWED;
@@ -9308,19 +9329,11 @@ whep_recording_post(http_connection_t *hc, const char *remain, void *opaque)
     tvh_mutex_unlock(&global_lock);
     return HTTP_STATUS_FORBIDDEN;
   }
-  fn = dvr_get_filename(de);
-  if (fn == NULL) {
+  paths = whep_dvr_files(de, &npaths);
+  if (paths == NULL) {
     tvh_mutex_unlock(&global_lock);
     return HTTP_STATUS_NOT_FOUND;
   }
-  if (whep_dvr_file_count(de) > 1) {
-    /* restarted into another file (no clone): the reader plays one file, the last one only */
-    tvhwarn(LS_WEBRTC, "whep: recording '%s': it has several files, which is not supported",
-            lang_str_get(de->de_title, NULL) ?: "");
-    tvh_mutex_unlock(&global_lock);
-    return HTTP_STATUS_UNSUPPORTED;
-  }
-  path = tvh_strdupa(fn);
   idnode_uuid_as_str(&de->de_id, uuid);
   {
     const char *t = lang_str_get(de->de_title, NULL);
@@ -9330,11 +9343,15 @@ whep_recording_post(http_connection_t *hc, const char *remain, void *opaque)
   num = idnode_get_short_uuid(&de->de_id);
   tvh_mutex_unlock(&global_lock);
 
-  rec = whep_rec_probe(path, uuid, num, title, &err);
-  if (rec == NULL) {
-    tvhwarn(LS_WEBRTC, "whep: recording '%s' (%s): %s", title, path, err ?: "unreadable");
+  rec = whep_rec_probe((const char * const *)paths, npaths, uuid, num, title, &err);
+  if (rec == NULL)
+    tvhwarn(LS_WEBRTC, "whep: recording '%s' (%s, %d file%s): %s", title, paths[npaths - 1],
+            npaths, npaths > 1 ? "s" : "", err ?: "unreadable");
+  else if (npaths > 1)
+    tvhinfo(LS_WEBRTC, "whep: recording '%s': %d files, played as one", title, npaths);
+  whep_dvr_files_free(paths, npaths);
+  if (rec == NULL)
     return HTTP_STATUS_UNSUPPORTED;
-  }
   rc = whep_post(hc, NULL, &rec);
   if (rec)
     whep_rec_destroy(rec);        /* not taken over */

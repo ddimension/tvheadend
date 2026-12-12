@@ -45,11 +45,13 @@ typedef struct whep_rec_ops {
 } whep_rec_ops_t;
 
 /*
- * Reads the PAT/PMT of the file. Returns NULL (and an error text) when the
- * container is not MPEG-TS or has no usable PMT.
+ * Reads the PAT/PMT of the files (a recording in several files is played as
+ * one, in the given order). Returns NULL (and an error text) when the
+ * container is not MPEG-TS, has no usable PMT or the streams of the files
+ * differ.
  */
-whep_rec_t *whep_rec_probe(const char *path, const char *uuid, int id, const char *title,
-                           const char **err);
+whep_rec_t *whep_rec_probe(const char * const *paths, int npaths, const char *uuid, int id,
+                           const char *title, const char **err);
 
 /* the stream description found in the file (no reference taken) */
 const streaming_start_t *whep_rec_ss(whep_rec_t *r);
