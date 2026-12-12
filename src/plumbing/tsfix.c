@@ -710,7 +710,7 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
                           tfs->tfs_disc_last);
       if (tf->tf_disc_time && now - tf->tf_disc_time < TSFIX_DISC_WINDOW &&
           tfs->tfs_disc_adj != tf->tf_disc_adj &&
-          alt > -TSFIX_DISC_JOIN && alt < TSFIX_DISC_JOIN) {
+          alt > -TSFIX_DISC_JOIN && alt - elapsed < TSFIX_DISC_JOIN) {
         /* keep the shared correction, drop the overlap (video up to the next I frame) */
         tfs->tfs_disc_adj = tf->tf_disc_adj;
         tfs->tfs_disc_skip = alt < 0;
