@@ -653,7 +653,8 @@ $(LIB_ROOT)/$(LIBSRT)/.tvh_download:
 	@touch $@
 
 # srt.pc requires openssl.pc, which is not in the private pkg-config
-# directory: link the OpenSSL libraries directly
+# directory: link the OpenSSL libraries directly; libatomic where the
+# 64 bit atomics need it (srt links it only to its own targets)
 $(LIB_ROOT)/$(LIBSRT)/.tvh_build: \
 		$(LIB_ROOT)/$(LIBSRT)/.tvh_download
 	mkdir -p $(LIB_ROOT)/$(LIBSRT)/build
@@ -670,10 +671,13 @@ $(LIB_ROOT)/$(LIBSRT)/.tvh_build: \
 	DESTDIR=$(EBUILDIR) \
 		$(MAKE) -C $(LIB_ROOT)/$(LIBSRT)/build install
 	mv $(EPREFIX)/lib/pkgconfig/srt.pc $(EPREFIX)/lib/pkgconfig/srt.pc.old
+	ATOMIC=$$(grep -qs '^HAVE_GCCATOMIC_INTRINSICS_REQUIRES_LIBATOMIC:INTERNAL=1' \
+		$(LIB_ROOT)/$(LIBSRT)/build/CMakeCache.txt && echo ' -latomic'); \
 	sed -e '/^Requires.private:/d' \
-	    -e 's,^Libs.private:,Libs.private: -lssl -lcrypto,' \
+	    -e "s,^Libs.private:,Libs.private: -lssl -lcrypto$$ATOMIC," \
 		< $(EPREFIX)/lib/pkgconfig/srt.pc.old \
 		> $(EPREFIX)/lib/pkgconfig/srt.pc
+	rm -f $(EPREFIX)/lib/pkgconfig/haisrt.pc
 	@touch $@
 
 else
