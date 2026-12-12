@@ -322,12 +322,15 @@ static const char whep_player_html[] =
 static int
 whep_player_get(http_connection_t *hc, const char *remain, void *opaque)
 {
+  const char *q;
+
   if (hc->hc_cmd != HTTP_CMD_GET && hc->hc_cmd != HTTP_CMD_HEAD) {
     http_error(hc, HTTP_STATUS_BAD_REQUEST);
     return 0;
   }
-  /* the page loads its data relative to its URL: one URL only */
-  if (remain && remain[0] == '\0') {
+  /* the page loads its data relative to its URL: one URL only (the query of "/?..." is left in hc_url) */
+  if ((remain && remain[0] == '\0') ||
+      (remain == NULL && (q = strchr(hc->hc_url, '?')) != NULL && q > hc->hc_url && q[-1] == '/')) {
     http_redirect(hc, "/whep/player", &hc->hc_req_args, 0);
     return 0;
   }

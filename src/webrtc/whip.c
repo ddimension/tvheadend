@@ -452,8 +452,10 @@ whip_reply(http_connection_t *hc, int rc, const char *content, const char *locat
   }
   if (link && link[0])
     http_arg_set(&args, "Link", link);
-  if (config.cors_origin && config.cors_origin[0])
+  if (config.cors_origin && config.cors_origin[0]) {
     http_arg_set(&args, "Access-Control-Expose-Headers", "Location, Link");
+    http_arg_set(&args, "Access-Control-Allow-Headers", "If-Match");   /* trickle ICE PATCH */
+  }
   http_send_begin(hc);
   http_send_header(hc, rc, content, size ? (int64_t)size : INT64_MIN,
                    NULL, location, 0, NULL, NULL, &args);
@@ -489,25 +491,29 @@ whip_user(http_connection_t *hc)
   return u ?: "";
 }
 
-/* the first a=ice-ufrag of an SDP (empty if none) */
+/*
+ * The a=ice-ufrag of an SDP that the ICE transport uses (empty if none), as libdatachannel takes
+ * it: that of the first media section, else the session level one, else the first one found.
+ */
 static void
 whip_sdp_ufrag(const char *sdp, char *buf, size_t size)
 {
-  const char *p = sdp;
+  const char *p, *e;
   size_t n;
+  int index = -1;
 
   buf[0] = '\0';
-  while ((p = strstr(p, "a=ice-ufrag:")) != NULL) {
-    if (p == sdp || p[-1] == '\n') {
-      p += 12;
-      n = strcspn(p, "\r\n");
+  for (p = sdp; *p; p = *e ? e + 1 : e) {
+    e = p + strcspn(p, "\n");
+    if (strncmp(p, "m=", 2) == 0)
+      index++;
+    else if (strncmp(p, "a=ice-ufrag:", 12) == 0 && (!buf[0] || index == 0)) {
+      n = strcspn(p + 12, "\r\n");
       if (n < size) {
-        memcpy(buf, p, n);
+        memcpy(buf, p + 12, n);
         buf[n] = '\0';
       }
-      return;
     }
-    p += 12;
   }
 }
 
@@ -684,7 +690,7 @@ whip_post(http_connection_t *hc, const char *name)
   }
   {
     int dropped;
-    char *a = whep_ice_answer_onlink(hc->hc_post_data, answer, &dropped);
+    char *a = whep_ice_answer_onlink(hc->hc_post_data, answer, hc->hc_peer, &dropped);
 
     if (a) {
       free(answer);

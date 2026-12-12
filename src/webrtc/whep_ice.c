@@ -292,58 +292,138 @@ typedef struct whep_ice_ip {
   uint8_t a[16];
 } whep_ice_ip_t;
 
-/* the address of a host candidate line, 0: none */
+/* an IP literal, 0: not one */
 static int
-whep_ice_host(const char *l, whep_ice_ip_t *ip, char *addr, size_t addrlen)
+whep_ice_ip(const char *a, whep_ice_ip_t *ip)
 {
-  char a[64], typ[16];
-
-  if (strncmp(l, "a=candidate:", 12) ||
-      sscanf(l, "a=candidate:%*s %*s %*s %*s %63s %*s typ %15s", a, typ) != 2 ||
-      strcmp(typ, "host"))
-    return 0;
   if (inet_pton(AF_INET, a, ip->a) == 1)
     ip->af = AF_INET;
   else if (inet_pton(AF_INET6, a, ip->a) == 1)
     ip->af = AF_INET6;
   else
     return 0;
-  if (addr)
-    strlcpy(addr, a, addrlen);
+  return 1;
+}
+
+typedef struct whep_ice_cand {
+  whep_ice_ip_t ip;
+  char          addr[64];
+  char          transport[16];
+  unsigned      port;
+  unsigned long prio;
+} whep_ice_cand_t;
+
+/* a host candidate line with an IP literal, 0: none */
+static int
+whep_ice_host(const char *l, whep_ice_cand_t *c)
+{
+  char typ[16];
+
+  if (strncmp(l, "a=candidate:", 12) ||
+      sscanf(l, "a=candidate:%*s %*s %15s %lu %63s %u typ %15s",
+             c->transport, &c->prio, c->addr, &c->port, typ) != 5 ||
+      strcmp(typ, "host"))
+    return 0;
+  return whep_ice_ip(c->addr, &c->ip);
+}
+
+/* the address and netmask of an interface address of family af, NULL: none */
+static const uint8_t *
+whep_ice_ifa(struct ifaddrs *ifa, int af, const uint8_t **mask)
+{
+  if (!ifa->ifa_addr || !ifa->ifa_netmask || ifa->ifa_addr->sa_family != af)
+    return NULL;
+  if (af == AF_INET) {
+    *mask = (const uint8_t *)&((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr;
+    return (const uint8_t *)&((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+  }
+  *mask = ((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr.s6_addr;
+  return ((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr.s6_addr;
+}
+
+static int
+whep_ice_in_subnet(const uint8_t *ia, const uint8_t *im, const whep_ice_ip_t *x)
+{
+  int i, n = x->af == AF_INET ? 4 : 16;
+
+  for (i = 0; i < n; i++)
+    if ((x->a[i] & im[i]) != (ia[i] & im[i]))
+      return 0;
   return 1;
 }
 
 /* whether a server address shares the subnet of its interface with a client address */
 static int
-whep_ice_shared(const whep_ice_ip_t *s, const whep_ice_ip_t *c, int nc, struct ifaddrs *ifa0)
+whep_ice_shared(const whep_ice_ip_t *s, const whep_ice_cand_t *c, int nc, struct ifaddrs *ifa0)
 {
   struct ifaddrs *ifa;
   const uint8_t *ia, *im;
-  int i, j, n, ok;
+  int j;
 
-  n = s->af == AF_INET ? 4 : 16;
   for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
-    if (!ifa->ifa_addr || !ifa->ifa_netmask || ifa->ifa_addr->sa_family != s->af)
+    if ((ia = whep_ice_ifa(ifa, s->af, &im)) == NULL ||
+        memcmp(ia, s->a, s->af == AF_INET ? 4 : 16))
       continue;
-    if (s->af == AF_INET) {
-      ia = (const uint8_t *)&((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
-      im = (const uint8_t *)&((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr;
-    } else {
-      ia = ((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr.s6_addr;
-      im = ((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr.s6_addr;
-    }
-    if (memcmp(ia, s->a, n))
-      continue;
-    for (j = 0; j < nc; j++) {
-      if (c[j].af != s->af)
-        continue;
-      for (i = 0, ok = 1; i < n && ok; i++)
-        ok = (c[j].a[i] & im[i]) == (s->a[i] & im[i]);
-      if (ok)
+    for (j = 0; j < nc; j++)
+      if (c[j].ip.af == s->af && whep_ice_in_subnet(ia, im, &c[j].ip))
         return 1;
-    }
   }
   return 0;
+}
+
+/*
+ * Whether the HTTP peer (the source of the offer) is in a subnet of one of the server's
+ * interfaces together with one of the client's host candidates: the client is on that LAN.
+ */
+static int
+whep_ice_peer_local(const struct sockaddr_storage *peer, const whep_ice_cand_t *c, int nc,
+                    struct ifaddrs *ifa0)
+{
+  struct ifaddrs *ifa;
+  const uint8_t *ia, *im;
+  whep_ice_ip_t p;
+  int j;
+
+  if (peer == NULL)
+    return 0;
+  if (peer->ss_family == AF_INET) {
+    p.af = AF_INET;
+    memcpy(p.a, &((const struct sockaddr_in *)peer)->sin_addr, 4);
+  } else if (peer->ss_family == AF_INET6) {
+    const struct in6_addr *a6 = &((const struct sockaddr_in6 *)peer)->sin6_addr;
+
+    if (IN6_IS_ADDR_V4MAPPED(a6)) {
+      p.af = AF_INET;
+      memcpy(p.a, a6->s6_addr + 12, 4);
+    } else {
+      p.af = AF_INET6;
+      memcpy(p.a, a6->s6_addr, 16);
+    }
+  } else
+    return 0;
+  for (ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+    if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK) ||
+        (ia = whep_ice_ifa(ifa, p.af, &im)) == NULL)
+      continue;
+    if (p.af == AF_INET6 && IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)ia))
+      continue;
+    if (!whep_ice_in_subnet(ia, im, &p))
+      continue;
+    for (j = 0; j < nc; j++)
+      if (c[j].ip.af == p.af && whep_ice_in_subnet(ia, im, &c[j].ip))
+        return 1;
+  }
+  return 0;
+}
+
+/* the length of the line at l (with its end of line), *next: the following one */
+static size_t
+whep_ice_line(const char *l, const char **next)
+{
+  const char *e = strchr(l, '\n');
+
+  *next = e ? e + 1 : l + strlen(l);
+  return *next - l;
 }
 
 /*
@@ -352,54 +432,113 @@ whep_ice_shared(const whep_ice_ip_t *s, const whep_ice_ip_t *c, int nc, struct i
  * server's address in that subnet, not the one the client checked (one of another
  * interface, routed), and the client drops the response. So only the host candidates
  * in the client's subnets are announced. Server reflexive and relay candidates stay.
+ * A host candidate in a subnet of the server alone does not prove a client on that LAN
+ * (a remote one behind NAT may use the same private prefix): the HTTP peer has to be
+ * in that subnet as well. The default destination (c= and the m= port) moves to a
+ * remaining host candidate when its own is removed.
  */
 char *
-whep_ice_answer_onlink(const char *offer, const char *answer, int *dropped)
+whep_ice_answer_onlink(const char *offer, const char *answer,
+                       const struct sockaddr_storage *peer, int *dropped)
 {
   struct ifaddrs *ifa0 = NULL;
-  whep_ice_ip_t c[16], s;
-  char addr[64];
-  const char *l, *e;
-  char *out, *o;
-  int nc = 0, kept = 0;
+  whep_ice_cand_t c[16], s, def, *kept = NULL, *best = NULL;
+  whep_ice_ip_t dip;
+  char daddr[64] = "", buf[64];
+  const char *l, *e, *t, *u;
+  char *out = NULL, *o;
+  unsigned dport = 0, p;
+  int nc = 0, nkept = 0, nlines = 0, ddropped = 0, i;
+  size_t len;
 
   *dropped = 0;
+  memset(&def, 0, sizeof(def));
   if (getifaddrs(&ifa0) < 0)
     return NULL;
   for (l = offer; *l && nc < (int)ARRAY_SIZE(c); l = e) {
-    e = strchr(l, '\n');
-    e = e ? e + 1 : l + strlen(l);
-    if (whep_ice_host(l, &c[nc], addr, sizeof(addr)) && whep_ice_addr_onlink(addr, ifa0) == 1)
+    whep_ice_line(l, &e);
+    if (whep_ice_host(l, &c[nc]) && whep_ice_addr_onlink(c[nc].addr, ifa0) == 1)
       nc++;
   }
-  if (nc == 0) {
-    freeifaddrs(ifa0);
-    return NULL;
-  }
-  out = o = malloc(strlen(answer) + 1);
-  if (out == NULL) {
-    freeifaddrs(ifa0);
-    return NULL;
-  }
+  if (nc == 0 || !whep_ice_peer_local(peer, c, nc, ifa0))
+    goto done;
+
+  /* the host candidates to keep, the default destination */
   for (l = answer; *l; l = e) {
-    e = strchr(l, '\n');
-    e = e ? e + 1 : l + strlen(l);
-    if (whep_ice_host(l, &s, NULL, 0)) {
-      if (!whep_ice_shared(&s, c, nc, ifa0)) {
+    whep_ice_line(l, &e);
+    nlines++;
+    if (!daddr[0] && !strncmp(l, "c=IN IP", 7))
+      sscanf(l, "c=IN IP%*1[46] %63[0-9a-fA-F.:]", daddr);
+    if (!dport && sscanf(l, "m=%*s %u", &p) == 1)
+      dport = p;
+    if (whep_ice_host(l, &s)) {
+      if (whep_ice_shared(&s.ip, c, nc, ifa0)) {
+        if ((nkept & 7) == 0) {
+          whep_ice_cand_t *k = realloc(kept, (nkept + 8) * sizeof(*kept));
+
+          if (k == NULL)
+            goto done;
+          kept = k;
+        }
+        kept[nkept++] = s;
+      } else {
         (*dropped)++;
+        if (!ddropped && daddr[0] && dport && s.port == dport && whep_ice_ip(daddr, &dip) &&
+            dip.af == s.ip.af && !memcmp(dip.a, s.ip.a, s.ip.af == AF_INET ? 4 : 16)) {
+          ddropped = 1;
+          def = s;
+          strlcpy(def.addr, daddr, sizeof(def.addr));     /* as written on the c= line */
+        }
+      }
+    }
+  }
+  if (nkept == 0 || *dropped == 0)
+    goto done;
+  if (ddropped) {
+    /* like libdatachannel: the host candidate of the highest priority, IPv4 first */
+    for (i = 0; i < nkept; i++) {
+      if (strcasecmp(kept[i].transport, def.transport))
+        continue;
+      if (best == NULL || (best->ip.af == AF_INET6 && kept[i].ip.af == AF_INET) ||
+          (best->ip.af == kept[i].ip.af && best->prio < kept[i].prio))
+        best = &kept[i];
+    }
+    if (best == NULL)       /* no other default: the answer as it is */
+      goto done;
+  }
+
+  out = o = malloc(strlen(answer) + nlines * 64 + 1);
+  if (out == NULL)
+    goto done;
+  for (l = answer; *l; l = e) {
+    len = whep_ice_line(l, &e);
+    if (whep_ice_host(l, &s) && !whep_ice_shared(&s.ip, c, nc, ifa0))
+      continue;
+    if (best && sscanf(l, "c=IN IP%*1[46] %63[0-9a-fA-F.:]", buf) == 1 &&
+        !strcmp(buf, def.addr)) {
+      o += sprintf(o, "c=IN IP%c %s%s", best->ip.af == AF_INET ? '4' : '6', best->addr,
+                   e > l && e[-1] == '\n' ? (e - l > 1 && e[-2] == '\r' ? "\r\n" : "\n") : "");
+      continue;
+    }
+    if (best && sscanf(l, "m=%*s %u", &p) == 1 && p == def.port) {
+      t = strchr(l + 2, ' ');                 /* "m=<media> <port> <proto> ..." */
+      u = t ? strchr(t + 1, ' ') : NULL;
+      if (u && u < e) {
+        o += sprintf(o, "%.*s %u", (int)(t - l), l, best->port);
+        memcpy(o, u, e - u);
+        o += e - u;
         continue;
       }
-      kept++;
     }
-    memcpy(o, l, e - l);
-    o += e - l;
+    memcpy(o, l, len);
+    o += len;
   }
   *o = '\0';
+
+done:
+  free(kept);
   freeifaddrs(ifa0);
-  if (kept == 0 || *dropped == 0) {
+  if (out == NULL)
     *dropped = 0;
-    free(out);
-    return NULL;
-  }
   return out;
 }

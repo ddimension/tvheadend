@@ -161,7 +161,7 @@ http_resolve(http_connection_t *hc, http_path_t *_hp,
 
   case '/':
     if(v[1] == '?') {
-      *argsp = v + 1;
+      *argsp = v + 2;
       break;
     }
 

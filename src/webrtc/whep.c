@@ -681,7 +681,9 @@ whep_create_stream_profile(const char *name, const char *comment,
       htsmsg_add_str(l, NULL, srcs[i]);
     htsmsg_add_msg(c, "src_acodec", l);
   }
-  /* no pro_scodec: subtitles are not forwarded */
+  /* video passthrough: the DVB subtitles go along for the MP2T track (not with video transcoding) */
+  if (!strcmp(vcodec, "copy"))
+    htsmsg_add_str(c, "pro_scodec", "copy");
   if (profile_create(NULL, c, 1) == NULL)
     tvherror(LS_WEBRTC, "whep: unable to create the '%s' stream profile", name);
   htsmsg_destroy(c);
@@ -5328,12 +5330,12 @@ static int whep_bwe_qp_start(whep_session_t *ws, int kbps);
 #endif
 static int whep_bwe_start_boost = 4;     /* QP steps added at the start after a bandwidth switch (env WHEP_BWE_BOOST) */
 
-/* the video codec (SCT_*) a stream profile converts to, SCT_UNKNOWN if not known; global_lock held */
+/* the codec (SCT_*) a stream profile converts to ("pro_vcodec", "pro_acodec"), SCT_UNKNOWN if not known; global_lock held */
 static int
-whep_profile_vout(profile_t *pro)
+whep_profile_out(profile_t *pro, const char *codec)
 {
 #if ENABLE_LIBAV
-  const char *vc = idnode_get_str(&pro->pro_id, "pro_vcodec");
+  const char *vc = idnode_get_str(&pro->pro_id, codec);
   TVHCodecProfile *cp = vc && vc[0] ? codec_find_profile(vc) : NULL;
   const AVCodec *av = cp ? tvh_codec_profile_get_avcodec(cp) : NULL;
 
@@ -5345,13 +5347,14 @@ whep_profile_vout(profile_t *pro)
 
 /*
  * The profile a channel subscription uses for pname (vtc: whep_pick_profile() wants the video
- * converted), NULL if it is not allowed; global_lock is held. An automatic choice which the
- * access rights replace by one that passes through a video the client cannot decode is refused
- * (a conversion for the bandwidth only may pass the video through), as is one that converts the
- * video to a codec other than that of the session.
+ * converted, transcode: the audio), NULL if it is not allowed; global_lock is held. An automatic
+ * choice which the access rights replace by one that passes through a video the client cannot
+ * decode is refused (a conversion for the bandwidth only may pass the video through), as is one
+ * that converts the video to a codec other than that of the session, or one that does not turn
+ * a source audio which is not in the offer into one that is.
  */
 static profile_t *
-whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc)
+whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int transcode, int src_audio)
 {
   profile_t *want = whep_profile_lookup(pname), *pro;
   int conv;
@@ -5363,13 +5366,35 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc)
                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
   if (pro && pro != want && vtc && !ws->ws_pick_explicit) {
     conv = whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video);
-    if (conv ? whep_profile_vout(pro) != ws->ws_pick_vcodec : ws->ws_pick_vneed) {
+    if (conv ? whep_profile_out(pro, "pro_vcodec") != ws->ws_pick_vcodec : ws->ws_pick_vneed) {
       tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
               "which does not deliver the video the client needs", ws->ws_id, profile_get_name(pro), pname);
       return NULL;
     }
   }
+  if (pro && pro != want && transcode && !ws->ws_pick_explicit &&
+      src_audio != SCT_NONE && whep_akind_for(ws, src_audio) < 0) {
+    conv = whep_profile_converts(pro, "pro_acodec", "src_acodec", src_audio);
+    if (!conv || whep_akind_for(ws, whep_profile_out(pro, "pro_acodec")) < 0) {
+      tvhwarn(LS_WEBRTC, "whep: session %s: the access rights give profile '%s' instead of '%s', "
+              "which does not deliver the audio the client needs", ws->ws_id, profile_get_name(pro), pname);
+      return NULL;
+    }
+  }
   return pro;
+}
+
+/*
+ * A prepared or zap-back subscription keeps its low weight with a profile which forces its
+ * priority as well (profile_chain_weight() ignores the custom one): only the subscription the
+ * viewer tunes to gets that of the profile. global_lock held.
+ */
+static void
+whep_sub_background(th_subscription_t *s, int weight)
+{
+  subscription_change_weight(s, weight);
+  if (s->ths_weight != weight)
+    subscription_set_weight(s, weight);
 }
 
 static int
@@ -5380,7 +5405,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   profile_t *pro;
   whep_sub_t *su;
 
-  pro = whep_profile_allowed(ws, pname, vtc);
+  pro = whep_profile_allowed(ws, pname, vtc, transcode, src_audio);
   if (pro == NULL)
     return -1;
 
@@ -5461,6 +5486,8 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
     whep_sub_destroy(su);
     return -3;
   }
+  if (weight > 0)
+    whep_sub_background(su->su_sub, weight);
   *out = su;
   return 0;
 }
@@ -5679,7 +5706,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
           mode, vmode, pname);
   (void)ss;
   /* by the full name (an unknown one is an error, like for a channel), before the playing one is replaced */
-  pro = whep_profile_allowed(ws, pname, vtc);
+  pro = whep_profile_allowed(ws, pname, vtc, transcode, src_audio);
   if (pro == NULL)
     return -1;
 
@@ -5898,7 +5925,7 @@ whep_demote_cur(whep_session_t *ws, const char *newch, int keep)
       skip.type = SMT_SKIP_LIVE;
       subscription_set_skip(su->su_sub, &skip);
     }
-    subscription_change_weight(su->su_sub, WHEP_PREP_WEIGHT);
+    whep_sub_background(su->su_sub, WHEP_PREP_WEIGHT);
     whep_prep_trim(ws, now);
     return;
   }
@@ -7674,7 +7701,7 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
   /* a profile which cannot be used fails before the current channel is dropped */
-  if (whep_profile_allowed(ws, pname, vtc) == NULL)
+  if (whep_profile_allowed(ws, pname, vtc, transcode, src_audio) == NULL)
     return -1;
 
   tvh_mutex_lock(&ws->ws_mutex);
@@ -8848,7 +8875,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   }
   {
     int dropped;
-    char *a = whep_ice_answer_onlink(hc->hc_post_data, sdp, &dropped);
+    char *a = whep_ice_answer_onlink(hc->hc_post_data, sdp, hc->hc_peer, &dropped);
 
     if (a) {
       free(sdp);
