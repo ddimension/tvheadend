@@ -18,7 +18,7 @@
 /*
  * WHEP prototype (live channels only):
  *
- *   POST   /whep/channel/<uuid|number>[?profile=<name>]   SDP offer -> 201 + SDP answer
+ *   POST   /whep/channel/<uuid|number|id-<htsp channelId>>[?profile=<name>]   SDP offer -> 201 + SDP answer
  *   POST   /whep/session                                   same, no subscription yet
  *   DELETE /whep/session/<id>                              tear the session down
  *   PATCH  /whep/session/<id>                              405 (no trickle ICE)
@@ -6751,6 +6751,8 @@ static channel_t *
 whep_find_channel(const char *id)
 {
   channel_t *ch = channel_find_by_uuid(id);
+  if (ch == NULL && strncmp(id, "id-", 3) == 0)
+    ch = channel_find_by_id(strtoul(id + 3, NULL, 10)); /* HTSP channelId */
   if (ch == NULL)
     ch = channel_find_by_number(id);
   return ch;
