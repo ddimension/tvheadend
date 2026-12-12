@@ -201,6 +201,31 @@ caclient_same_server(caclient_t *a, caclient_t *b)
 }
 
 /*
+ * Seconds a just started service counts against the limits before its
+ * input delivers packets. Services which never get input (no lock, dead
+ * transponder) stop counting after it, so they cannot block others.
+ */
+#define CACLIENT_START_GRACE 10
+
+/*
+ * A service counts against the limits only while its input delivers
+ * packets for it, or within the grace time after its start unless its
+ * input already failed (so that services starting at the same moment
+ * cannot all pass the limit).
+ */
+static int
+caclient_service_counts(service_t *t)
+{
+  int st = t->s_streaming_status;
+
+  if (st & TSS_INPUT_SERVICE)
+    return 1;
+  if (st & TSS_ERRORS)          /* no input, timeout, tuning failed */
+    return 0;
+  return mclk() - t->s_start_time < sec2mono(CACLIENT_START_GRACE);
+}
+
+/*
  * Number of different services descrambled by the client (server = 0) or
  * by all clients of its server (server = 1). Called with caclients_mutex
  * and caclients_td_mutex held. *found is set when t is among them.
@@ -218,6 +243,8 @@ caclient_services_count(caclient_t *cac, service_t *t, int server, int *found)
     LIST_FOREACH(td, &c->cac_descramblers, td_caclient_link) {
       if (caclient_service_same(td->td_service, t))
         *found = 1;
+      if (!caclient_service_counts(td->td_service))
+        continue;
       /* a service counts only at its first descrambler */
       first = 1;
       TAILQ_FOREACH(p, &caclients, cac_link) {
