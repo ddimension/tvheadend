@@ -536,7 +536,7 @@ whip_post(http_connection_t *hc, const char *name)
   static __thread char ice_buf[WHEP_ICE_MAX][1200];
   const char *ice[WHEP_ICE_MAX], *ct;
   char *sdp = NULL, *answer = NULL, *link = NULL, err[160] = "";
-  char location[160], mid0[32];
+  char location[160], mid0[32], oldid[sizeof(ws->ws_id)] = "";
   uint8_t id[16];
   int rc = HTTP_STATUS_INTERNAL, r, n, k, size, refuse = 0, admin, gathered;
   unsigned limit;
@@ -574,10 +574,10 @@ whip_post(http_connection_t *hc, const char *name)
   limit = config.webrtc_whip_max_publishers;
 
   /*
-   * One publisher per name. The checks, the replacement of a stale
-   * publisher, the registration of the new session and its publication on
-   * the name are one step under whip_mutex, so two POSTs for a name cannot
-   * both pass the busy check and steal each other's e->we_session.
+   * One publisher per name. The checks and the registration of the new
+   * session are one step under whip_mutex: while it negotiates, it keeps
+   * other POSTs for the name off (409), so two cannot both pass the busy
+   * check. A stale publisher it replaces stays until the answer is ready.
    */
   tvh_mutex_lock(&whip_mutex);
   e = whip_entry_find(name, 1);
@@ -591,18 +591,18 @@ whip_post(http_connection_t *hc, const char *name)
            (o->ws_connected ? getmonoclock() - o->ws_last_media < WHIP_REPLACE_TO
                             : getmonoclock() - o->ws_created < WHIP_CONNECT_TIMEOUT));
     tvh_mutex_unlock(&o->ws_mutex);
-    if (busy) {
+    if (busy) {                 /* the publisher, or a POST which replaces a stale one */
       refuse = HTTP_STATUS_CONFLICT;
       tvhwarn(LS_WEBRTC, "whip: '%s' from %s: already published (409)", name, hc->hc_peer_ipstr);
-    } else if (strcmp(o->ws_user, ws->ws_user) && !admin) {
-      /* a stale publisher is only taken over by its own user (or an admin) */
-      refuse = HTTP_STATUS_FORBIDDEN;
-      tvhwarn(LS_WEBRTC, "whip: '%s' from %s: '%s' may not replace the publisher of '%s' (403)",
-              name, hc->hc_peer_ipstr, ws->ws_user, o->ws_user);
-    } else {
-      old = o;
+      break;
     }
-    break;
+    old = o;
+  }
+  if (!refuse && old && strcmp(old->ws_user, ws->ws_user) && !admin) {
+    /* a stale publisher is only taken over by its own user (or an admin) */
+    refuse = HTTP_STATUS_FORBIDDEN;
+    tvhwarn(LS_WEBRTC, "whip: '%s' from %s: '%s' may not replace the publisher of '%s' (403)",
+            name, hc->hc_peer_ipstr, ws->ws_user, old->ws_user);
   }
   if (!refuse && limit && whip_session_count() - (old ? 1 : 0) >= limit) {
     refuse = HTTP_STATUS_SERVICE;
@@ -620,22 +620,12 @@ whip_post(http_connection_t *hc, const char *name)
     }
     return refuse;
   }
-  if (old) {
-    TAILQ_REMOVE(&whip_sessions, old, ws_link);
-    whip_session_unpublish(old);                 /* the consumer sees stop() before start() */
-  }
+  if (old)
+    strlcpy(oldid, old->ws_id, sizeof(oldid));
   ws->ws_entry = e;
   e->we_refs++;
   TAILQ_INSERT_TAIL(&whip_sessions, ws, ws_link);
-  tvh_mutex_lock(&e->we_mutex);                  /* publish before the media can arrive */
-  e->we_session = ws;
-  e->we_started = 0;
-  tvh_mutex_unlock(&e->we_mutex);
   tvh_mutex_unlock(&whip_mutex);
-  if (old) {
-    tvhinfo(LS_WEBRTC, "whip: '%s': session %s replaced by a new publisher", name, old->ws_id);
-    whip_session_destroy(old);
-  }
 
   memset(&cfg, 0, sizeof(cfg));
   cfg.disableAutoNegotiation = true;
@@ -708,8 +698,25 @@ whip_post(http_connection_t *hc, const char *name)
 
   snprintf(location, sizeof(location), "%s/whip/%s/%s", tvheadend_webroot ?: "", name, ws->ws_id);
   tvh_mutex_lock(&whip_mutex);
+  old = NULL;
+  if (oldid[0])                                  /* unless it ended in the meantime */
+    TAILQ_FOREACH(old, &whip_sessions, ws_link)
+      if (old != ws && old->ws_entry == e && strcmp(old->ws_id, oldid) == 0)
+        break;
+  if (old) {
+    TAILQ_REMOVE(&whip_sessions, old, ws_link);
+    whip_session_unpublish(old);                 /* the consumer sees stop() before start() */
+  }
+  tvh_mutex_lock(&e->we_mutex);                  /* publish before the client has the answer */
+  e->we_session = ws;
+  e->we_started = 0;
+  tvh_mutex_unlock(&e->we_mutex);
   ws->ws_negotiating = 0;
   tvh_mutex_unlock(&whip_mutex);
+  if (old) {
+    tvhinfo(LS_WEBRTC, "whip: '%s': session %s replaced by a new publisher", name, old->ws_id);
+    whip_session_destroy(old);
+  }
   htsbuf_append_str(&hc->hc_reply, answer);
   n = whep_ice_current("whip", srv, WHEP_ICE_MAX);
   link = n > 0 ? whep_ice_link(srv, n) : NULL;

@@ -226,8 +226,9 @@ void
 whep_ice_rtc(const whep_ice_server_t *l, char *buf, size_t size)
 {
   char u[3 * sizeof(l->user)], c[3 * sizeof(l->cred)], scheme[8];   /* each byte may become %XX */
-  const char *colon;
-  size_t i, sl;
+  char host[3 * sizeof(l->url)];
+  const char *colon, *rest, *e;
+  size_t i, o, sl;
 
   /* libdatachannel accepts the scheme in lower or upper case only, not mixed */
   colon = strchr(l->url, ':');
@@ -239,13 +240,28 @@ whep_ice_rtc(const whep_ice_server_t *l, char *buf, size_t size)
   for (i = 0; i < sl; i++)
     scheme[i] = tolower((unsigned char)l->url[i]);
   scheme[sl] = '\0';
+  /* libdatachannel splits [IPv6]:port at the first colon, but it decodes a percent-encoded host */
+  rest = colon + 1;
+  host[0] = '\0';
+  if (rest[0] == '[' && (e = strchr(rest, ']')) != NULL) {
+    for (i = 1, o = 0; rest + i < e && o + 4 < sizeof(host); i++) {
+      if (rest[i] == ':') {
+        memcpy(host + o, "%3A", 3);
+        o += 3;
+      } else {
+        host[o++] = rest[i];
+      }
+    }
+    host[o] = '\0';
+    rest = e + 1;
+  }
   if (!l->turn || l->user[0] == '\0') {
-    snprintf(buf, size, "%s:%s", scheme, colon + 1);
+    snprintf(buf, size, "%s:%s%s", scheme, host, rest);
     return;
   }
   whep_ice_pct(u, sizeof(u), l->user);
   whep_ice_pct(c, sizeof(c), l->cred);
-  snprintf(buf, size, "%s:%s:%s@%s", scheme, u, c, colon + 1);
+  snprintf(buf, size, "%s:%s:%s@%s%s", scheme, u, c, host, rest);
 }
 
 int
@@ -448,8 +464,8 @@ whep_ice_answer_onlink(const char *offer, const char *answer,
   const char *l, *e, *t, *u;
   char *out = NULL, *o;
   unsigned dport = 0, p;
-  int nc = 0, nkept = 0, nlines = 0, ddropped = 0, i;
-  size_t len;
+  int nc = 0, nkept = 0, nlines = 0, ddropped = 0, i, n;
+  size_t len, cap;
 
   *dropped = 0;
   memset(&def, 0, sizeof(def));
@@ -507,7 +523,8 @@ whep_ice_answer_onlink(const char *offer, const char *answer,
       goto done;
   }
 
-  out = o = malloc(strlen(answer) + nlines * 64 + 1);
+  cap = strlen(answer) + nlines * 64 + 1;
+  out = o = malloc(cap);
   if (out == NULL)
     goto done;
   for (l = answer; *l; l = e) {
@@ -516,25 +533,38 @@ whep_ice_answer_onlink(const char *offer, const char *answer,
       continue;
     if (best && sscanf(l, "c=IN IP%*1[46] %63[0-9a-fA-F.:]", buf) == 1 &&
         !strcmp(buf, def.addr)) {
-      o += sprintf(o, "c=IN IP%c %s%s", best->ip.af == AF_INET ? '4' : '6', best->addr,
+      n = snprintf(o, cap - (o - out), "c=IN IP%c %s%s", best->ip.af == AF_INET ? '4' : '6',
+                   best->addr,
                    e > l && e[-1] == '\n' ? (e - l > 1 && e[-2] == '\r' ? "\r\n" : "\n") : "");
+      if (n < 0 || (size_t)n >= cap - (o - out))
+        goto overflow;
+      o += n;
       continue;
     }
     if (best && sscanf(l, "m=%*s %u", &p) == 1 && p == def.port) {
       t = strchr(l + 2, ' ');                 /* "m=<media> <port> <proto> ..." */
       u = t ? strchr(t + 1, ' ') : NULL;
       if (u && u < e) {
-        o += sprintf(o, "%.*s %u", (int)(t - l), l, best->port);
+        n = snprintf(o, cap - (o - out), "%.*s %u", (int)(t - l), l, best->port);
+        if (n < 0 || (size_t)n + (e - u) >= cap - (o - out))
+          goto overflow;
+        o += n;
         memcpy(o, u, e - u);
         o += e - u;
         continue;
       }
     }
+    if (len >= cap - (o - out))
+      goto overflow;
     memcpy(o, l, len);
     o += len;
   }
   *o = '\0';
+  goto done;
 
+overflow:
+  free(out);
+  out = NULL;
 done:
   free(kept);
   freeifaddrs(ifa0);

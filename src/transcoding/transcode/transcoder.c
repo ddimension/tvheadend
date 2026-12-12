@@ -215,8 +215,12 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
                 break;
         }
     }
-    if (subtitle_index >= 0) {
-        indexes[count++] = subtitle_index;
+    /* the first subtitle stream, all when they are copied */
+    for (i = 0; subtitle_index >= 0 && i < ss_src->ss_num_components; i++) {
+        if (i == subtitle_index ||
+            (self->profiles[AVMEDIA_TYPE_SUBTITLE] == tvh_codec_profile_copy &&
+             ssc_get_media_type(&ss_src->ss_components[i]) == AVMEDIA_TYPE_SUBTITLE))
+            indexes[count++] = i;
     }
 
     ss = calloc(1, (sizeof(tvh_ss_t) + (sizeof(tvh_ssc_t) * count)));

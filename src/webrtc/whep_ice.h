@@ -50,7 +50,10 @@ int  whep_ice_current(const char *name, whep_ice_server_t *out, int max);
 /* draft-ietf-wish-whep: value of the Link header (malloc'd), NULL when there is no server */
 char *whep_ice_link(const whep_ice_server_t *l, int n);
 
-/* libdatachannel notation turn:user:pass@host (credentials percent-encoded) into buf */
+/*
+ * libdatachannel notation turn:user:pass@host (credentials percent-encoded) into buf, an IPv6
+ * literal host percent-encoded instead of in brackets
+ */
 void whep_ice_rtc(const whep_ice_server_t *l, char *buf, size_t size);
 
 struct ifaddrs;
