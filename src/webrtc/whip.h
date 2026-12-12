@@ -69,6 +69,18 @@ typedef struct whip_stream_info {
 char *whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t mid0size,
                       char *err, size_t errsize);
 
+/* the parameter set types of an Annex B access unit: bit 0 H.264 SPS / H.265 VPS, bit 1 PPS / SPS,
+   bit 2 - / PPS */
+unsigned whip_vparam_types(int vcodec, const uint8_t *au, size_t n);
+#define WHIP_VPARAM_ALL(vcodec) ((vcodec) == WHIP_V_H264 ? 3U : 7U)
+
+/*
+ * The parameter sets of cur, those of a type au has replaced by those of au, into out (Annex B,
+ * 4 byte start codes, VPS/SPS/PPS in that order); its length, 0 if they do not fit.
+ */
+size_t whip_vparam_merge(int vcodec, const uint8_t *cur, size_t curlen, const uint8_t *au, size_t n,
+                         uint8_t *out, size_t cap);
+
 /*
  * Callbacks of the consumer. They are called from libdatachannel threads, one at a
  * time per name, and never with global_lock held; they must not take global_lock.

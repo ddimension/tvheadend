@@ -242,6 +242,91 @@ whip_vparam_add(whip_stream_info_t *info, const char *v, size_t vl)
   }
 }
 
+/*
+ * The next NAL unit of an Annex B buffer from *pos on: its first byte in *st, its end (without
+ * trailing zeros) in *en; 0 at the end of the buffer.
+ */
+static int
+whip_nal_next(const uint8_t *d, size_t n, size_t *pos, size_t *st, size_t *en)
+{
+  size_t i = *pos, e;
+
+  for (;;) {
+    while (i + 3 <= n && (d[i] || d[i + 1] || d[i + 2] != 1))
+      i++;
+    if (i + 3 > n) {
+      *pos = n;
+      return 0;
+    }
+    *st = i + 3;
+    for (e = *st; e + 3 <= n && (d[e] || d[e + 1] || d[e + 2] != 1); e++)
+      ;
+    if (e + 3 > n)
+      e = n;
+    i = e;
+    while (e > *st && d[e - 1] == 0)   /* trailing zeros, the first byte of a 4 byte start code */
+      e--;
+    if (e > *st) {
+      *en = e;
+      *pos = i;
+      return 1;
+    }
+  }
+}
+
+/* the bit of a parameter set NAL unit (see whip_vparam_types()), -1 for other ones */
+static int
+whip_vparam_index(int vcodec, uint8_t h)
+{
+  int t;
+
+  if (vcodec == WHIP_V_H264) {
+    t = h & 0x1f;
+    return t == 7 || t == 8 ? t - 7 : -1;
+  }
+  t = (h >> 1) & 0x3f;
+  return t >= 32 && t <= 34 ? t - 32 : -1;
+}
+
+unsigned
+whip_vparam_types(int vcodec, const uint8_t *au, size_t n)
+{
+  size_t pos = 0, st, en;
+  unsigned m = 0;
+  int k;
+
+  while (whip_nal_next(au, n, &pos, &st, &en))
+    if ((k = whip_vparam_index(vcodec, au[st])) >= 0)
+      m |= 1U << k;
+  return m;
+}
+
+size_t
+whip_vparam_merge(int vcodec, const uint8_t *cur, size_t curlen, const uint8_t *au, size_t n,
+                  uint8_t *out, size_t cap)
+{
+  unsigned upd = whip_vparam_types(vcodec, au, n);
+  size_t pos, st, en, len = 0, sn;
+  const uint8_t *src;
+  int k;
+
+  for (k = 0; k < (vcodec == WHIP_V_H264 ? 2 : 3); k++) {
+    src = (upd >> k) & 1 ? au : cur;
+    sn = (upd >> k) & 1 ? n : curlen;
+    pos = 0;
+    while (whip_nal_next(src, sn, &pos, &st, &en)) {
+      if (whip_vparam_index(vcodec, src[st]) != k)
+        continue;
+      if (en - st + 4 > cap - len)
+        return 0;
+      memcpy(out + len, "\0\0\0\1", 4);
+      memcpy(out + len + 4, src + st, en - st);
+      len += en - st + 4;
+    }
+  }
+  return len;
+}
+
 /* the parameter sets of the a=fmtp of pt in the section (lines first..last) */
 static void
 whip_sec_vparams(const whip_line_t *ln, int first, int last, int pt, whip_stream_info_t *info)

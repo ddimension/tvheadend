@@ -1,5 +1,5 @@
 /*
- * Unit test of whip_sdp_filter(), built with AddressSanitizer by
+ * Unit test of whip_sdp_filter() and whip_vparam_merge(), built with AddressSanitizer by
  *   make whip-sdp-test
  * (an LF-only offer used to overflow the output buffer).
  */
@@ -214,6 +214,23 @@ main(void)
                           &info, mid0, sizeof(mid0), err, sizeof(err));
     CHECK(out != NULL && info.vparam_len == 0);
     free(out);
+  }
+  /* in band parameter sets: those of the access unit replace the known ones of their type */
+  {
+    static const uint8_t cur[] = { 0, 0, 0, 1, 0x40, 1,  0, 0, 0, 1, 0x42, 1,  0, 0, 0, 1, 0x44, 1 };
+    static const uint8_t pps[] = { 0, 0, 1, 0x44, 2, 0, 0, 0, 1, 0x26, 1, 0xaf };
+    static const uint8_t all[] = { 0, 0, 0, 1, 0x40, 1,  0, 0, 0, 1, 0x42, 1,  0, 0, 0, 1, 0x44, 2 };
+    static const uint8_t sps264[] = { 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88 };
+    uint8_t out[64];
+
+    CHECK(whip_vparam_types(WHIP_V_H265, pps, sizeof(pps)) == 4);
+    CHECK(whip_vparam_types(WHIP_V_H265, cur, sizeof(cur)) == WHIP_VPARAM_ALL(WHIP_V_H265));
+    CHECK(whip_vparam_merge(WHIP_V_H265, cur, sizeof(cur), pps, sizeof(pps), out, sizeof(out)) == sizeof(all));
+    CHECK(memcmp(out, all, sizeof(all)) == 0);
+    CHECK(whip_vparam_merge(WHIP_V_H265, cur, sizeof(cur), pps, sizeof(pps), out, 17) == 0);
+    /* nothing known yet: the SPS alone */
+    CHECK(whip_vparam_merge(WHIP_V_H264, NULL, 0, sps264, sizeof(sps264), out, sizeof(out)) == 6);
+    CHECK(memcmp(out, sps264, 6) == 0);
   }
   printf(fails ? "whip_sdp_test: %d FAILED\n" : "whip_sdp_test: all ok\n", fails);
   return fails != 0;

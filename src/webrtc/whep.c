@@ -3082,8 +3082,9 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
 }
 
 /*
- * The codecs of the audio streams of all enabled services of the channel, SCT_MASK() bits;
- * 0 when one of them has none (the scheduler may run that one: whep_start() checks).
+ * The codecs of the audio streams of the enabled services of the channel, SCT_MASK() bits; a
+ * service without known streams (not scanned yet) does not count. 0 when one of them has no
+ * audio or none has known streams (the scheduler may run that one: whep_start() checks).
  */
 static uint32_t
 whep_audio_types(channel_t *ch)
@@ -3095,7 +3096,7 @@ whep_audio_types(channel_t *ch)
 
   LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
     t = (service_t *)ilm->ilm_in1;
-    if (!t->s_enabled)
+    if (!t->s_enabled || TAILQ_EMPTY(&t->s_components.set_all))
       continue;
     m = 0;
     TAILQ_FOREACH(es, &t->s_components.set_all, es_link)
@@ -5507,12 +5508,12 @@ whep_profile_audio_reaches(whep_session_t *ws, profile_t *pro, uint32_t src_audi
  * access rights replace by one that passes through a video the client cannot decode is refused
  * (a conversion for the bandwidth only may pass the video through), as is one that converts the
  * video to a codec other than that of the session, one without audio for a source with audio,
- * or one through which none of the source audio codecs (src_audios: SCT_MASK() bits of all
- * services or of the recording, 0: not known) reaches a codec of the offer. Which of them such
- * a fallback delivers depends on the service the scheduler runs, the track limit of the profile
- * and the stream selection: whep_start() checks the streams that actually arrive and fails the
- * subscription the same way ("profile not allowed") when none of them is in a codec of the
- * offer, and the channel that tune displaced plays on (whep_zap_back()).
+ * or one through which none of the source audio codecs (src_audios: SCT_MASK() bits of the
+ * scanned services or of the recording, 0: not known) reaches a codec of the offer. Which of
+ * them such a fallback delivers depends on the service the scheduler runs, the track limit of
+ * the profile and the stream selection: whep_start() checks the streams that actually arrive
+ * and fails the subscription the same way ("profile not allowed") when none of them is in a
+ * codec of the offer, and the channel that tune displaced plays on (whep_zap_back()).
  */
 static profile_t *
 whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_audio,
@@ -6458,7 +6459,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
 {
   int mode = config.webrtc_bwe_mode;
   int64_t est, probe = 0, vref, dt;
-  int have, age_ok;
+  int have, age_ok, away;
 
   if (!ws->ws_bwe_on || ws->ws_closing || !ws->ws_connected || now - ws->ws_bwe_tick < 250000)
     return;
@@ -6500,14 +6501,14 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
   if (now - ws->ws_bwe_evt >= (est != ws->ws_bwe.est_bps ? 1000000 : 3000000))
     whep_bwe_event(ws, est, now);
   if (mode == 0 || !age_ok || ws->ws_bwe_req || ws->ws_cur == NULL || ws->ws_cur->su_rec ||
-      ws->ws_closing || ws->ws_ctl_busy || ws->ws_standby || ws->ws_next ||
-      whep_bwe_away(ws))            /* a replacement would drop the timeshift position or history */
+      ws->ws_closing || ws->ws_ctl_busy || ws->ws_standby || ws->ws_next)
     return;
+  away = whep_bwe_away(ws);         /* a replacement would drop the timeshift position or history */
 
 #if ENABLE_LIBAV
   /* audio (the conversion needs libav); a profile chosen by the client without an audio encoder
      keeps its audio */
-  if (ws->ws_xkind == WA_OPUS && ws->ws_have_audio_pt && ws->ws_cur->su_atc_ok) {
+  if (!away && ws->ws_xkind == WA_OPUS && ws->ws_have_audio_pt && ws->ws_cur->su_atc_ok) {
     if (!ws->ws_bwe_atc) {
       if (est >= 300000)
         ws->ws_bwe_alow = 0;
@@ -6536,7 +6537,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
   }
 
   /* video: passthrough <-> transcoding; a profile chosen by the client decides that itself */
-  if (mode == 2 && !ws->ws_cur->su_explicit && ws->ws_have_video_pt && vref > 0 && ws->ws_vcodec == SCT_H264 &&
+  if (!away && mode == 2 && !ws->ws_cur->su_explicit && ws->ws_have_video_pt && vref > 0 && ws->ws_vcodec == SCT_H264 &&
       whep_encoder_ok(ws, 1) && ws->ws_video.es_index >= 0) {
     if (!ws->ws_vtc && !ws->ws_bwe_tc) {
       if (est >= vref * 11 / 10)
@@ -6616,7 +6617,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
           else if (!ws->ws_bwe_lowqp)
             ws->ws_bwe_lowqp = now;
 
-          if (ws->ws_bwe_over >= 2 && now - ws->ws_bwe_reinit >= 2500000 && (nh = whep_bwe_h_down(h)) > 0) {
+          if (!away && ws->ws_bwe_over >= 2 && now - ws->ws_bwe_reinit >= 2500000 && (nh = whep_bwe_h_down(h)) > 0) {
             /* size down: fewer pixels, a lower QP for the same bitrate */
             double pr = ((double)nh * nh) / ((double)h * h);
             int nq = MINMAX(qp + (int)(6 * log2(pr) - 0.5), WHEP_QP_MIN, WHEP_QP_MAX);
@@ -6628,7 +6629,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
             ws->ws_bwe_over = 0;
             ws->ws_bwe_reinits++;
             whep_bwe_resub(ws, now, "VAAPI encoder size down");
-          } else if (ws->ws_bwe_h && ws->ws_bwe_lowqp && now - ws->ws_bwe_lowqp >= 8000000 &&
+          } else if (!away && ws->ws_bwe_h && ws->ws_bwe_lowqp && now - ws->ws_bwe_lowqp >= 8000000 &&
                      now - ws->ws_bwe_reinit >= 10000000) {
             /* QP low for 8 s at a reduced size: back up one step */
             int uh = whep_bwe_h_up(ws, h), eh = uh ? uh : ws->ws_bwe_fullh;
@@ -6649,7 +6650,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
                        ws->ws_id, est / 1000, desired, m, ws->ws_bwe_qp, qp);
               ws->ws_bwe_qp = qp;
               ws->ws_cur->su_bwe_qp = qp;      /* changed in place */
-            } else if ((qp < ws->ws_bwe_qp ? now - ws->ws_bwe_reinit >= 10000000 : now - ws->ws_bwe_reinit >= 2500000)) {
+            } else if (!away && (qp < ws->ws_bwe_qp ? now - ws->ws_bwe_reinit >= 10000000 : now - ws->ws_bwe_reinit >= 2500000)) {
               ws->ws_bwe_qp = qp;
               ws->ws_bwe_reinits++;
               whep_bwe_resub(ws, now, "VAAPI encoder QP");
@@ -6662,11 +6663,11 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
        * no software transcoding): the encoder takes the bitrate when it is opened */
       int t = whep_bwe_tier(nk, nom), ct = whep_bwe_tier(cur, nom), ut = whep_bwe_tier_up(cur, nom);
 
-      if (t < ct && now - ws->ws_bwe_reinit >= 2500000) {
+      if (!away && t < ct && now - ws->ws_bwe_reinit >= 2500000) {
         ws->ws_bwe_vkbps = t;
         ws->ws_bwe_reinits++;
         whep_bwe_resub(ws, now, ws->ws_bwe_vaapi ? "VAAPI encoder bitrate down" : "software encoder bitrate down");
-      } else if (ut > cur && now - ws->ws_bwe_reinit >= 10000000 && desired >= ut) {
+      } else if (!away && ut > cur && now - ws->ws_bwe_reinit >= 10000000 && desired >= ut) {
         /* one tier up when the estimate carries it (nk moves by 15 % only, the tiers are further apart) */
         ws->ws_bwe_vkbps = ut;
         ws->ws_bwe_reinits++;
@@ -6676,6 +6677,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
   }
 #else
   (void)vref;
+  (void)away;
 #endif
 }
 
@@ -8850,7 +8852,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
   channel_t *ch = NULL;
   rtcConfiguration cfg;
   char *chid = NULL, *sdp = NULL, chname[256] = "", chuuid[UUID_HEX_SIZE] = "", cname[40];
-  char location[128], wsid[WHEP_ID_SIZE];
+  char wsid[WHEP_ID_SIZE];
   const char *explicit_pro;
   int rc = HTTP_STATUS_SERVICE, r, gathered, error = 0, i, prepared, dc_offered;
   char alist[96] = "";
@@ -9156,18 +9158,21 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
           mpv.found ? "+MPV" : "", mp2t.found ? "+MP2T" : "", audio.found ? alist : "no",
           strstr(hc->hc_post_data, "m=application") ? "yes" : "no");
 
-  snprintf(location, sizeof(location), "%s/whep/session/%s",
-           tvheadend_webroot ?: "", wsid);
   htsbuf_append_str(&hc->hc_reply, sdp);
   free(sdp);
   {
     whep_ice_server_t srv[WHEP_ICE_MAX];
     char *link = NULL;
     int n = whep_ice_current(wsid, srv, WHEP_ICE_MAX);
+    const char *root = tvheadend_webroot ?: "";
+    size_t ll = strlen(root) + sizeof("/whep/session/") + strlen(wsid);
+    char *location = tvh_malloc(ll);      /* the webroot has no length limit */
 
+    snprintf(location, ll, "%s/whep/session/%s", root, wsid);
     if (n > 0)
       link = whep_ice_link(srv, n);
     whep_reply_link(hc, HTTP_STATUS_CREATED, "application/sdp", location, link);
+    free(location);
     free(link);
   }
   return 0;

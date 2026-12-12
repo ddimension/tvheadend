@@ -211,70 +211,6 @@ whip_is_key(int vcodec, const uint8_t *d, size_t n)
   return 0;
 }
 
-/* the access unit has parameter sets (H.264 SPS/PPS, H.265 VPS/SPS/PPS) */
-static int
-whip_has_params(int vcodec, const uint8_t *d, size_t n)
-{
-  size_t i;
-  int t;
-
-  for (i = 0; i + 3 < n; i++) {
-    if (d[i] || d[i + 1] || d[i + 2] != 1)
-      continue;
-    if (vcodec == WHIP_V_H264) {
-      t = d[i + 3] & 0x1f;
-      if (t == 7 || t == 8)
-        return 1;
-    } else {
-      t = (d[i + 3] >> 1) & 0x3f;
-      if (t >= 32 && t <= 34)
-        return 1;
-    }
-    i += 2;
-  }
-  return 0;
-}
-
-/*
- * The parameter set NAL units of the access unit into out (Annex B, 4 byte start codes), its
- * length; 0 when they do not fit or the set is not complete (H.264 SPS and PPS, H.265 VPS, SPS
- * and PPS).
- */
-static size_t
-whip_params_take(int vcodec, const uint8_t *d, size_t n, uint8_t *out, size_t cap)
-{
-  size_t i = 0, st, en, len = 0;
-  unsigned seen = 0;
-  int t, h264 = vcodec == WHIP_V_H264;
-
-  while (i + 3 <= n) {
-    if (d[i] || d[i + 1] || d[i + 2] != 1) {
-      i++;
-      continue;
-    }
-    st = i + 3;
-    for (en = st; en + 3 <= n && (d[en] || d[en + 1] || d[en + 2] != 1); en++)
-      ;
-    if (en + 3 > n)
-      en = n;
-    i = en;
-    while (en > st && d[en - 1] == 0)      /* trailing zeros, the first byte of a 4 byte start code */
-      en--;
-    if (en <= st)
-      continue;
-    t = h264 ? (d[st] & 0x1f) : ((d[st] >> 1) & 0x3f);
-    if (h264 ? (t != 7 && t != 8) : (t < 32 || t > 34))
-      continue;
-    if (en - st + 4 > cap - len)
-      return 0;
-    memcpy(out + len, "\0\0\0\1", 4);
-    memcpy(out + len + 4, d + st, en - st);
-    len += en - st + 4;
-    seen |= 1U << (h264 ? t - 7 : t - 32);
-  }
-  return seen == (h264 ? 3U : 7U) ? len : 0;
-}
-
 /* whip_mutex held: the publisher (or a POST replacing a stale one) is live, no other may take over */
 static int
 whip_session_busy(whip_session_t *o)
@@ -335,6 +271,7 @@ whip_cb_frame(int tr, const char *data, int size, const rtcFrameInfo *fi, void *
   whip_session_t *ws = ptr;
   whip_entry_t *e = ws->ws_entry;
   int video = (tr == ws->ws_vtr), key = 0;
+  unsigned pm;
   int64_t now = getmonoclock(), pts;
 
   if (size <= 0)
@@ -375,18 +312,20 @@ whip_cb_frame(int tr, const char *data, int size, const rtcFrameInfo *fi, void *
       }
       e->we_got_key = 1;
     }
-    if (whip_has_params(ws->ws_info.vcodec, (const uint8_t *)data, size)) {
-      /* in band (an update may reuse an ID): the latest complete set replaces those of the SDP,
-         a partial one ends the replay */
+    pm = whip_vparam_types(ws->ws_info.vcodec, (const uint8_t *)data, size);
+    if (pm) {
+      /* in band (an update may reuse an ID): they replace the known ones of their type, the
+         others stay */
       uint8_t ps[WHIP_VPARAM_MAX];
-      size_t pl = whip_params_take(ws->ws_info.vcodec, (const uint8_t *)data, size, ps, sizeof(ps));
+      size_t pl = whip_vparam_merge(ws->ws_info.vcodec, ws->ws_info.vparam, ws->ws_info.vparam_len,
+                                    (const uint8_t *)data, size, ps, sizeof(ps));
 
-      if (pl)
-        memcpy(ws->ws_info.vparam, ps, pl);
+      memcpy(ws->ws_info.vparam, ps, pl);
       ws->ws_info.vparam_len = pl;
-    } else if (key && ws->ws_info.vparam_len) {
-      /* parameter sets out of band only (RFC 6184 8.4, RFC 7798 7.2.2): the mux needs them in band,
-         the latest ones (of the SDP or of the stream) go first */
+    }
+    if (key && ws->ws_info.vparam_len && pm != WHIP_VPARAM_ALL(ws->ws_info.vcodec)) {
+      /* parameter sets out of band (RFC 6184 8.4, RFC 7798 7.2.2) or only some in band: the mux
+         needs all of them in band, the latest ones (of the SDP or of the stream) go first */
       size_t pl = ws->ws_info.vparam_len;
       uint8_t *au = malloc(pl + size);
 
@@ -552,7 +491,7 @@ whip_thread(void *aux)
 
 static void
 whip_reply(http_connection_t *hc, int rc, const char *content, const char *location,
-           const char *link)
+           const char *link, const char *etag)
 {
   size_t size = hc->hc_reply.hq_size;
   http_arg_list_t args;
@@ -566,8 +505,10 @@ whip_reply(http_connection_t *hc, int rc, const char *content, const char *locat
   }
   if (link && link[0])
     http_arg_set(&args, "Link", link);
+  if (etag)
+    http_arg_set(&args, "ETag", etag);
   if (config.cors_origin && config.cors_origin[0]) {
-    http_arg_set(&args, "Access-Control-Expose-Headers", "Location, Link");
+    http_arg_set(&args, "Access-Control-Expose-Headers", "Location, Link, ETag");
     http_arg_set(&args, "Access-Control-Allow-Headers", "If-Match");   /* trickle ICE PATCH */
   }
   http_send_begin(hc);
@@ -591,7 +532,7 @@ whip_http_options(http_connection_t *hc)
     n = whep_ice_current("whip", srv, WHEP_ICE_MAX);
     link = n > 0 ? whep_ice_link(srv, n) : NULL;
   }
-  whip_reply(hc, HTTP_STATUS_OK, NULL, NULL, link);
+  whip_reply(hc, HTTP_STATUS_OK, NULL, NULL, link, NULL);
   free(link);
   access_destroy(hc->hc_access);
   hc->hc_access = NULL;
@@ -603,6 +544,27 @@ whip_user(http_connection_t *hc)
 {
   const char *u = http_username(hc);
   return u ?: "";
+}
+
+/* the strong entity tag of the ICE session (RFC 9725 4.3.2): there is no ICE restart, the ID will do */
+static void
+whip_etag(const whip_session_t *ws, char *buf, size_t size)
+{
+  snprintf(buf, size, "\"%s\"", ws->ws_id);
+}
+
+/* an If-Match field (RFC 9110 13.1.1) matches etag: "*" or a list with it */
+static int
+whip_if_match(const char *im, const char *etag)
+{
+  size_t l = strlen(etag);
+
+  for (im += strspn(im, " \t,"); *im; im += strspn(im, " \t,")) {
+    if (*im == '*' || (strncmp(im, etag, l) == 0 && strchr(" \t,", im[l])))
+      return 1;
+    im += strcspn(im, ",");
+  }
+  return 0;
 }
 
 /*
@@ -650,7 +612,7 @@ whip_post(http_connection_t *hc, const char *name)
   static __thread char ice_buf[WHEP_ICE_MAX][1200];
   const char *ice[WHEP_ICE_MAX], *ct;
   char *sdp = NULL, *answer = NULL, *link = NULL, err[160] = "";
-  char location[160], mid0[32], oldid[sizeof(ws->ws_id)] = "";
+  char *location = NULL, etag[WHIP_ID_SIZE + 2], mid0[32], oldid[sizeof(ws->ws_id)] = "";
   uint8_t id[16];
   int rc = HTTP_STATUS_INTERNAL, r, n, k, size, refuse = 0, admin, gathered;
   unsigned limit;
@@ -725,7 +687,7 @@ whip_post(http_connection_t *hc, const char *name)
     free(sdp);
     whip_session_free_raw(ws);
     if (refuse == HTTP_STATUS_SERVICE) {
-      whip_reply(hc, refuse, NULL, NULL, NULL);
+      whip_reply(hc, refuse, NULL, NULL, NULL, NULL);
       return 0;
     }
     return refuse;
@@ -809,7 +771,14 @@ whip_post(http_connection_t *hc, const char *name)
     tvhdebug(LS_WEBRTC, "whip: session %s: %zu bytes of video parameter sets from the SDP",
              ws->ws_id, ws->ws_info.vparam_len);
 
-  snprintf(location, sizeof(location), "%s/whip/%s/%s", tvheadend_webroot ?: "", name, ws->ws_id);
+  {
+    const char *root = tvheadend_webroot ?: "";
+    size_t ll = strlen(root) + sizeof("/whip//") + strlen(name) + strlen(ws->ws_id);
+
+    location = tvh_malloc(ll);          /* the webroot has no length limit */
+    snprintf(location, ll, "%s/whip/%s/%s", root, name, ws->ws_id);
+  }
+  whip_etag(ws, etag, sizeof(etag));
   tvh_mutex_lock(&whip_mutex);
   old = NULL;
   if (oldid[0])                                  /* unless it ended in the meantime */
@@ -840,13 +809,15 @@ whip_post(http_connection_t *hc, const char *name)
   htsbuf_append_str(&hc->hc_reply, answer);
   n = whep_ice_current("whip", srv, WHEP_ICE_MAX);
   link = n > 0 ? whep_ice_link(srv, n) : NULL;
-  whip_reply(hc, HTTP_STATUS_CREATED, "application/sdp", location, link);
+  whip_reply(hc, HTTP_STATUS_CREATED, "application/sdp", location, link, etag);
   free(link);
+  free(location);
   free(answer);
   free(sdp);
   return 0;
 
 fail:
+  free(location);
   free(answer);
   free(sdp);
   tvh_mutex_lock(&whip_mutex);
@@ -860,10 +831,13 @@ static int
 whip_patch(http_connection_t *hc, whip_session_t *ws)
 {
   char *body, *line, *save = NULL;
-  const char *mid;
-  char midbuf[40] = "";
+  const char *mid, *im = http_arg_get(&hc->hc_args, "If-Match");
+  char midbuf[40] = "", etag[WHIP_ID_SIZE + 2];
   int ncand = 0, restart = 0;
 
+  whip_etag(ws, etag, sizeof(etag));
+  if (im && !whip_if_match(im, etag))
+    return HTTP_STATUS_PRECONDITION;
   if (hc->hc_post_data == NULL || hc->hc_post_len == 0)
     return HTTP_STATUS_BAD_REQUEST;
   if (hc->hc_post_len > WHIP_PATCH_MAX)
@@ -889,7 +863,7 @@ whip_patch(http_connection_t *hc, whip_session_t *ws)
   }
   free(body);
   tvhtrace(LS_WEBRTC, "whip: session %s: %d trickled candidates", ws->ws_id, ncand);
-  whip_reply(hc, HTTP_STATUS_NO_CONTENT, NULL, NULL, NULL);
+  whip_reply(hc, HTTP_STATUS_NO_CONTENT, NULL, NULL, NULL, NULL);
   return 0;
 }
 
@@ -937,7 +911,7 @@ whip_request0(http_connection_t *hc, const char *remain)
 
   tvhinfo(LS_WEBRTC, "whip: session %s: deleted by %s", ws->ws_id, hc->hc_peer_ipstr);
   whip_session_destroy(ws);
-  whip_reply(hc, HTTP_STATUS_OK, NULL, NULL, NULL);
+  whip_reply(hc, HTTP_STATUS_OK, NULL, NULL, NULL, NULL);
   return 0;
 }
 

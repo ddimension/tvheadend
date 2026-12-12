@@ -8,9 +8,10 @@ channels, recording, timeshift and all output formats (HTSP, HTTP, WHEP).
 
 * Endpoint: `POST /whip/<name>` with `Content-Type: application/sdp` (the
   offer). The answer comes back as `201 Created` with a `Location` of
-  `/whip/<name>/<id>`; `PATCH` on it takes trickled ICE candidates,
-  `DELETE` ends the session. `<name>` consists of letters, digits, `.`, `_`
-  and `-`. Over HTTPS the same URLs work (see TLS).
+  `/whip/<name>/<id>` and an `ETag`; `PATCH` on it takes trickled ICE
+  candidates (an `If-Match` has to match the `ETag`), `DELETE` ends the
+  session. `<name>` consists of letters, digits, `.`, `_` and `-`. Over
+  HTTPS the same URLs work (see TLS).
 * Authorization: an access entry with the right *WHIP publish* (HTTP basic
   or digest), or a persistent authentication code (bearer token,
   `Authorization: Bearer <code>`) of a user whose access entry has it.
