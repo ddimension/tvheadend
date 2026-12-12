@@ -56,6 +56,7 @@ typedef struct tfstream {
   int64_t tfs_disc_adj;       /* timeline correction added to the input timestamps */
   int64_t tfs_last_step;      /* last regular DTS step */
   int64_t tfs_disc_pend;      /* input DTS of a jump not yet confirmed */
+  int64_t tfs_disc_pend_el;   /* elapsed time before that packet (90 kHz) */
   int tfs_disc_skip;          /* dropping the overlap after joining a correction */
   int tfs_disc_first;         /* joined a correction with its first packet */
 
@@ -239,6 +240,7 @@ tsfix_add_stream(tsfix_t *tf, int index, streaming_component_type_t type)
   tfs->tfs_disc_adj = 0;
   tfs->tfs_last_step = 0;
   tfs->tfs_disc_pend = PTS_UNSET;
+  tfs->tfs_disc_pend_el = 0;
   tfs->tfs_disc_skip = 0;
   tfs->tfs_disc_first = 0;
   tfs->tfs_dts_epoch = 0;
@@ -791,13 +793,15 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
                tsfix_disc_jump(tsfix_ts_fold(pkt->pkt_dts - tfs->tfs_disc_pend), 0)) {
       /* not confirmed yet: only this packet gets the correction */
       tfs->tfs_disc_pend = pkt->pkt_dts;
+      tfs->tfs_disc_pend_el = elapsed;
       adj = tsfix_disc_correct(tf, tfs, pkt, pkt->pkt_dts, step, elapsed, shared, 0);
       ref = 0;
     } else {
       /* the next packet continues it: correct the step of the first one */
       step += tsfix_ts_fold(tfs->tfs_disc_pend - pkt->pkt_dts);
       adj = tfs->tfs_disc_adj = tsfix_disc_correct(tf, tfs, pkt, tfs->tfs_disc_pend,
-                                                   step, elapsed, shared, 1);
+                                                   step, tfs->tfs_disc_pend_el,
+                                                   shared, 1);
       tfs->tfs_disc_pend = PTS_UNSET;
       tfs->tfs_disc_first = 0;
     }
