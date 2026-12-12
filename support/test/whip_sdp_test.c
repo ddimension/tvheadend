@@ -20,9 +20,10 @@ mkoffer(int pad, const char *eol, int final_eol)
   int i;
 
 /* the buffer is large enough for every offer built here */
-#define L(...) do { p += snprintf(p, cap - (size_t)(p - s), __VA_ARGS__); \
-                    p += snprintf(p, cap - (size_t)(p - s), "%s", eol); \
-                    if ((size_t)(p - s) >= cap) abort(); } while (0)
+#define PUT(...) do { int n_ = snprintf(p, cap - (size_t)(p - s), __VA_ARGS__); \
+                      if (n_ < 0 || (size_t)n_ >= cap - (size_t)(p - s)) abort(); \
+                      p += n_; } while (0)
+#define L(...) do { PUT(__VA_ARGS__); PUT("%s", eol); } while (0)
   L("v=0");
   L("o=- 1 2 IN IP4 127.0.0.1");
   L("s=-");
