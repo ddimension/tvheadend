@@ -64,10 +64,13 @@ $(LIB_ROOT)/.tvh_download:
 
 # local patch: generic RTP header extension (PTS offset), payload type and marker control of the WHEP server
 LIBDC_PATCH     = $(ROOTDIR)/support/patches/libdatachannel-rtp-extension.patch
+# the sequence number of a track's packetizer (continued over a change of the video codec)
+LIBDC_PATCH2    = $(ROOTDIR)/support/patches/libdatachannel-rtp-seq.patch
 
-$(LIB_ROOT)/.tvh_patched: $(LIB_ROOT)/.tvh_download $(LIBDC_PATCH)
+$(LIB_ROOT)/.tvh_patched: $(LIB_ROOT)/.tvh_download $(LIBDC_PATCH) $(LIBDC_PATCH2)
 	cd $(LIBDC_SRC) && git checkout -- src include
 	cd $(LIBDC_SRC) && git apply $(LIBDC_PATCH)
+	cd $(LIBDC_SRC) && git apply $(LIBDC_PATCH2)
 	@touch $@
 
 $(LIB_ROOT)/.tvh_build: $(LIB_ROOT)/.tvh_patched

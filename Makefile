@@ -941,7 +941,7 @@ ifeq ($(CONFIG_LIBDATACHANNEL_STATIC),yes)
 ${SRCS-WEBRTC}: ${BUILDDIR}/liblibdatachannel_stamp
 endif
 
-${BUILDDIR}/liblibdatachannel_stamp: Makefile.libdatachannel support/patches/libdatachannel-rtp-extension.patch
+${BUILDDIR}/liblibdatachannel_stamp: Makefile.libdatachannel support/patches/libdatachannel-rtp-extension.patch support/patches/libdatachannel-rtp-seq.patch
 ifeq ($(CONFIG_PCLOUD_CACHE),yes)
 	$(MAKE) -f Makefile.libdatachannel libcacheget
 	$(MAKE) -f Makefile.libdatachannel build

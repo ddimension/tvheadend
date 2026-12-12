@@ -62,6 +62,22 @@
  *    streams which have no RTP payload format of their own. Listed in the
  *    "mp2t" member of the start event.
  *
+ * Video codec: the answer lists H.264 and H.265 (every offered video codec we
+ * can send) in the one video m-line, the codec of the first tune first
+ * (RFC 3264 / RFC 8829: the sender may switch between the payload types of an
+ * m-line at any time). Each tune sends the source codec as it is, on the
+ * payload type of that codec (the packetizer is exchanged, SSRC, sequence
+ * numbers and the RTP timeline go on); only a source codec which is not in the
+ * answer (MPEG-2, or H.265 for a client offering only H.264) is transcoded.
+ * The "start" event names the codec and payload type of its video.
+ *
+ * Control event "status" (client capability "status" in hello): the progress
+ * of the subscription of a tune, like the HTSP subscriptionStatus /
+ * subscriptionGrace messages: tuning, grace, noDescrambler, scrambled, noInput,
+ * retrying (another adapter / service instance), packets. "progress" is true
+ * while the server keeps working on it, the client keeps waiting for the media
+ * then. See whep_dc_event_status().
+ *
  * Control event "descramble": the fields of the HTSP descrambleInfo message
  * (pid, caid, provid, ecmtime in ms, hops, cardsystem, reader, from, protocol)
  * from the same SMT_DESCRAMBLE_INFO message, on start and on change;
@@ -252,7 +268,9 @@ typedef struct whep_choice {
   int  pts_id;
   int  twcc_id;              /* video: transport-wide-cc extension id when the offer has it and transport-cc feedback */
   int  remb;                 /* video: the offer has goog-remb */
-  int  vcodec;               /* video: SCT_H264 or SCT_HEVC */
+  int  vcodec;               /* video: SCT_H264 or SCT_HEVC (the codec the session starts with) */
+  int  pt264, pt265;         /* video: payload types of the answer (0: codec not offered) */
+  char fmtp264[256], fmtp265[256];
   whep_acodec_t ac[WA_NUM];  /* audio: the formats of the offer we can send */
 } whep_choice_t;
 
@@ -444,6 +462,20 @@ whep_choose(const whep_offer_t *o, int src_video,
           video->pt = m->codecs[j].pt;
           strlcpy(video->fmtp, m->codecs[j].fmtp, sizeof(video->fmtp));
         }
+      }
+      /*
+       * RFC 3264 / RFC 8829: the answer lists every offered codec we can send
+       * (H.264 and H.265) in the one m-line; the sender may switch between
+       * the payload types at any time. The first one is the codec the session
+       * starts with: that of the source when it is known and offered.
+       */
+      if (video->found) {
+        video->pt264 = video->pt;
+        strlcpy(video->fmtp264, video->fmtp, sizeof(video->fmtp264));
+      }
+      if (h265 >= 0) {
+        video->pt265 = m->codecs[h265].pt;
+        strlcpy(video->fmtp265, m->codecs[h265].fmtp, sizeof(video->fmtp265));
       }
       if (h265 >= 0 && (!video->found || src_video == SCT_HEVC)) {
         video->found = 1;
@@ -1172,7 +1204,14 @@ typedef struct whep_session {
   int                  ws_oldh[32];       /* superseded libdatachannel handles of re-described tracks */
   int                  ws_noldh;
   int                  ws_have_video_pt;  /* offer contains H264/H265 */
-  int                  ws_vcodec;         /* codec of the video track: SCT_H264 or SCT_HEVC */
+  int                  ws_vcodec;         /* codec of the video track in this epoch: SCT_H264 or SCT_HEVC */
+  int                  ws_vpt264, ws_vpt265; /* payload types of the answer's video m-line (0: not offered) */
+  char                 ws_vfmtp264[256], ws_vfmtp265[256];
+  int                  ws_pick_vcodec;    /* whep_pick_profile: the video codec of the pick */
+  int                  ws_vpkt;           /* codec the video packetizer is set up for (0: none yet) */
+  int                  ws_vremb;          /* video m-line: goog-remb offered */
+  uint32_t             ws_vssrc;
+  char                 ws_vcname[64];
   int                  ws_have_audio_pt;  /* offer contains Opus */
   int                  ws_video_key;      /* a keyframe has been sent */
   int                  ws_have_base;
@@ -1268,6 +1307,9 @@ typedef struct whep_session {
   /* current subscription (epoch) */
   int                  ws_active;         /* deliver streaming messages */
   int                  ws_sub_failed;     /* NOSTART/EXIT: release it */
+  int                  ws_cap_status;     /* client announced "status" in hello: subscription status events */
+  char                 ws_status_key[160];/* last status event (see whep_dc_event_status()) */
+  int64_t              ws_status_last;
   uint32_t             ws_epoch;
   char                 ws_chuuid[UUID_HEX_SIZE];
   int                  ws_src_audio;
@@ -1515,6 +1557,66 @@ whep_dc_send_msg(whep_session_t *ws, htsmsg_t *m)
 }
 
 static htsmsg_t *whep_ctl_reply_new(int64_t id, int has_id, int ok, const char *error);
+
+extern const char *_htsp_get_subscription_status(int smcode);
+
+/*
+ * Control event "status": progress of the subscription of the current tune, the
+ * counterpart of the HTSP subscriptionStatus / subscriptionGrace messages
+ * (status: the text of those, subscriptionError: the HTSP error name,
+ * graceTimeout in seconds). progress is true while the server is still working
+ * on it (tuning, grace period, descrambler / tuner / source retry: the client
+ * keeps waiting), false when it gave up (a "stop" event with reason "error"
+ * follows). Identical messages are sent once (grace: once a second).
+ * ws_mutex must be held.
+ */
+static void
+whep_dc_event_status(whep_session_t *ws, const char *status, int code, int grace, int progress)
+{
+  htsmsg_t *m;
+  const char *err = code ? _htsp_get_subscription_status(code) : NULL;
+  char key[160];
+  int64_t now = getmonoclock();
+
+  if (!ws->ws_cap_status)
+    return;
+
+  snprintf(key, sizeof(key), "%s|%d|%d|%u", status, code, progress, ws->ws_epoch);
+  if (!strcmp(key, ws->ws_status_key) && (grace < 0 || now - ws->ws_status_last < 1000000))
+    return;
+  strlcpy(ws->ws_status_key, key, sizeof(ws->ws_status_key));
+  ws->ws_status_last = now;
+  m = htsmsg_create_map();
+  htsmsg_add_str(m, "type", "status");
+  htsmsg_add_u32(m, "epoch", ws->ws_epoch);
+  htsmsg_add_str(m, "status", status);
+  if (err)
+    htsmsg_add_str(m, "subscriptionError", err);
+  if (code)
+    htsmsg_add_str(m, "text", streaming_code2txt(code));
+  if (grace >= 0)
+    htsmsg_add_u32(m, "graceTimeout", grace);
+  htsmsg_add_bool(m, "progress", progress);
+  tvhinfo(LS_WEBRTC, "whep: session %s: subscription status: %s%s%s%s", ws->ws_id, status,
+          err ? " " : "", err ?: "", progress ? " (waiting)" : " (given up)");
+  whep_dc_send_msg(ws, m);
+}
+
+/* the TSS_* flags of a service status message, progress as in whep_dc_event_status() */
+static void
+whep_dc_event_service_status(whep_session_t *ws, int tss)
+{
+  if (tss & TSS_PACKETS)
+    whep_dc_event_status(ws, "packets", 0, -1, 1);
+  else if (tss & TSS_NO_DESCRAMBLER)
+    whep_dc_event_status(ws, "noDescrambler", SM_CODE_NO_DESCRAMBLER, -1, 1);
+  else if (tss & TSS_NO_ACCESS)
+    whep_dc_event_status(ws, "scrambled", SM_CODE_NO_ACCESS, -1, 1);
+  else if (tss & TSS_TIMEOUT)
+    whep_dc_event_status(ws, "noInput", SM_CODE_NO_INPUT, -1, 1);
+  else if (tss & (TSS_TUNING | TSS_GRACEPERIOD))
+    whep_dc_event_status(ws, (tss & TSS_TUNING) ? "tuning" : "grace", 0, -1, 1);
+}
 
 /*
  * The media of the session stopped. reason is a code: "client" (stop by the
@@ -2927,11 +3029,35 @@ whep_audio_assign(whep_session_t *ws, const streaming_start_t *ss, int log)
   return n;
 }
 
-/* flag of the VAAPI encoder of the video codec of the session */
+/* flag of the VAAPI encoder of a video codec */
+static int *
+whep_vaapi_flag_c(int vcodec)
+{
+  return vcodec == SCT_HEVC ? &whep_hevc_vaapi_ok : &whep_vaapi_ok;
+}
+
+/* flag of the VAAPI encoder of the video codec of the epoch */
 static int *
 whep_vaapi_flag(whep_session_t *ws)
 {
-  return ws->ws_vcodec == SCT_HEVC ? &whep_hevc_vaapi_ok : &whep_vaapi_ok;
+  return whep_vaapi_flag_c(ws->ws_vcodec);
+}
+
+/*
+ * The video codec to send for a source: the source codec itself when the
+ * answer has its payload type (no transcoding then), otherwise the codec a
+ * transcoder delivers: the one in use, H.264 first.
+ */
+static int
+whep_pick_vcodec(whep_session_t *ws, int src_video)
+{
+  if (src_video == SCT_HEVC && ws->ws_vpt265 > 0)
+    return SCT_HEVC;
+  if (src_video == SCT_H264 && ws->ws_vpt264 > 0)
+    return SCT_H264;
+  if (src_video == SCT_NONE && ws->ws_vcodec == SCT_HEVC && ws->ws_vpt265 > 0)
+    return SCT_HEVC;
+  return ws->ws_vpt264 > 0 || ws->ws_vpt265 <= 0 ? SCT_H264 : SCT_HEVC;
 }
 
 /* is there an encoder for the video codec of the session? */
@@ -3120,6 +3246,8 @@ whep_descramble_event(whep_session_t *ws, const descramble_info_t *di)
   whep_dc_send_msg(ws, m);
 }
 
+static void whep_video_codec(whep_session_t *ws, int vcodec);
+
 static void
 whep_start(whep_session_t *ws, streaming_start_t *ss)
 {
@@ -3130,12 +3258,16 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
   int vtype = 0, atype = 0;
   /* MPEG-1/2 video passed through as MPV in this epoch */
   int mpv = ws->ws_have_mpv && ws->ws_cur && ws->ws_cur->su_vcodec == SCT_MPEG2VIDEO;
-  /* the codec this epoch delivers: the codec of the session (also when transcoded) */
-  int want = mpv ? SCT_MPEG2VIDEO : ws->ws_vcodec;
-  const char *vname = mpv ? "MPV" : (want == SCT_HEVC ? "H265" : "H264");
+  int want;
+  const char *vname;
 
   ws->ws_di_have = 0;
   whep_video_select(ws, mpv);
+  /* the codec this epoch delivers (the source codec, or the codec the transcoder makes): payload type and packetizer follow */
+  if (!mpv && ws->ws_cur)
+    whep_video_codec(ws, ws->ws_cur->su_vcodec);
+  want = mpv ? SCT_MPEG2VIDEO : ws->ws_vcodec;
+  vname = mpv ? "MPV" : (want == SCT_HEVC ? "H265" : "H264");
   free(ws->ws_vheader);
   ws->ws_vheader = NULL;
   ws->ws_vheader_len = 0;
@@ -3272,7 +3404,8 @@ whep_start(whep_session_t *ws, streaming_start_t *ss)
       snprintf(vb, sizeof(vb), "{\"codec\":\"%s\",\"passthrough\":%s,\"transcoded\":%s,"
                "\"ts0\":%u,\"clock\":%u,\"pt\":%d,\"mid\":\"%s\"}",
                vname, ws->ws_vtc ? "false" : "true", ws->ws_vtc ? "true" : "false",
-               ws->ws_video.rtp_off, ws->ws_video.clock, mpv ? ws->ws_mpv_pt : -1,
+               ws->ws_video.rtp_off, ws->ws_video.clock,
+               mpv ? ws->ws_mpv_pt : (ws->ws_vcodec == SCT_HEVC ? ws->ws_vpt265 : ws->ws_vpt264),
                ws->ws_video.mid);
     whep_ts_json(ws, tsb, sizeof(tsb));
     if (a0 && asel) {
@@ -3816,6 +3949,21 @@ whep_sub_set_start(whep_sub_t *su, streaming_start_t *ss)
     streaming_start_unref(su->su_ss);
   su->su_ss = streaming_start_copy(ss);
   su->su_vidx = su->su_aidx = -1;
+  if (!su->su_vtc && su->su_vcodec != SCT_MPEG2VIDEO) {
+    /*
+     * Passthrough: the video is sent in the codec of the source when the answer has its
+     * payload type (the source codec was not known at the tune, or it changed).
+     */
+    for (i = 0; i < ss->ss_num_components; i++) {
+      ssc = &ss->ss_components[i];
+      if (ssc->ssc_disabled || !SCT_ISVIDEO(ssc->es_type))
+        continue;
+      if (ssc->es_type != su->su_vcodec &&
+          (ssc->es_type == SCT_HEVC ? su->su_ws->ws_vpt265 : (ssc->es_type == SCT_H264 ? su->su_ws->ws_vpt264 : 0)) > 0)
+        su->su_vcodec = ssc->es_type;
+      break;
+    }
+  }
   for (i = 0; i < ss->ss_num_components; i++) {
     ssc = &ss->ss_components[i];
     if (ssc->ssc_disabled)
@@ -4027,6 +4175,15 @@ whep_input(void *opaque, streaming_message_t *sm)
       whep_dc_send_msg(ws, m);
     }
     break;
+  case SMT_GRACE:
+    whep_dc_event_status(ws, "grace", 0, sm->sm_code, 1);
+    break;
+  case SMT_SERVICE_STATUS:
+    whep_dc_event_service_status(ws, sm->sm_code);
+    break;
+  case SMT_NOSTART_WARN:
+    whep_dc_event_status(ws, "retrying", sm->sm_code, -1, 1);
+    break;
   case SMT_SPEED:
     whep_ts_speed(ws, sm->sm_code);
     break;
@@ -4049,6 +4206,13 @@ whep_input(void *opaque, streaming_message_t *sm)
     ws->ws_video.es_index = -1;
     ws->ws_mp2t.es_index = -1;
     whep_audio_unassign(ws);
+    if (sm->sm_type == SMT_STOP && sm->sm_code == SM_CODE_BAD_SOURCE) {
+      /* the service instance was bad (no descrambler, no data): the subscription tries the next one */
+      whep_dc_event_status(ws, "retrying", sm->sm_code, -1, 1);
+      break;
+    }
+    if (sm->sm_type != SMT_STOP)
+      whep_dc_event_status(ws, "noStart", sm->sm_code, -1, 0);   /* gave up: the client stops waiting */
     whep_dc_event_stop(ws, sm->sm_type != SMT_STOP ? "error" :
                            (sm->sm_code == SM_CODE_SOURCE_RECONFIGURED ?
                               "source-reconfigured" : "source-stopped"), txt);
@@ -4132,7 +4296,9 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
 {
   const char *name;
   int offer_has_src, bc, aac = ws->ws_xkind == WA_AAC || ws->ws_xkind == WA_LATM;
+  int pv = whep_pick_vcodec(ws, src_video);
 
+  ws->ws_pick_vcodec = pv;
   /* purely offer driven: the source audio is sent unchanged when the offer has its codec */
   offer_has_src = whep_akind_for(ws, src_audio) >= 0;
   *transcode = 0;
@@ -4172,12 +4338,12 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
     /* the client decodes MPEG-1/2 video (MPV, RFC 2250): B frames and all */
     ws->ws_pick_mpv = 1;
     *vmode = "video passthrough (MPEG-2 as MPV, RFC 2250)";
-  } else if (ws->ws_bwe_tc && ws->ws_have_video_pt && ws->ws_vcodec == SCT_H264) {
+  } else if (ws->ws_bwe_tc && ws->ws_have_video_pt && pv == SCT_H264) {
 #if ENABLE_LIBAV
     *vtc = 1;
     *vmode = "video transcode (bandwidth estimate)";
 #endif
-  } else if (ws->ws_have_video_pt && src_video != SCT_NONE && src_video != ws->ws_vcodec &&
+  } else if (ws->ws_have_video_pt && src_video != SCT_NONE && src_video != pv &&
              SCT_ISVIDEO(src_video)) {
 #if ENABLE_LIBAV
     *vtc = 1;
@@ -4222,9 +4388,9 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
             (aac ? "audio transcode to AAC (not in the offer, no Opus)" :
                    "audio transcode to Opus (source not in the offer)");
   if (*vtc) {
-    int hevc = ws->ws_vcodec == SCT_HEVC;
+    int hevc = pv == SCT_HEVC;
 
-    if (*whep_vaapi_flag(ws) && !ws->ws_bwe_novaapi)
+    if (*whep_vaapi_flag_c(pv) && !ws->ws_bwe_novaapi)
       name = hevc ? (*transcode ? WHEP_HEVC_VAAPI_NAME : WHEP_HEVC_VAAPI_ACOPY) :
                     (*transcode ? WHEP_VAAPI_PROFILE_NAME : WHEP_VAAPI_ACOPY_NAME);
     else if (!ws->ws_bwe_on && (hevc ? whep_hevc_sw_ok : whep_sw_ok))
@@ -4546,6 +4712,9 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
   if (!ws->ws_mbb)
     ws->ws_have_base = 0;
   ws->ws_vdelay_set = 0;
+  ws->ws_status_key[0] = '\0';
+  if (ws->ws_dc >= 0)
+    whep_dc_event_status(ws, "tuning", 0, -1, 1);
   tvhinfo(LS_WEBRTC, "whep: session %s: epoch %u: channel '%s', profile '%s'%s",
           ws->ws_id, ws->ws_epoch, su->su_chname, su->su_profile,
           su->su_ss ? " (running already)" : "");
@@ -4602,7 +4771,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   su->su_src_audio = src_audio;
   su->su_transcode = transcode;
   su->su_vtc = vtc;
-  su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_vcodec;  /* a transcoder delivers the codec of the session */
+  su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec;  /* a transcoder delivers the codec of the session */
   su->su_bdet = bdet;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
 
@@ -4827,7 +4996,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   su->su_src_audio = src_audio;
   su->su_transcode = transcode;
   su->su_vtc = vtc;
-  su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_vcodec;
+  su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec;
   su->su_bdet = bdet;
   su->su_rec = rec;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
@@ -5716,15 +5885,103 @@ whep_cb_pli(int tr, void *ptr)
 
 static void whep_cb_rtcp(int tr, const char *msg, int size, void *ptr);
 
+/*
+ * (Re)creates the packetizer and its chain for the video codec: the track
+ * and its SSRC stay, the payload type is the one of the codec in the answer
+ * (RFC 3264: the sender may use any payload type of the m-line at any time).
+ * The sequence numbers go on (rtcGetTrackRtpSequenceNumber()).
+ */
+static int
+whep_video_handlers(whep_session_t *ws, whep_track_t *t, int vcodec, int seq)
+{
+  rtcPacketizerInit pi;
+  int r, pt = vcodec == SCT_HEVC ? ws->ws_vpt265 : ws->ws_vpt264;
+
+  if (pt <= 0)
+    return -1;
+  memset(&pi, 0, sizeof(pi));
+  pi.ssrc           = ws->ws_vssrc;
+  pi.cname          = ws->ws_vcname;
+  pi.payloadType    = pt;
+  pi.clockRate      = t->clock;
+  pi.sequenceNumber = seq >= 0 ? (uint16_t)seq : whep_random32() & 0xffff;
+  pi.timestamp      = 0;
+  pi.nalSeparator   = RTC_NAL_SEPARATOR_START_SEQUENCE;
+  if (t->playout_id > 0) {
+    /* playout delay 0..max: the receiver renders as soon as it can, but may hold the video
+     * back (up to max) to keep it in sync with the audio (RTCP SR based lip sync; a maximum
+     * of 0 would switch that off in Chrome) */
+    pi.playoutDelayId  = t->playout_id;
+    pi.playoutDelayMin = 0;
+    pi.playoutDelayMax = (uint16_t)MINMAX(ws->ws_playout_max / 10, 0, 4095);
+  }
+  r = vcodec == SCT_HEVC ? rtcSetH265Packetizer(t->tr, &pi) : rtcSetH264Packetizer(t->tr, &pi);
+  if (r == 0)
+    r = rtcChainRtcpSrReporter(t->tr);
+  if (r == 0)
+    r = rtcChainRtcpNackResponder(t->tr, RTC_DEFAULT_MAX_STORED_PACKET_COUNT);
+  if (r == 0) {
+    rtcSetUserPointer(t->tr, ws);
+    r = rtcChainPliHandler(t->tr, whep_cb_pli);
+    if (r == 0) {
+      /* RTCP feedback of the receiver we do not chain a handler for: transport-wide feedback, REMB */
+      rtcSetMessageCallback(t->tr, whep_cb_rtcp);
+      if (t->twcc_id > 0 && rtcSetTrackTwcc(t->tr, t->twcc_id) == 0) {
+        ws->ws_twcc_tr = t->tr;
+        ws->ws_bwe_on = 1;
+      } else if (ws->ws_vremb) {
+        ws->ws_remb_ok = 1;
+        ws->ws_bwe_on = 1;
+      }
+    }
+  }
+  if (r < 0) {
+    tvherror(LS_WEBRTC, "whep: setting up the %s packetizer failed: %d",
+             vcodec == SCT_HEVC ? "H265" : "H264", r);
+    return -1;
+  }
+  ws->ws_vpkt = vcodec;
+  return 0;
+}
+
+/*
+ * The video of the next epoch is in this codec: payload type and packetizer
+ * follow (a no-op when it is the one in use). Packets of the old codec which
+ * are still queued are dropped. ws_mutex held.
+ */
+static void
+whep_video_codec(whep_session_t *ws, int vcodec)
+{
+  uint16_t seq;
+  int r;
+
+  if (!ws->ws_have_video_pt || ws->ws_video.tr < 0 || ws->ws_vmpv ||
+      (vcodec != SCT_H264 && vcodec != SCT_HEVC) ||
+      (vcodec == SCT_HEVC ? ws->ws_vpt265 : ws->ws_vpt264) <= 0 ||
+      vcodec == ws->ws_vpkt)
+    return;
+  whep_queue_free(&ws->ws_video);
+  seq = 0;
+  r = rtcGetTrackRtpSequenceNumber(ws->ws_video.tr, &seq);
+  if (r < 0)
+    seq = whep_random32() & 0xffff;
+  if (whep_video_handlers(ws, &ws->ws_video, vcodec, seq) == 0) {
+    tvhinfo(LS_WEBRTC, "whep: session %s: video codec %s (payload type %d, sequence number %u)", ws->ws_id,
+            vcodec == SCT_HEVC ? "H265" : "H264", vcodec == SCT_HEVC ? ws->ws_vpt265 : ws->ws_vpt264, seq);
+    ws->ws_vcodec = vcodec;
+    ws->ws_video.an_valid = 0;     /* the new SR reporter gets the anchor again */
+  }
+}
+
 static int
 whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
                  rtcCodec codec, const char *profile, const char *trackid,
                  const char *cname)
 {
   rtcTrackInit ti;
-  rtcPacketizerInit pi;
   uint32_t ssrc = whep_random32() | 1;
-  int r, video = codec == RTC_CODEC_H264 || codec == RTC_CODEC_H265;
+  int video = codec == RTC_CODEC_H264 || codec == RTC_CODEC_H265;
+  int dual = video && ch->pt264 > 0 && ch->pt265 > 0;
 
   memset(&ti, 0, sizeof(ti));
   ti.direction   = RTC_DIRECTION_SENDONLY;
@@ -5737,37 +5994,49 @@ whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
   ti.trackId     = trackid;
   ti.profile     = profile;
   t->rtp_off = whep_random32();
-  if (video && (ch->playout_id > 0 || ch->pts_id > 0 || ch->twcc_id > 0)) {
+  if (video && (ch->playout_id > 0 || ch->pts_id > 0 || ch->twcc_id > 0 || dual)) {
     /*
-     * rtcAddTrackEx() cannot declare RTP header extensions: without the
-     * extmap lines in the answer the receiver ignores the header
+     * rtcAddTrackEx() cannot declare RTP header extensions or several codecs:
+     * without the extmap lines in the answer the receiver ignores the header
      * extensions. Describe the track by hand (the same media description
-     * libdatachannel generates for H264/H265, plus the extmap lines).
+     * libdatachannel generates for H264/H265, plus the extmap lines and the
+     * other codec). The codec the session starts with comes first.
      */
-    char sdp[1800], fmtp[300] = "", ext[400] = "", fb[80] = "";
-    int n = 0;
+    char sdp[3600], ext[400] = "", rtpmap[1400] = "";
+    char pts[32] = "";
+    int n = 0, m = 0, k, first = ch->vcodec == SCT_HEVC;
 
-    if (profile && profile[0])
-      snprintf(fmtp, sizeof(fmtp), "a=fmtp:%d %s\r\n", ch->pt, profile);
     if (ch->playout_id > 0)
       n += snprintf(ext + n, sizeof(ext) - n,
                     "a=extmap:%d http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n",
                     ch->playout_id);
     if (ch->pts_id > 0)
       n += snprintf(ext + n, sizeof(ext) - n, "a=extmap:%d %s\r\n", ch->pts_id, WHEP_PTS_URN);
-    if (ch->twcc_id > 0) {
+    if (ch->twcc_id > 0)
       n += snprintf(ext + n, sizeof(ext) - n, "a=extmap:%d " WHEP_BWE_TWCC_URI "\r\n", ch->twcc_id);
-      snprintf(fb, sizeof(fb), "a=rtcp-fb:%d transport-cc\r\n", ch->pt);
+    for (k = 0; k < 2; k++) {
+      int hevc = (k == 0) == first;
+      int pt = hevc ? ch->pt265 : ch->pt264;
+      const char *fm = hevc ? ch->fmtp265 : ch->fmtp264;
+
+      if (pt <= 0)
+        continue;
+      m += snprintf(rtpmap + m, sizeof(rtpmap) - m, "a=rtpmap:%d %s/90000\r\n"
+                    "a=rtcp-fb:%d nack\r\na=rtcp-fb:%d nack pli\r\na=rtcp-fb:%d ccm fir\r\n"
+                    "a=rtcp-fb:%d goog-remb\r\n",
+                    pt, hevc ? "H265" : "H264", pt, pt, pt, pt);
+      if (ch->twcc_id > 0)
+        m += snprintf(rtpmap + m, sizeof(rtpmap) - m, "a=rtcp-fb:%d transport-cc\r\n", pt);
+      if (fm && fm[0])
+        m += snprintf(rtpmap + m, sizeof(rtpmap) - m, "a=fmtp:%d %s\r\n", pt, fm);
+      n = strlen(pts);
+      snprintf(pts + n, sizeof(pts) - n, "%s%d", n ? " " : "", pt);
     }
     snprintf(sdp, sizeof(sdp),
-             "m=video 9 UDP/TLS/RTP/SAVPF %d\r\nc=IN IP4 0.0.0.0\r\na=mid:%s\r\n%s"
+             "m=video 9 UDP/TLS/RTP/SAVPF %s\r\nc=IN IP4 0.0.0.0\r\na=mid:%s\r\n%s"
              "a=sendonly\r\na=ssrc:%u cname:%s\r\na=ssrc:%u msid:tvheadend %s\r\n"
-             "a=msid:tvheadend %s\r\na=rtcp-mux\r\na=rtpmap:%d %s/90000\r\n"
-             "a=rtcp-fb:%d nack\r\na=rtcp-fb:%d nack pli\r\na=rtcp-fb:%d ccm fir\r\n"
-             "a=rtcp-fb:%d goog-remb\r\n%s%s",
-             ch->pt, ch->mid, ext, ssrc, cname, ssrc, trackid, trackid,
-             ch->pt, codec == RTC_CODEC_H265 ? "H265" : "H264",
-             ch->pt, ch->pt, ch->pt, ch->pt, fb, fmtp);
+             "a=msid:tvheadend %s\r\na=rtcp-mux\r\n%s",
+             pts, ch->mid, ext, ssrc, cname, ssrc, trackid, trackid, rtpmap);
     t->tr = rtcAddTrack(ws->ws_pc, sdp);
     if (t->tr >= 0) {
       t->playout_id = ch->playout_id;
@@ -5775,7 +6044,7 @@ whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
       t->twcc_id = ch->twcc_id;
     }
   }
-  if (t->tr < 0 || (t->playout_id == 0 && t->pts_id == 0 && t->twcc_id == 0))
+  if (t->tr < 0 || (t->playout_id == 0 && t->pts_id == 0 && t->twcc_id == 0 && !dual))
     t->tr = rtcAddTrackEx(ws->ws_pc, &ti);
   if (t->tr < 0) {
     tvherror(LS_WEBRTC, "whep: rtcAddTrackEx(%s) failed: %d", trackid, t->tr);
@@ -5783,50 +6052,36 @@ whep_setup_track(whep_session_t *ws, whep_track_t *t, const whep_choice_t *ch,
     return -1;
   }
 
-  memset(&pi, 0, sizeof(pi));
-  pi.ssrc           = ssrc;
-  pi.cname          = cname;
-  pi.payloadType    = ch->pt;
-  pi.clockRate      = t->clock;
-  pi.sequenceNumber = whep_random32() & 0xffff;
-  pi.timestamp      = 0;
-  if (t->playout_id > 0) {
-    /* playout delay 0..max: the receiver renders as soon as it can, but may hold the video
-     * back (up to max) to keep it in sync with the audio (RTCP SR based lip sync; a maximum
-     * of 0 would switch that off in Chrome) */
-    pi.playoutDelayId  = t->playout_id;
-    pi.playoutDelayMin = 0;
-    pi.playoutDelayMax = (uint16_t)MINMAX(ws->ws_playout_max / 10, 0, 4095);
-  }
   if (video) {
-    pi.nalSeparator = RTC_NAL_SEPARATOR_START_SEQUENCE;
-    r = codec == RTC_CODEC_H265 ? rtcSetH265Packetizer(t->tr, &pi) :
-                                  rtcSetH264Packetizer(t->tr, &pi);
+    ws->ws_vpt264 = ch->pt264;
+    ws->ws_vpt265 = ch->pt265;
+    strlcpy(ws->ws_vfmtp264, ch->fmtp264, sizeof(ws->ws_vfmtp264));
+    strlcpy(ws->ws_vfmtp265, ch->fmtp265, sizeof(ws->ws_vfmtp265));
+    ws->ws_vremb = ch->remb;
+    ws->ws_vssrc = ssrc;
+    strlcpy(ws->ws_vcname, cname, sizeof(ws->ws_vcname));
+    t->ssrc = ssrc;
+    return whep_video_handlers(ws, t, ch->vcodec, -1);
   } else {
+    rtcPacketizerInit pi;
+    int r;
+
+    memset(&pi, 0, sizeof(pi));
+    pi.ssrc           = ssrc;
+    pi.cname          = cname;
+    pi.payloadType    = ch->pt;
+    pi.clockRate      = t->clock;
+    pi.sequenceNumber = whep_random32() & 0xffff;
+    pi.timestamp      = 0;
     r = rtcSetOpusPacketizer(t->tr, &pi);
-  }
-  if (r == 0)
-    r = rtcChainRtcpSrReporter(t->tr);
-  if (r == 0)
-    r = rtcChainRtcpNackResponder(t->tr, RTC_DEFAULT_MAX_STORED_PACKET_COUNT);
-  if (r == 0 && video) {
-    rtcSetUserPointer(t->tr, ws);
-    r = rtcChainPliHandler(t->tr, whep_cb_pli);
-    if (r == 0) {
-      /* RTCP feedback of the receiver we do not chain a handler for: transport-wide feedback, REMB */
-      rtcSetMessageCallback(t->tr, whep_cb_rtcp);
-      if (t->twcc_id > 0 && rtcSetTrackTwcc(t->tr, t->twcc_id) == 0) {
-        ws->ws_twcc_tr = t->tr;
-        ws->ws_bwe_on = 1;
-      } else if (ch->remb) {
-        ws->ws_remb_ok = 1;
-        ws->ws_bwe_on = 1;
-      }
+    if (r == 0)
+      r = rtcChainRtcpSrReporter(t->tr);
+    if (r == 0)
+      r = rtcChainRtcpNackResponder(t->tr, RTC_DEFAULT_MAX_STORED_PACKET_COUNT);
+    if (r < 0) {
+      tvherror(LS_WEBRTC, "whep: setting up media handlers for %s failed: %d", trackid, r);
+      return -1;
     }
-  }
-  if (r < 0) {
-    tvherror(LS_WEBRTC, "whep: setting up media handlers for %s failed: %d", trackid, r);
-    return -1;
   }
   return 0;
 }
@@ -7011,6 +7266,8 @@ whep_ctl_message(whep_session_t *ws, const char *text)
         }
         else if (strcmp(cap, "noidr") == 0)
           ws->ws_idr_rewrite = 0;
+        else if (strcmp(cap, "status") == 0)
+          ws->ws_cap_status = 1;
         else if (strcmp(cap, "timeshift") == 0 && whep_ts_period())
           has_ts = 1;
         else
@@ -7039,6 +7296,7 @@ whep_ctl_message(whep_session_t *ws, const char *text)
     htsmsg_add_str(l, NULL, "audio");
     htsmsg_add_str(l, NULL, "audio-tracks");
     htsmsg_add_str(l, NULL, "renegotiation");
+    htsmsg_add_str(l, NULL, "status");
     if (whep_ts_period()) {
       htsmsg_t *tsm = htsmsg_create_map();
 
@@ -7050,6 +7308,13 @@ whep_ctl_message(whep_session_t *ws, const char *text)
     htsmsg_add_msg(r, "caps", l);
     htsmsg_add_msg(r, "accepted", acc);
     whep_ctl_reply_send(ws, r);
+    tvh_mutex_lock(&ws->ws_mutex);
+    if (ws->ws_cap_status && ws->ws_cur && ws->ws_video.es_index < 0 && !ws->ws_sub_failed) {
+      /* the subscription of the POST is still starting (the client waits for its first media) */
+      ws->ws_status_key[0] = '\0';
+      whep_dc_event_status(ws, "tuning", 0, -1, 1);
+    }
+    tvh_mutex_unlock(&ws->ws_mutex);
   } else if (strcmp(type, "tune") == 0) {
     whep_ctl_tune(ws, m, id, has_id);
   } else if (strcmp(type, "prepare") == 0) {
@@ -7657,7 +7922,7 @@ whep_post(http_connection_t *hc, const char *chid_in, whep_rec_t **recp)
           "offered video=%s%s%s audio=%s data=%s",
           ws->ws_id, ws->ws_username, rec ? "recording" : "channel",
           chid_in || rec ? chname : "(none, tune over DataChannel)",
-          hc->hc_peer_ipstr, video.found ? (video.vcodec == SCT_HEVC ? "H265" : "H264") : "no",
+          hc->hc_peer_ipstr, video.found ? (video.pt264 > 0 && video.pt265 > 0 ? "H264+H265" : (video.vcodec == SCT_HEVC ? "H265" : "H264")) : "no",
           mpv.found ? "+MPV" : "", mp2t.found ? "+MP2T" : "", audio.found ? alist : "no",
           strstr(hc->hc_post_data, "m=application") ? "yes" : "no");
 
