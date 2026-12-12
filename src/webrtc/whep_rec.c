@@ -494,7 +494,8 @@ rec_probe_pmt(const char *path, elementary_set_t *set)
 
 static int64_t rec_probe_pts(whep_rec_t *r, const uint8_t *buf, size_t n, int64_t base, int64_t *off);
 
-/* the same streams, in any PMT order: by PID the type, language and subtitle pages */
+/* the same streams, in any PMT order: by PID (and parent PID: teletext pages) the type, language
+   and subtitle pages */
 static int
 rec_same_streams(const elementary_set_t *a, const elementary_set_t *b)
 {
@@ -508,7 +509,7 @@ rec_same_streams(const elementary_set_t *a, const elementary_set_t *b)
   TAILQ_FOREACH(x, &a->set_all, es_link) {
     na++;
     TAILQ_FOREACH(y, &b->set_all, es_link)
-      if (y->es_pid == x->es_pid)
+      if (y->es_pid == x->es_pid && y->es_parent_pid == x->es_parent_pid)
         break;
     if (y == NULL || x->es_type != y->es_type || strcmp(x->es_lang, y->es_lang) ||
         x->es_composition_id != y->es_composition_id || x->es_ancillary_id != y->es_ancillary_id)
@@ -603,12 +604,48 @@ rec_put_ts(uint8_t *p, int64_t ts)
   p[4] = ((ts << 1) & 0xfe) | 1;
 }
 
-/* shifts the PCR and the PES timestamps of a TS packet by adj */
-static void
-rec_adjust_pkt(const whep_rec_t *r, uint8_t *tsb, int64_t adj)
+/* a PES header whose timestamps continue in the next packet of its PID (pid 0: none) */
+typedef struct rec_split {
+  int     pid;
+  int     n;      /* header bytes in the first packet */
+  size_t  pkt;    /* the first packet in the buffer */
+  size_t  at;     /* its header bytes in the buffer */
+  int64_t adj;
+} rec_split_t;
+
+/* shifts PTS and DTS of the PES header p (len bytes of it there) together by adj;
+   -1: they are not all in len (more bytes needed) */
+static int
+rec_adjust_pes(uint8_t *p, int len, int64_t adj)
 {
+  int need;
+
+  if (len < 9)
+    return -1;
+  /* a PES header with the optional part (not padding, private 2, ECM, EMM, DSM-CC, H.222.1 E) */
+  if (p[0] || p[1] || p[2] != 1 || (p[6] & 0xc0) != 0x80 || p[3] == 0xbc || p[3] == 0xbe ||
+      p[3] == 0xbf || p[3] == 0xf0 || p[3] == 0xf1 || p[3] == 0xf2 || p[3] == 0xf8 || p[3] == 0xff)
+    return 0;
+  need = (p[7] & 0xc0) == 0xc0 ? 19 : (p[7] & 0xc0) == 0x80 ? 14 : 0;
+  if (need == 0 || p[8] < need - 9)
+    return 0;
+  if (len < need)
+    return -1;
+  rec_put_ts(p + 9, (getpts(p + 9) + adj) & PTS_MASK);
+  if (need == 19)
+    rec_put_ts(p + 14, (getpts(p + 14) + adj) & PTS_MASK);
+  return 0;
+}
+
+/*
+ * Shifts the PCR and the PES timestamps of the TS packet at byte k of buf by adj. A PES header
+ * cut by the end of the packet is completed by the next packet of its PID (sp).
+ */
+static void
+rec_adjust_pkt(const whep_rec_t *r, uint8_t *buf, size_t k, int64_t adj, rec_split_t *sp)
+{
+  uint8_t *tsb = buf + k;
   int afc = (tsb[3] >> 4) & 3, off = 4, pid = ((tsb[1] & 0x1f) << 8) | tsb[2];
-  uint8_t *p;
 
   if (tsb[0] != 0x47)
     return;
@@ -617,7 +654,7 @@ rec_adjust_pkt(const whep_rec_t *r, uint8_t *tsb, int64_t adj)
 
     if (al > 183)
       return;
-    if (al >= 7 && (tsb[5] & 0x10) && pid == r->r_pcr_pid) {
+    if (adj && al >= 7 && (tsb[5] & 0x10) && pid == r->r_pcr_pid) {
       int64_t pcr = ((int64_t)tsb[6] << 25) | ((int64_t)tsb[7] << 17) | ((int64_t)tsb[8] << 9) |
                     ((int64_t)tsb[9] << 1) | (tsb[10] >> 7);
 
@@ -630,35 +667,55 @@ rec_adjust_pkt(const whep_rec_t *r, uint8_t *tsb, int64_t adj)
     }
     off += 1 + al;
   }
-  if (!(afc & 1) || !(tsb[1] & 0x40) || off + 14 > 188 || !(r->r_es_pids[pid >> 3] & (1 << (pid & 7))))
+  if (!(afc & 1) || off >= 188)
     return;
-  p = tsb + off;
-  /* a PES header with the optional part (not padding, private 2, ECM, EMM, DSM-CC, H.222.1 E) */
-  if (p[0] || p[1] || p[2] != 1 || (p[6] & 0xc0) != 0x80 || p[3] == 0xbc || p[3] == 0xbe ||
-      p[3] == 0xbf || p[3] == 0xf0 || p[3] == 0xf1 || p[3] == 0xf2 || p[3] == 0xf8 || p[3] == 0xff)
+  if (sp->pid && sp->pid == pid) {
+    /* the rest of the header: both parts shifted together */
+    if (!(tsb[1] & 0x40)) {
+      uint8_t hdr[19];
+      int m = MIN((int)sizeof(hdr) - sp->n, 188 - off);
+
+      memcpy(hdr, buf + sp->at, sp->n);
+      memcpy(hdr + sp->n, tsb + off, m);
+      if (rec_adjust_pes(hdr, sp->n + m, sp->adj) == 0) {
+        memcpy(buf + sp->at, hdr, sp->n);
+        memcpy(tsb + off, hdr + sp->n, m);
+      }
+    }
+    sp->pid = 0;
+  }
+  if (!adj || !(tsb[1] & 0x40) || !(r->r_es_pids[pid >> 3] & (1 << (pid & 7))))
     return;
-  if ((p[7] & 0x80) && p[8] >= 5)
-    rec_put_ts(p + 9, (getpts(p + 9) + adj) & PTS_MASK);
-  if ((p[7] & 0xc0) == 0xc0 && p[8] >= 10 && off + 19 <= 188)
-    rec_put_ts(p + 14, (getpts(p + 14) + adj) & PTS_MASK);
+  if (rec_adjust_pes(tsb + off, 188 - off, adj) < 0) {
+    sp->pid = pid;
+    sp->n = 188 - off;
+    sp->pkt = k;
+    sp->at = k + off;
+    sp->adj = adj;
+  }
 }
 
-/* the timestamp shifts of the files on len bytes read at the byte off of the joined stream */
-static void
+/*
+ * The timestamp shifts of the files on len bytes read at the byte off of the joined stream.
+ * Returns the bytes to use: a PES header cut by the end of buf is left (from its packet on)
+ * for the next read, unless it is in the first packet.
+ */
+static size_t
 rec_adjust(const whep_rec_t *r, uint8_t *buf, size_t len, int64_t off)
 {
+  rec_split_t sp = { 0 };
   size_t i = 0;
 
   if (!r->r_adj)
-    return;
+    return len;
   while (i + 188 <= len) {
     int f = rec_file_at(r, off + (int64_t)i);
     int64_t end = f + 1 < r->r_nfiles ? r->r_files[f + 1].base : INT64_MAX, adj = r->r_files[f].adj;
 
     for (; i + 188 <= len && off + (int64_t)i < end; i += 188)
-      if (adj)
-        rec_adjust_pkt(r, buf + i, adj);
+      rec_adjust_pkt(r, buf, i, adj, &sp);
   }
+  return sp.pid && sp.pkt > 0 ? sp.pkt : len;
 }
 
 whep_rec_t *
@@ -1837,6 +1894,7 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
 {
   rec_idx_t e = *ep;
   int64_t end;
+  int late = 0, k = -1;
 
   tvh_mutex_lock(&r->r_mutex);
   end = rec_end(r);
@@ -1899,8 +1957,14 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
       }
       tvh_usleep(2000);
     }
+    /* rebuilt after the deadline: the new chain starts where playback is, the seek is not done */
+    late = send_skip && rec_seek_late(r);
   }
   tvh_mutex_lock(&r->r_mutex);
+  if (late && (k = rec_idx_floor(r, r->r_pos_ms)) >= 0) {
+    e = r->r_idx[k];
+    i = k;
+  }
   rec_segment_reset(r);
   r->r_seg_t_ms = e.t_ms;
   r->r_seg_pts = e.pts;
@@ -1911,7 +1975,13 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, const int *fd, int64_t *fp
           r->r_uuid, i, e.off, e.t_ms, e.pts, r->r_nidx, end);
   *fpos = e.off;
   rec_send_start(r, trick);
-  if (send_skip) {
+  if (late) {
+    streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
+
+    tvhwarn(LS_WEBRTC, "whep: recording %s: the seek took too long, it is not done", r->r_uuid);
+    sk->type = SMT_SKIP_ERROR;
+    rec_deliver_msg(r, streaming_msg_create_data(SMT_SKIP, sk));
+  } else if (send_skip) {
     streaming_skip_t *sk = tvh_calloc(1, sizeof(*sk));
 
     sk->type = SMT_SKIP_ABS_TIME;
@@ -1947,6 +2017,7 @@ rec_trick_frame(whep_rec_t *r, const int *fd, const rec_idx_t *e)
 {
   uint8_t buf[188 * 256], *out = NULL;
   size_t on = 0, osz = 0;
+  rec_split_t sp = { 0 };
   int npusi = 0, i, done = 0;
   int64_t pos = e->off;
 
@@ -1980,7 +2051,8 @@ rec_trick_frame(whep_rec_t *r, const int *fd, const rec_idx_t *e)
           out = nout;
         }
         memcpy(out + on, tsb, 188);
-        rec_adjust(r, out + on, 188, pos + i);
+        if (r->r_adj)
+          rec_adjust_pkt(r, out, on, r->r_files[rec_file_at(r, pos + i)].adj, &sp);
         on += 188;
       }
     }
@@ -2011,7 +2083,7 @@ rec_read_chunk(whep_rec_t *r, const int *fd, int64_t *fpos, uint8_t *buf)
   whole = (n / 188) * 188;
   if (whole == 0)
     return 0;
-  rec_adjust(r, buf, whole, *fpos);
+  whole = rec_adjust(r, buf, whole, *fpos);
   *fpos += whole;
   rec_feed(r, buf, whole);
   return 1;

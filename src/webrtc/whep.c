@@ -656,18 +656,57 @@ static int whep_hevc_sw_ok;   /* the libx265 video codec profile exists */
  * the source audio. Both are saved like profiles created in the web UI.
  */
 
+/* a profile created before Opus was in the source codecs of the AAC profiles: it is added */
+static void
+whep_stream_profile_add_opus(profile_t *pro, const char *acodec)
+{
+  htsmsg_t *m, *sel, *l, *c;
+  htsmsg_field_t *f;
+  const char *s;
+  int has = 0;
+
+  if (strcmp(idnode_get_str(&pro->pro_id, "pro_acodec") ?: "", acodec))
+    return;
+  m = htsmsg_create_map();
+  sel = htsmsg_create_map();
+  htsmsg_add_bool(sel, "src_acodec", 1);
+  idnode_read0(&pro->pro_id, m, sel, 0, NULL);
+  /* an empty list converts every source */
+  if ((l = htsmsg_get_list(m, "src_acodec")) != NULL && !TAILQ_EMPTY(&l->hm_fields)) {
+    HTSMSG_FOREACH(f, l)
+      if ((s = htsmsg_field_get_str(f)) != NULL && (!strcmp(s, "OPUS") || !strcmp(s, "-")))
+        has = 1;
+    if (!has) {
+      l = htsmsg_copy(l);
+      htsmsg_add_str(l, NULL, "OPUS");
+      c = htsmsg_create_map();
+      htsmsg_add_msg(c, "src_acodec", l);
+      idnode_update(&pro->pro_id, c);
+      htsmsg_destroy(c);
+      tvhinfo(LS_WEBRTC, "whep: stream profile '%s': Opus sources are converted to AAC as well",
+              profile_get_name(pro));
+    }
+  }
+  htsmsg_destroy(sel);
+  htsmsg_destroy(m);
+}
+
 static void
 whep_create_stream_profile(const char *name, const char *comment,
                            const char *vcodec, const char *acodec, int src_list)
 {
+  /* Opus is copied to an Opus target, converted to an AAC one (the offer has no Opus) */
   static const char *srcs[] = { "MPEG2AUDIO", "AC3", "EAC3", "AAC-LATM", "AAC",
-                                 "VORBIS", "FLAC", "AC-4", NULL };
+                                 "VORBIS", "FLAC", "AC-4", "OPUS", NULL };
   profile_t *pro = profile_find_by_name(name, NULL);
   htsmsg_t *c, *l;
-  int i;
+  int i, aac = !strcmp(acodec, WHEP_AAC_PROFILE_NAME);
 
-  if (pro && !strcmp(profile_get_name(pro), name))
+  if (pro && !strcmp(profile_get_name(pro), name)) {
+    if (aac && src_list)
+      whep_stream_profile_add_opus(pro, acodec);
     return;
+  }
   c = htsmsg_create_map();
   htsmsg_add_str(c, "class", "profile-transcode");
   htsmsg_add_str(c, "name", name);
@@ -677,10 +716,11 @@ whep_create_stream_profile(const char *name, const char *comment,
   htsmsg_add_str(c, "pro_vcodec", vcodec);
   htsmsg_add_str(c, "pro_acodec", acodec);
   if (src_list) {
-    /* only these source codecs are re-encoded, anything else (Opus) is copied */
+    /* only these source codecs are re-encoded, anything else is copied */
     l = htsmsg_create_list();
     for (i = 0; srcs[i]; i++)
-      htsmsg_add_str(l, NULL, srcs[i]);
+      if (aac || strcmp(srcs[i], "OPUS"))
+        htsmsg_add_str(l, NULL, srcs[i]);
     htsmsg_add_msg(c, "src_acodec", l);
   }
   /* video passthrough: the DVB subtitles go along for the MP2T track (not with video transcoding) */
@@ -1296,6 +1336,7 @@ typedef struct whep_session {
   int                  ws_pick_explicit;  /* whep_pick_profile: the profile is the client's choice */
   int                  ws_pick_vneed;     /* whep_pick_profile: the client cannot take the source video as it is */
   int                  ws_pick_src_video; /* whep_pick_profile: the source video type */
+  int                  ws_pick_novideo;   /* whep_pick_profile: the source is known to have no video (recording) */
   int                  ws_pick_atc_ok;    /* whep_pick_profile: the profile has an audio encoder */
   whep_track_t         ws_mp2t;           /* MP2T track (subtitles, teletext), tr -1 if not offered */
   int                  ws_have_mp2t;
@@ -4992,6 +5033,7 @@ whep_pick_profile(whep_session_t *ws, const char *chuuid, int src_audio, int src
   ws->ws_pick_atc_ok = 1;
   ws->ws_pick_vneed = 0;
   ws->ws_pick_src_video = src_video;
+  ws->ws_pick_novideo = 0;
   if (explicit_pro) {
     /*
      * the stream profile decides about the video: transcoded when it has a video codec other than copy;
@@ -5550,8 +5592,9 @@ whep_profile_audio_reaches(whep_session_t *ws, profile_t *pro, uint32_t src_audi
  * The profile a channel subscription uses for pname (vtc: whep_pick_profile() wants the video
  * converted), NULL if it is not allowed; global_lock is held. An automatic choice which the
  * access rights replace by one that passes through a video the client cannot decode is refused
- * (a conversion for the bandwidth only may pass the video through), as is one that converts the
- * video to a codec other than that of the session, one without audio for a source with audio,
+ * (a conversion for the bandwidth only may pass the video through; a recording without video is
+ * not checked), as is one that converts the video to a codec the session did not negotiate,
+ * one without audio for a source with audio,
  * or one through which none of the source audio codecs (src_audios: SCT_MASK() bits of the
  * scanned services or of the recording, 0: not known) reaches a codec of the offer. Which of
  * them such a fallback delivers depends on the service the scheduler runs, the track limit of
@@ -5564,7 +5607,7 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
                      uint32_t src_audios)
 {
   profile_t *want = whep_profile_lookup(pname), *pro;
-  int conv;
+  int conv, out;
 
   /* an unknown profile name is an error (profile_find_by_list() would fall back to "htsp") */
   if (want == NULL)
@@ -5573,11 +5616,13 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
   if (pro == NULL || pro == want || ws->ws_pick_explicit)
     return pro;
-  if (vtc || ws->ws_have_video_pt || ws->ws_pick_mpv) {
+  if (!ws->ws_pick_novideo && (vtc || ws->ws_have_video_pt || ws->ws_pick_mpv)) {
     /* also when the profile asked for passes the video through: the fallback may convert it */
     conv = whep_profile_converts(pro, "pro_vcodec", "src_vcodec", ws->ws_pick_src_video);
-    if (conv ? whep_profile_out(pro, "pro_vcodec") !=
-               (ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec) :
+    out = conv ? whep_profile_out(pro, "pro_vcodec") : SCT_NONE;
+    /* converted: into a video codec the session negotiated (the start switches the packetizer) */
+    if (conv ? (ws->ws_pick_mpv ? out != SCT_MPEG2VIDEO :
+                !((out == SCT_H264 && ws->ws_vpt264 > 0) || (out == SCT_HEVC && ws->ws_vpt265 > 0))) :
                vtc && ws->ws_pick_vneed) {
       whep_profile_refused(ws, profile_get_name(pro), pname, "video");
       return NULL;
@@ -5971,6 +6016,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
           src_video == SCT_NONE ? "unknown" : streaming_component_type2txt(src_video),
           mode, vmode, pname);
   /* by the full name (an unknown one is an error, like for a channel), before the playing one is replaced */
+  ws->ws_pick_novideo = src_video == SCT_NONE;
   pro = whep_profile_allowed(ws, pname, vtc, src_audio, whep_ss_audio_types(ss));
   if (pro == NULL)
     return -1;
