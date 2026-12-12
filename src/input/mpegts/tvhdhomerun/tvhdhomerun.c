@@ -397,7 +397,7 @@ static void tvhdhomerun_device_create(struct hdhomerun_discover_device_t *dInfo)
 static uint32_t
 tvhdhomerun_ip( void )
 {
-  if (*config.hdhomerun_ip == 0) return 0;
+  if (config.hdhomerun_ip == NULL || *config.hdhomerun_ip == 0) return 0;
 
   uint32_t ip = 0;
   if (inet_pton(AF_INET, config.hdhomerun_ip, &ip))

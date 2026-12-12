@@ -1898,6 +1898,29 @@ config_boot
   config.descrambler_buffer = 9000;
   config.epg_compress = 1;
   config.epg_cut_window = 5*60;
+  config_ice_migrated = 1;      /* saved at the end of config_boot() */
+}
+
+/*
+ * Plain string options (PT_STR stored directly in config_t) must never be
+ * NULL after the load: many users dereference them (comet date_mask,
+ * HDHomeRun IP, ...).  Idnode load keeps the current value when the stored
+ * one compares equal, so make sure the current one is a string.
+ */
+static void
+config_str_defaults ( void )
+{
+  const property_t *p;
+
+  for (p = config_class.ic_properties; p && p->id; p++) {
+    char **s;
+
+    if (p->type != PT_STR || p->islist || p->get || p->set || p->off == 0)
+      continue;
+    s = (char **)((char *)&config + p->off);
+    if (*s == NULL)
+      *s = tvh_strdup("");
+  }
   config.epg_update_window = 24*3600;
   config_scanfile_ok = 0;
   config.theme_ui = tvh_strdup("auto");
@@ -2018,6 +2041,7 @@ config_init ( int backup )
   }
 
   /* Store version number */
+  config_str_defaults();
   if (config_newcfg) {
     config.version = ARRAY_SIZE(config_migrate_table);
     tvh_str_set(&config.full_version, tvheadend_version);

@@ -208,7 +208,7 @@ comet_access_info_build(struct access *aa, const char *peer_ipstr)
   htsmsg_add_u32(m, "quicktips", config.ui_quicktips);
   htsmsg_add_u32(m, "chname_num", config.chname_num);
   htsmsg_add_u32(m, "chname_src", config.chname_src);
-  htsmsg_add_str(m, "date_mask", config.date_mask);
+  htsmsg_add_str(m, "date_mask", config.date_mask ?: "");
   htsmsg_add_u32(m, "label_formatting", config.label_formatting);
   htsmsg_add_u32(m, "default_tab", default_tab);
   htsmsg_add_u32(m, "dvr_show_seconds", config.dvr_show_seconds);

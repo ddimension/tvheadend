@@ -93,7 +93,7 @@ tvhdhomerun_frontend_input_thread ( void *aux )
 
   /* local IP */
   /* TODO: this is nasty */
-  if (*config.local_ip == 0)
+  if (config.local_ip == NULL || *config.local_ip == 0)
     local_ip = hdhomerun_device_get_local_machine_addr(hfe->hf_hdhomerun_tuner);
   else if (inet_pton(AF_INET, config.local_ip, &local_ip))
     local_ip = ntohl(local_ip);
