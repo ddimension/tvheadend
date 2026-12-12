@@ -108,6 +108,7 @@ typedef struct cccam {
   uint8_t cccam_busy;
   int64_t cccam_busy_since;
   uint8_t cccam_busy_ecm;       /* the outstanding request is an ECM (not an EMM) */
+  uint32_t cccam_busy_card;     /* card id of the outstanding ECM */
   uint8_t cccam_drain;          /* discard the reply of a request whose service is gone */
   int64_t cccam_drain_since;
 
@@ -149,11 +150,17 @@ static inline int cccam_set_busy(cccam_t *cccam, int ecm)
   if (cccam->cccam_extended)
     return 0;
   if (cccam->cccam_busy) {
-    /* the reply of a stopped service's ECM is drained, but not forever */
-    if (!cccam->cccam_drain ||
-        mclk() - cccam->cccam_drain_since < CCCAM_DRAIN_TIMEOUT)
-      return 1;
-    cccam->cccam_drain = 0;
+    /* the reply of a stopped service's ECM never came: a late one could
+     * still match a new request, so start a new session instead */
+    if (cccam->cccam_drain && !cccam->cc_reconfigure &&
+        mclk() - cccam->cccam_drain_since >= CCCAM_DRAIN_TIMEOUT) {
+      tvhwarn(cccam->cc_subsys, "%s: no reply to a stopped service's ECM, reconnecting",
+              cccam->cc_name);
+      cccam->cc_reconfigure = 1;
+      if (cccam->cc_fd >= 0)
+        shutdown(cccam->cc_fd, SHUT_RDWR);
+    }
+    return 1;
   }
   cccam->cccam_busy = 1;
   cccam->cccam_busy_since = mclk();
@@ -431,6 +438,19 @@ cccam_handle_keys(cccam_t *cccam, cc_service_t *ct, cc_ecm_section_t *es,
 }
 
 /**
+ * A non-extended ECM reply which resolves no section: the receive cipher
+ * still has to advance over the control words (see cccam_handle_keys).
+ */
+static void
+cccam_skip_reply(cccam_t *cccam, uint8_t *buf, int len)
+{
+  if (buf[1] == MSG_ECM_REQUEST && len >= 20) {
+    cccam_decrypt_cw(cccam->cccam_nodeid, cccam->cccam_busy_card, buf + 4);
+    cccam_decrypt(&cccam->recvblock, buf + 4, len - 4);
+  }
+}
+
+/**
  *
  */
 static void
@@ -528,15 +548,18 @@ req:
           cccam->cccam_drain = 0;
           tvhtrace(cccam->cc_subsys, "%s: discarding the reply of a stopped service",
                    cccam->cc_name);
+          cccam_skip_reply(cccam, buf, len);
           cccam_unset_busy(cccam);
           return 0;
         }
         es = cc_find_pending_section_any((cclient_t *)cccam, &ct);
         if (es)
           seq = es->es_seq;
-        else
+        else {
           tvhtrace(cccam->cc_subsys,
                    "%s: no pending ECM section for reply", cccam->cc_name);
+          cccam_skip_reply(cccam, buf, len);
+        }
       }
       if (es)
         cccam_handle_keys(cccam, ct, es, buf, len, seq);
@@ -792,6 +815,7 @@ cccam_init_session(void *cc)
   cccam->cccam_oscam = 0;
   cccam->cccam_extended = 0;
   cccam->cccam_busy = 0;
+  cccam->cccam_busy_ecm = 0;
   cccam->cccam_drain = 0;
   cccam->cccam_sendsleep = 0;
   cccam->cccam_cansid = 0;
@@ -852,6 +876,7 @@ cccam_send_ecm(void *cc, cc_service_t *ct, cc_ecm_section_t *es,
   provid = es->es_provid;
   card_id = pcard->cs_id;
   es->es_card_id = card_id;
+  cccam->cccam_busy_card = card_id;
   sid = service_id16(t);
   es->es_seq = seq & 0xff;
 
