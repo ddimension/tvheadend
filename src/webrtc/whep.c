@@ -959,7 +959,8 @@ whep_apkt(int tr, int mark, const uint8_t *hdr, size_t hlen, const uint8_t *pl, 
 
   if (hlen + plen > sizeof(buf))
     return -1;
-  memcpy(buf, hdr, hlen);
+  if (hlen)
+    memcpy(buf, hdr, hlen);
   memcpy(buf + hlen, pl, plen);
   rtcSetTrackRtpMarker(tr, mark);
   return rtcSendMessage(tr, (const char *)buf, (int)(hlen + plen));
@@ -3115,7 +3116,7 @@ static int
 whep_audio_assign(whep_session_t *ws, const streaming_start_t *ss, int log)
 {
   const streaming_start_component_t *ssc, *sel[WHEP_MAX_ATR] = { NULL };
-  int kinds[WHEP_MAX_ATR], oidx[WHEP_MAX_ATR], okind[WHEP_MAX_ATR];
+  int kinds[WHEP_MAX_ATR], oidx[WHEP_MAX_ATR] = { 0 }, okind[WHEP_MAX_ATR] = { 0 };
   whep_track_t *t;
   unsigned used = 0;
   int i, j, pass, n = 0, kind;
@@ -3359,6 +3360,17 @@ whep_ts_json(const whep_session_t *ws, char *buf, size_t size)
  */
 #define WHEP_DI_INTERVAL WHEP_SIGNAL_INTERVAL
 
+/* the same descrambler information, apart from ecmtime (member by member: the struct has padding) */
+static int
+whep_di_same_but_ecm(const descramble_info_t *a, const descramble_info_t *b)
+{
+  return a->pid == b->pid && a->caid == b->caid && a->provid == b->provid && a->hops == b->hops &&
+         !strncmp(a->cardsystem, b->cardsystem, sizeof(a->cardsystem)) &&
+         !strncmp(a->reader, b->reader, sizeof(a->reader)) &&
+         !strncmp(a->from, b->from, sizeof(a->from)) &&
+         !strncmp(a->protocol, b->protocol, sizeof(a->protocol));
+}
+
 static void
 whep_descramble_event(whep_session_t *ws, const descramble_info_t *di)
 {
@@ -3366,16 +3378,11 @@ whep_descramble_event(whep_session_t *ws, const descramble_info_t *di)
 
   if (ws->ws_dc < 0)
     return;
-  if (ws->ws_di_have) {
-    descramble_info_t a = *di, b = ws->ws_di_sent;
-    int same_but_ecm;
-
-    if (!memcmp(&a, &b, sizeof(a)))
+  if (ws->ws_di_have && whep_di_same_but_ecm(di, &ws->ws_di_sent)) {
+    if (di->ecmtime == ws->ws_di_sent.ecmtime)
       return;                                /* nothing changed */
-    a.ecmtime = b.ecmtime = 0;
-    same_but_ecm = !memcmp(&a, &b, sizeof(a));
     /* ecmtime-only changes: at most every WHEP_DI_INTERVAL (like the signal event) */
-    if (same_but_ecm && getmonoclock() - ws->ws_di_last < WHEP_DI_INTERVAL)
+    if (getmonoclock() - ws->ws_di_last < WHEP_DI_INTERVAL)
       return;
   }
   ws->ws_di_sent = *di;

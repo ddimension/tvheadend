@@ -691,6 +691,11 @@ profile_input(void *opaque, streaming_message_t *sm)
         }
       if (prsh->prsh_master)
         goto direct;
+      /* the last chain: what the transcoder flushes on SMT_STOP still goes to it */
+      prsh->prsh_master = prch;
+      streaming_target_deliver(prch->prch_share, sm);
+      prsh->prsh_master = NULL;
+      return;
     }
     streaming_target_deliver(prch->prch_share, sm);
     return;

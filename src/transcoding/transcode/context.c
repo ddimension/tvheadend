@@ -270,7 +270,7 @@ _context_bitrate_override(TVHContext *self, AVDictionary **opts)
     int kbps, qp, h, w, ch, cw;
     int64_t b;
 
-    if (tc == NULL)
+    if (tc == NULL || self->oavctx == NULL)
         return;
     if (self->oavctx->codec_type == AVMEDIA_TYPE_AUDIO) {
         kbps = __atomic_load_n(&tc->audio_kbps, __ATOMIC_RELAXED);

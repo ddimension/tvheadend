@@ -451,7 +451,7 @@ iptv_whip_start_handler
   ( iptv_input_t *mi, iptv_mux_t *im, const char *raw, const url_t *url )
 {
   iptv_whip_priv_t *w;
-  const char *n = raw;
+  const char *n = raw, *dump;
   size_t l;
   int r;
 
@@ -465,7 +465,8 @@ iptv_whip_start_handler
   w = tvh_calloc(1, sizeof(*w));
   memcpy(w->name, n, l);
   w->mux = im;
-  w->dump = getenv("TVH_WHIP_DUMP") ? open(getenv("TVH_WHIP_DUMP"), O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
+  dump = getenv("TVH_WHIP_DUMP");
+  w->dump = dump ? open(dump, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
   tvh_mutex_init(&w->lock, NULL);
   sbuf_init(&w->sbuf);
   tvh_pipe(O_NONBLOCK, &w->pipe);

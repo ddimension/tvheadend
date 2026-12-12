@@ -162,7 +162,7 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
     /* the owner of the transcoder knows better (language, codec quality): its choice goes first */
     if (self->audio_select && (i = self->audio_select(self->audio_select_opaque, ss_src)) >= 0) {
         for (j = 0; j < ss_src->ss_num_components; j++)
-            if (ss_src->ss_components[j].es_index == i &&
+            if (j != video_index && ss_src->ss_components[j].es_index == i &&
                 ssc_get_media_type(&ss_src->ss_components[j]) == AVMEDIA_TYPE_AUDIO) {
                 audio_sel = j;
                 break;

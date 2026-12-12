@@ -62,6 +62,7 @@
 #define REC_STATUS_INTERVAL 500000
 #define REC_TRICK_STEP      250000              /* us between the pictures of the trick play */
 #define REC_EOF_POLL        200000
+#define REC_DRAIN_MAX       2000000             /* us to wait for the chain to flush at the end of the file */
 #define REC_PROBE_BYTES     (2 * 1024 * 1024)
 #define REC_COARSE_STEP     (16LL * 1024 * 1024) /* byte distance of the coarse time probes */
 #define REC_COARSE_WIN      (192 * 1024)
@@ -113,6 +114,7 @@ struct whep_rec {
   tvh_cond_t            r_cond;
   int                   r_run;
   int                   r_started;
+  int                   r_drained;    /* the SMT_STOP sent at the end of the file came out of the chain */
   pthread_t             r_scan_tid, r_rd_tid;
   int                   r_scan_run, r_rd_run, r_scan_started;
 
@@ -1142,6 +1144,14 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
   }
   case SMT_PACKET:
     break;
+  case SMT_STOP:
+    /* the chain is flushed (end of the file): everything it had is in the queue */
+    tvh_mutex_lock(&r->r_mutex);
+    r->r_drained = 1;
+    tvh_cond_signal(&r->r_cond, 1);
+    tvh_mutex_unlock(&r->r_mutex);
+    streaming_msg_free(sm);
+    return;
   default:
     streaming_msg_free(sm);
     return;
@@ -1318,13 +1328,17 @@ rec_release(whep_rec_t *r, int64_t now)
     r->r_w0 = now + 10000;
   }
   while ((ri = TAILQ_FIRST(&r->r_q)) != NULL) {
-    if (!r->r_trick && !ri->ri_video && ri->ri_dts < r->r_kd0 && r->r_idx_video) {
-      /* audio from before the first picture (DVB mux: the audio is ahead of the video by the video lead) */
+    /* audio from before the first picture (DVB mux: the audio is ahead of the video by the video lead) */
+    while (ri && !r->r_trick && !ri->ri_video && ri->ri_dts < r->r_kd0 && r->r_idx_video) {
+      rec_item_t *next = TAILQ_NEXT(ri, ri_link);
+
       TAILQ_REMOVE(&r->r_q, ri, ri_link);
       streaming_msg_free(ri->ri_sm);
       free(ri);
-      continue;
+      ri = next;
     }
+    if (ri == NULL)
+      break;
     due = r->r_trick ? 0 : r->r_w0 + (ri->ri_dts - r->r_d0) * 1000000LL / 90000 * 100 / MAX(r->r_speed, 1);
     if (due > now)
       return due;
@@ -1543,6 +1557,7 @@ rec_reader_thread(void *aux)
   int64_t fpos = 0, last_status = 0, last_busy = 0, next_trick = 0, now, due;
   int64_t tpos = 0, trick_last = -1;
   int at_eof = 0, eof_sent = 0, busy = 1, i;
+  int64_t drain_until = 0;
   int64_t cur_t = -1;
   int64_t start_ms = r->r_start_ms;
 
@@ -1796,15 +1811,26 @@ trick_wait:
           tvh_mutex_unlock(&r->r_mutex);
           more = rec_read_chunk(r, fd, &fpos, buf);
           tvh_mutex_lock(&r->r_mutex);
-          if (!more)
+          if (!more) {
             at_eof = 1;
+            drain_until = 0;
+            if (!r->r_sync_chain) {
+              /* the transcoder keeps the last frames until SMT_STOP: flush the chain, eof when it is through */
+              r->r_drained = 0;
+              drain_until = getmonoclock() + REC_DRAIN_MAX;
+              tvh_mutex_unlock(&r->r_mutex);
+              streaming_target_deliver(r->r_parser, streaming_msg_create_code(SMT_STOP, SM_CODE_OK));
+              tvh_mutex_lock(&r->r_mutex);
+            }
+          }
         } else {
           tvh_cond_timedwait(&r->r_cond, &r->r_mutex, getmonoclock() + REC_EOF_POLL);
         }
         continue;
       }
     }
-    if (at_eof && !eof_sent && TAILQ_EMPTY(&r->r_q) && r->r_scan_done) {
+    if (at_eof && !eof_sent && TAILQ_EMPTY(&r->r_q) && r->r_scan_done &&
+        (drain_until == 0 || r->r_drained || now >= drain_until)) {
       int64_t pos = r->r_pos_ms;
 
       eof_sent = 1;

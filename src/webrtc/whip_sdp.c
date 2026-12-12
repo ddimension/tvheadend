@@ -80,7 +80,7 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
 {
   whip_line_t *ln;
   int nl = 0, i, j, sec = -1, nsec = 0;
-  struct { int first, last, kind, pt; } secs[16];
+  struct { int first, last, kind, pt; } secs[16] = { { 0 } };
   const char *p = offer, *e;
   char *out = NULL;
   size_t olen = 0, ocap;
@@ -202,7 +202,7 @@ whip_sdp_filter(const char *offer, whip_stream_info_t *info, char *mid0, size_t 
   for (i = 0; i < nl; i++) {
     int skip = 0;
 
-    if (whip_line_is(&ln[i], "m="))
+    if (whip_line_is(&ln[i], "m=") && sec + 1 < nsec)    /* always: the same m= lines as above */
       sec++;
     if (sec >= 0 && secs[sec].kind && secs[sec].pt >= 0) {
       if (whip_line_is(&ln[i], "m=")) {
