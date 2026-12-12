@@ -2986,7 +2986,6 @@ const idclass_t config_class = {
     },
     {
       .type   = PT_U32,
-      .intextra = INTEXTRA_RANGE(0, 1000000, 1000),
       .id     = "webrtc_pacing_kbps",
       .name   = N_("WebRTC: send pacing rate (kbit/s)"),
       .desc   = N_("WHEP sessions send the RTP packets of a video frame at "

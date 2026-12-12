@@ -560,7 +560,7 @@ whip_sdp_filter0(const char *offer, int answer, whip_stream_info_t *info, char *
       if (whip_line_is(&ln[i], "m=")) {
         /* m=<media> <port> <proto> <pt> ...: keep the first three fields */
         size_t k = 0;
-        int sp = 0;
+        int sp = 0, n;
 
         while (k < ln[i].n && sp < 3) {
           if (ln[i].p[k] == ' ')
@@ -571,7 +571,10 @@ whip_sdp_filter0(const char *offer, int answer, whip_stream_info_t *info, char *
           goto toolong;
         memcpy(out + olen, ln[i].p, k);
         olen += k;
-        olen += snprintf(out + olen, ocap - olen, "%d\r\n", secs[sec].pt);
+        n = snprintf(out + olen, ocap - olen, "%d\r\n", secs[sec].pt);
+        if (n < 0 || (size_t)n >= ocap - olen)
+          goto toolong;
+        olen += n;
         mline = 1;
       }
       if (whip_line_is(&ln[i], "a=rtpmap:") || whip_line_is(&ln[i], "a=fmtp:") ||
