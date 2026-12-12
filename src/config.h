@@ -64,7 +64,10 @@ typedef struct config {
   int dscp;
   int webrtc_allow_null_srtp;
   int webrtc_bwe_mode;
-  char *webrtc_ice_servers;
+  char *webrtc_stun_servers;
+  char *webrtc_turn_server;
+  char *webrtc_turn_user;
+  char *webrtc_turn_pass;
   char *webrtc_turn_secret;
   uint32_t webrtc_turn_ttl;
   uint32_t descrambler_buffer;

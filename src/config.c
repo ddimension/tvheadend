@@ -1819,6 +1819,58 @@ static char *config_get_dir ( uid_t uid )
   return tvh_strndup(hts_home, sizeof(hts_home));
 }
 
+/* the old multiline 'webrtc_ice_servers' (lines "url [user [credential]]") -> STUN list and TURN fields */
+static void
+config_migrate_webrtc_ice ( htsmsg_t *c )
+{
+  const char *old = htsmsg_get_str(c, "webrtc_ice_servers");
+  char *buf, *line, *save = NULL, *tok[3], *p, *stun = NULL;
+  size_t sl = 0;
+  int turn = 0, nt;
+
+  if (old == NULL || old[0] == '\0')
+    return;
+  if (htsmsg_get_str(c, "webrtc_stun_servers") || htsmsg_get_str(c, "webrtc_turn_server"))
+    goto done;
+  buf = strdup(old);
+  for (line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+    nt = 0;
+    p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '#')
+      continue;
+    while (nt < 3 && *p) {
+      tok[nt++] = p;
+      while (*p && *p != ' ' && *p != '\t') p++;
+      if (*p) *p++ = '\0';
+      while (*p == ' ' || *p == '\t') p++;
+    }
+    if (!strncasecmp(tok[0], "stun:", 5) || !strncasecmp(tok[0], "stuns:", 6)) {
+      size_t l = strlen(tok[0]);
+      stun = realloc(stun, sl + l + 2);
+      memcpy(stun + sl, tok[0], l);
+      sl += l;
+      stun[sl++] = '\n';
+      stun[sl] = '\0';
+    } else if (!turn && (!strncasecmp(tok[0], "turn:", 5) || !strncasecmp(tok[0], "turns:", 6))) {
+      turn = 1;
+      htsmsg_set_str(c, "webrtc_turn_server", tok[0]);
+      if (nt > 1)
+        htsmsg_set_str(c, "webrtc_turn_user", tok[1]);
+      if (nt > 2)
+        htsmsg_set_str(c, "webrtc_turn_pass", tok[2]);
+    }
+  }
+  if (stun) {
+    htsmsg_set_str(c, "webrtc_stun_servers", stun);
+    free(stun);
+  }
+  free(buf);
+  tvhinfo(LS_CONFIG, "migrated the WebRTC ICE servers to the STUN/TURN fields");
+done:
+  htsmsg_delete_field(c, "webrtc_ice_servers");
+}
+
 void
 config_boot
   ( const char *path, gid_t gid, uid_t uid, const char *http_user_agent )
@@ -1926,6 +1978,7 @@ config_boot
     s = htsmsg_get_str(config2, "full_version");
     if (s)
       config.full_version = tvh_strdup(s);
+    config_migrate_webrtc_ice(config2);
     idnode_load(&config.idnode, config2);
 #if ENABLE_SATIP_SERVER
     idnode_load(&satip_server_conf.idnode, config2);
@@ -2001,7 +2054,10 @@ void config_done ( void )
   free(config.chicon_path);
   free(config.picon_path);
   free(config.cors_origin);
-  free(config.webrtc_ice_servers);
+  free(config.webrtc_stun_servers);
+  free(config.webrtc_turn_server);
+  free(config.webrtc_turn_user);
+  free(config.webrtc_turn_pass);
   free(config.webrtc_turn_secret);
   free(config.date_mask);
   free(config.hdhomerun_ip);
@@ -2702,16 +2758,43 @@ const idclass_t config_class = {
     },
     {
       .type   = PT_STR,
-      .id     = "webrtc_ice_servers",
-      .name   = N_("WebRTC: ICE servers (STUN/TURN)"),
-      .desc   = N_("STUN and TURN servers for WebRTC/WHEP, one per line: "
-                   "'stun:host[:port]' or 'turn[s]:host[:port][?transport=udp|tcp]', "
-                   "for TURN optionally followed by a user name and a credential "
-                   "separated by spaces. They are used by the server and sent "
+      .id     = "webrtc_stun_servers",
+      .name   = N_("WebRTC: STUN servers"),
+      .desc   = N_("STUN servers for WebRTC/WHEP, one URL per line: "
+                   "'stun:host[:port]'. They are used by the server and sent "
                    "to the clients in 'Link: <...>; rel=\"ice-server\"' headers "
                    "of the WHEP responses (RFC 9725 4.6)."),
-      .off    = offsetof(config_t, webrtc_ice_servers),
-      .opts   = PO_EXPERT | PO_MULTILINE,
+      .off    = offsetof(config_t, webrtc_stun_servers),
+      .opts   = PO_MULTILINE,
+      .group  = 5
+    },
+    {
+      .type   = PT_STR,
+      .id     = "webrtc_turn_server",
+      .name   = N_("WebRTC: TURN server"),
+      .desc   = N_("TURN server URL, e.g. 'turn:host:3478?transport=udp' or "
+                   "'turns:host:5349'. Used by the server and sent to the clients "
+                   "in the 'Link' headers of the WHEP responses together with "
+                   "the user name and password (or the credentials generated "
+                   "from the shared secret)."),
+      .off    = offsetof(config_t, webrtc_turn_server),
+      .group  = 5
+    },
+    {
+      .type   = PT_STR,
+      .id     = "webrtc_turn_user",
+      .name   = N_("WebRTC: TURN user name"),
+      .desc   = N_("User name of the TURN server (not used with a shared secret)."),
+      .off    = offsetof(config_t, webrtc_turn_user),
+      .group  = 5
+    },
+    {
+      .type   = PT_STR,
+      .id     = "webrtc_turn_pass",
+      .name   = N_("WebRTC: TURN password"),
+      .desc   = N_("Password of the TURN server (not used with a shared secret)."),
+      .off    = offsetof(config_t, webrtc_turn_pass),
+      .opts   = PO_PASSWORD,
       .group  = 5
     },
     {
@@ -2722,10 +2805,10 @@ const idclass_t config_class = {
                    "(draft-uberti-behave-turn-rest, coturn use-auth-secret). When "
                    "set, every TURN server of the list gets a generated user name "
                    "'<expiry time>:<user>' and credential base64(HMAC-SHA1(secret, "
-                   "user name)) for each session; user names and credentials "
-                   "of the list are not used then."),
+                   "user name)) for each session; the TURN user name and "
+                   "password are not used then."),
       .off    = offsetof(config_t, webrtc_turn_secret),
-      .opts   = PO_EXPERT | PO_PASSWORD,
+      .opts   = PO_PASSWORD,
       .group  = 5
     },
     {
@@ -2734,7 +2817,6 @@ const idclass_t config_class = {
       .name   = N_("WebRTC: TURN credential lifetime (s)"),
       .desc   = N_("Lifetime of the generated TURN credentials in seconds."),
       .off    = offsetof(config_t, webrtc_turn_ttl),
-      .opts   = PO_EXPERT,
       .def.u32 = 3600,
       .group  = 5
     },
