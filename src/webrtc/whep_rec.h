@@ -78,8 +78,9 @@ int whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *cha
 /* commands (any thread); the answers are stream messages (SMT_SPEED, SMT_SKIP) */
 void whep_rec_set_speed(whep_rec_t *r, int speed);
 void whep_rec_seek(whep_rec_t *r, int rel, int64_t ms);
-/* a speed (seek 0) or seek (seek 1) command is waiting for the reader; there is one slot of each, so
- * the caller must not give another one (each command is answered by one message) */
+/* a speed (seek 0) or seek (seek 1) command is waiting for the reader (a seek also while the reader
+ * works on it); there is one slot of each, so the caller must not give another one (each command is
+ * answered by one message) */
 int whep_rec_cmd_busy(whep_rec_t *r, int seek);
 
 /* position (ms) of the last frame delivered, duration (ms) known so far */

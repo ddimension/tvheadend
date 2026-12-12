@@ -80,7 +80,7 @@ struct tvh_transcoder {
     int video_kbps;         /* atomic: video bitrate override (kbit/s, 0 = the profile's), see transcoder_set_rc() */
     int video_qp;           /* atomic: constant QP (CQP devices) */
     int video_h;            /* atomic: video height override */
-    int rc_auto;            /* atomic: VAAPI encoders choose their rate control for the device */
+    int rc_auto;            /* atomic: the encoders take the rate control of transcoder_set_rc() */
     int roi_base_qp;        /* atomic: QP of the open VAAPI CQP encoder when it follows video_qp by ROI, else 0 */
     int audio_kbps;         /* atomic: audio bitrate override */
     int (*audio_select)(void *opaque, const streaming_start_t *ss);  /* es_index of the audio stream to take */

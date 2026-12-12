@@ -1150,6 +1150,7 @@ typedef struct whep_sub {
   int                  su_explicit;        /* the profile is the client's choice */
   int                  su_atc_ok;          /* the profile takes the audio bitrate (Opus 64 kbit/s) */
   int                  su_bwe_tc, su_bwe_atc, su_bwe_vkbps, su_bwe_qp, su_bwe_h;  /* the ws_bwe_* it was made with */
+  int                  su_bwe_nom, su_bwe_vaapi, su_bwe_cqp, su_bwe_roi;  /* its video encoder: the session's when activated */
   descramble_info_t    su_di;              /* last SMT_DESCRAMBLE_INFO of this subscription */
   int                  su_di_set;
   int                  su_early;           /* early start: the start message lists one audio stream only */
@@ -1299,7 +1300,7 @@ typedef struct whep_session {
   int                  ws_bwe_req;        /* resubscribe: the profile or its bitrate changed */
   int                  ws_force_new;      /* the next whep_do_tune() makes a new subscription */
   int                  ws_bwe_nom;        /* nominal (maximum) video bitrate of the encoder profile (kbit/s) */
-  int                  ws_bwe_vaapi;      /* the encoder is VAAPI: the bitrate changes with a new subscription only */
+  int                  ws_bwe_vaapi;      /* the encoder is VAAPI (else libx264/libx265); the bitrate changes with a new subscription */
   int                  ws_bwe_novaapi;    /* the VAAPI encoder does not open: passthrough only */
   int                  ws_bwe_cqp;        /* the device has constant QP only: our own rate control by QP and size */
   int                  ws_bwe_roi;        /* ... and the QP follows by a ROI QP offset (no new encoder) */
@@ -4164,15 +4165,25 @@ whep_sub_set_start(whep_sub_t *su, streaming_start_t *ss)
     /*
      * The video is sent in the codec the start message reports when the answer has its
      * payload type: the source codec (not known at the tune, or it changed), or the codec of
-     * the transcoder (an explicit profile may make the other one of H.264/H.265).
+     * the transcoder (an explicit profile may make the other one of H.264/H.265). MPEG-2 goes
+     * as MPV when the client has that, like a source known to be MPEG-2 at the tune.
      */
     for (i = 0; i < ss->ss_num_components; i++) {
+      int pt = 0;
+
       ssc = &ss->ss_components[i];
       if (ssc->ssc_disabled || !SCT_ISVIDEO(ssc->es_type))
         continue;
-      if (ssc->es_type != su->su_vcodec &&
-          (ssc->es_type == SCT_HEVC ? su->su_ws->ws_vpt265 : (ssc->es_type == SCT_H264 ? su->su_ws->ws_vpt264 : 0)) > 0)
+      if (ssc->es_type == SCT_HEVC)
+        pt = su->su_ws->ws_vpt265;
+      else if (ssc->es_type == SCT_H264)
+        pt = su->su_ws->ws_vpt264;
+      if (ssc->es_type == SCT_MPEG2VIDEO && su->su_ws->ws_have_mpv) {
+        su->su_vcodec = SCT_MPEG2VIDEO;
+        su->su_bdet = 0;            /* MPV clients decode B frames */
+      } else if (ssc->es_type != su->su_vcodec && pt > 0) {
         su->su_vcodec = ssc->es_type;
+      }
       break;
     }
   }
@@ -4937,6 +4948,15 @@ whep_activate(whep_session_t *ws, whep_sub_t *su)
   ws->ws_pos = ws->ws_ts_start = ws->ws_ts_end = PTS_UNSET;
   ws->ws_ts_rshift = ws->ws_ts_full = 0;
   ws->ws_vtc = su->su_vtc;
+  if (su->su_bwe_nom > 0) {
+    /* its video encoder becomes the one the bandwidth estimate controls */
+    ws->ws_bwe_nom = su->su_bwe_nom;
+    ws->ws_bwe_vaapi = su->su_bwe_vaapi;
+    ws->ws_bwe_cqp = su->su_bwe_cqp;
+    ws->ws_bwe_roi = su->su_bwe_roi;
+    ws->ws_bwe_vkbps = su->su_bwe_vkbps;
+    ws->ws_bwe_qp = su->su_bwe_qp;
+  }
   ws->ws_bdet = su->su_bdet;
   ws->ws_bdet_aus = ws->ws_bdet_i = 0;
   strlcpy(ws->ws_profile, su->su_profile, sizeof(ws->ws_profile));
@@ -5032,6 +5052,11 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   su->su_bdet = bdet;
   su->su_explicit = ws->ws_pick_explicit;
   su->su_atc_ok = ws->ws_pick_atc_ok;
+  su->su_bwe_tc = ws->ws_bwe_tc;
+  su->su_bwe_atc = ws->ws_bwe_atc;
+  su->su_bwe_vkbps = ws->ws_bwe_vkbps;
+  su->su_bwe_qp = ws->ws_bwe_qp;
+  su->su_bwe_h = ws->ws_bwe_h;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
 
   profile_chain_init(&su->su_prch, pro, ch, 1);
@@ -5046,33 +5071,32 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   if (su->su_prch.prch_sharer && su->su_prch.prch_sharer->prsh_transcoder) {
     transcoder_set_audio_select(su->su_prch.prch_sharer->prsh_transcoder,
                                 whep_xcode_audio_select, ws);
-    /* the bitrates the bandwidth estimate asks for (see whep_bwe_tick()) */
+    /*
+     * The bitrates the bandwidth estimate asks for (see whep_bwe_tick()). The encoder settings stay
+     * with the subscription until whep_activate() (a prepared channel must not change those of the
+     * encoder the session has).
+     */
     if (vtc) {
-      ws->ws_bwe_nom = whep_bwe_nominal(profile_get_name(pro), &ws->ws_bwe_vaapi, &ws->ws_bwe_cqp, &ws->ws_bwe_roi);
-      if (ws->ws_bwe_vkbps > ws->ws_bwe_nom)
-        ws->ws_bwe_vkbps = ws->ws_bwe_nom;
+      su->su_bwe_nom = whep_bwe_nominal(profile_get_name(pro), &su->su_bwe_vaapi, &su->su_bwe_cqp, &su->su_bwe_roi);
+      if (su->su_bwe_vkbps > su->su_bwe_nom)
+        su->su_bwe_vkbps = su->su_bwe_nom;
     }
-    if (vtc && ws->ws_bwe_cqp && ws->ws_bwe_qp <= 0) {
-      ws->ws_bwe_qp = whep_bwe_qp_start(ws, ws->ws_bwe_vkbps ? ws->ws_bwe_vkbps : ws->ws_bwe_nom);
+    if (vtc && su->su_bwe_cqp && su->su_bwe_qp <= 0) {
+      su->su_bwe_qp = whep_bwe_qp_start(ws, su->su_bwe_vkbps ? su->su_bwe_vkbps : su->su_bwe_nom);
       /*
        * The switch to transcoding is made on a congested link: the first picture (a key frame) and the
        * first second must not overshoot the target, the QP controller lifts the quality afterwards
        * (3 QP per second) - an overshoot fills the queue of the link and the picture freezes.
        */
       if (ws->ws_bwe_tc && whep_bwe_start_boost > 0)
-        ws->ws_bwe_qp = MIN(ws->ws_bwe_qp + whep_bwe_start_boost, WHEP_QP_MAX);
+        su->su_bwe_qp = MIN(su->su_bwe_qp + whep_bwe_start_boost, WHEP_QP_MAX);
     }
     /* without adaptation the rate control of a profile chosen by the client stays as it is */
     if (config.webrtc_bwe_mode > 0 || !ws->ws_pick_explicit)
-      transcoder_set_rc(su->su_prch.prch_sharer->prsh_transcoder, vtc ? ws->ws_bwe_vkbps : 0,
-                        ws->ws_bwe_atc ? 64 : 0, vtc && ws->ws_bwe_cqp ? ws->ws_bwe_qp : 0, vtc ? ws->ws_bwe_h : 0);
+      transcoder_set_rc(su->su_prch.prch_sharer->prsh_transcoder, vtc ? su->su_bwe_vkbps : 0,
+                        ws->ws_bwe_atc ? 64 : 0, vtc && su->su_bwe_cqp ? su->su_bwe_qp : 0, vtc ? ws->ws_bwe_h : 0);
   }
 #endif
-  su->su_bwe_tc = ws->ws_bwe_tc;
-  su->su_bwe_atc = ws->ws_bwe_atc;
-  su->su_bwe_vkbps = ws->ws_bwe_vkbps;
-  su->su_bwe_qp = ws->ws_bwe_qp;
-  su->su_bwe_h = ws->ws_bwe_h;
   if (whep_prch_timeshift(&su->su_prch))   /* no big read ahead: the RTP timeline follows the delivery */
     timeshift_set_play_buf(whep_prch_timeshift(&su->su_prch), WHEP_TS_PLAY_BUF);
   if (ws->ws_early && su->su_prch.prch_gh) {
@@ -5832,9 +5856,9 @@ whep_bwe_resub(whep_session_t *ws, int64_t now, const char *why)
 
 /*
  * Housekeeping thread, ws_mutex held. The estimate drives
- *  - the bitrate of the video encoder when the video is transcoded: libx264 follows in place, the
- *    VAAPI encoder gets it when it is opened (steps, a new subscription at most every 2.5 s down /
- *    10 s up),
+ *  - the bitrate of the video encoder when the video is transcoded (VAAPI, or libx264/libx265 of a
+ *    conversion the client needs): the encoder gets it when it is opened (steps, a new subscription
+ *    at most every 2.5 s down / 10 s up),
  *  - passthrough -> transcoding when the estimate is below 1.1 x the bitrate of the stream for more
  *    than 3 s, back when it is above 1.5 x for more than 10 s,
  *  - the audio -> Opus 64 kbit/s below 300 kbit/s (back above 600 kbit/s for 10 s).
@@ -6042,18 +6066,20 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
           }
         }
       }
-    } else if (ws->ws_bwe_vaapi) {
+    } else {
+      /* VAAPI, or the software encoder of a conversion the client needs (the bandwidth itself makes
+       * no software transcoding): the encoder takes the bitrate when it is opened */
       int t = whep_bwe_tier(nk, nom), ct = whep_bwe_tier(cur, nom), ut = whep_bwe_tier_up(cur, nom);
 
       if (t < ct && now - ws->ws_bwe_reinit >= 2500000) {
         ws->ws_bwe_vkbps = t;
         ws->ws_bwe_reinits++;
-        whep_bwe_resub(ws, now, "VAAPI encoder bitrate down");
+        whep_bwe_resub(ws, now, ws->ws_bwe_vaapi ? "VAAPI encoder bitrate down" : "software encoder bitrate down");
       } else if (ut > cur && now - ws->ws_bwe_reinit >= 10000000 && desired >= ut) {
         /* one tier up when the estimate carries it (nk moves by 15 % only, the tiers are further apart) */
         ws->ws_bwe_vkbps = ut;
         ws->ws_bwe_reinits++;
-        whep_bwe_resub(ws, now, "VAAPI encoder bitrate up");
+        whep_bwe_resub(ws, now, ws->ws_bwe_vaapi ? "VAAPI encoder bitrate up" : "software encoder bitrate up");
       }
     }
   }

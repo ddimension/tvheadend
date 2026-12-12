@@ -123,6 +123,7 @@ struct whep_rec {
   int                   r_nidx, r_idx_alloc;
   int64_t               r_end_ms;     /* duration known so far */
   int                   r_scan_done;
+  int                   r_scan_full;  /* the scan reached the end of the file (not stopped by an error) */
   int64_t               r_scanned;
   int64_t               r_first_pts;  /* PTS of the first keyframe */
   int                   r_first_set;
@@ -142,6 +143,7 @@ struct whep_rec {
   int                   r_cmd_speed;  /* new speed, INT_MIN none */
   int                   r_cmd_seek;   /* 1 abs, 2 rel, 0 none */
   int64_t               r_cmd_seek_ms;
+  int                   r_seeking;    /* the reader works on a seek command (its answer not sent yet) */
   int64_t               r_start_ms;   /* position the reader starts at */
 
   /* pacer */
@@ -422,13 +424,24 @@ whep_rec_ss(whep_rec_t *r)
 
 static int64_t rec_coarse_end(whep_rec_t *r);
 
+/*
+ * The duration known so far (r_mutex held). The scan removes every PTS jump, the coarse map only
+ * those which change the rate by far: once the scan has read the whole file, its end is the one on
+ * the time axis of the index (seeks, positions).
+ */
+static int64_t
+rec_end(whep_rec_t *r)
+{
+  return r->r_scan_full ? r->r_end_ms : MAX(r->r_end_ms, rec_coarse_end(r));
+}
+
 int64_t
 whep_rec_duration(whep_rec_t *r)
 {
   int64_t d;
 
   tvh_mutex_lock(&r->r_mutex);
-  d = MAX(r->r_end_ms, rec_coarse_end(r));
+  d = rec_end(r);
   tvh_mutex_unlock(&r->r_mutex);
   return d;
 }
@@ -582,7 +595,7 @@ rec_scan_thread(void *aux)
   whep_rec_t *r = aux;
   rec_scan_t s;
   uint8_t *buf = malloc(REC_SCAN_BLOCK + 188);
-  int fd = tvh_open(r->r_path, O_RDONLY, 0), run = 1, busy = 1;
+  int fd = tvh_open(r->r_path, O_RDONLY, 0), run = 1, busy = 1, full = 0;
   int64_t pos = 0, last_busy = 0;
   size_t have = 0;
   ssize_t n;
@@ -627,8 +640,10 @@ rec_scan_thread(void *aux)
       if (!busy) {
         /* one more read, the file may have grown right before the state change */
         n = read(fd, buf + have, REC_SCAN_BLOCK);
-        if (n <= 0)
+        if (n <= 0) {
+          full = n == 0;
           break;
+        }
       } else {
         tvh_mutex_lock(&r->r_mutex);
         tvh_cond_timedwait(&r->r_cond, &r->r_mutex, getmonoclock() + 250000);
@@ -664,6 +679,7 @@ rec_scan_thread(void *aux)
   }
   tvh_mutex_lock(&r->r_mutex);
   r->r_scan_done = 1;
+  r->r_scan_full = full;
   r->r_scanned = pos;
   tvh_cond_signal(&r->r_cond, 1);
   tvh_mutex_unlock(&r->r_mutex);
@@ -1424,7 +1440,7 @@ rec_goto_e(whep_rec_t *r, const rec_idx_t *ep, int i, int fd, int64_t *fpos, int
   int64_t end;
 
   tvh_mutex_lock(&r->r_mutex);
-  end = MAX(r->r_end_ms, rec_coarse_end(r));
+  end = rec_end(r);
   tvh_mutex_unlock(&r->r_mutex);
 
   if (!r->r_sync_chain && r->r_ops && r->r_ops->rebuild && r->r_sent_start) {
@@ -1556,14 +1572,21 @@ rec_trick_frame(whep_rec_t *r, int fd, const rec_idx_t *e)
   free(out);
 }
 
+/* 1: a chunk was fed, 0: the end of the file (nothing whole to read), -1: a read error */
 static int
 rec_read_chunk(whep_rec_t *r, int fd, int64_t *fpos, uint8_t *buf)
 {
-  ssize_t n = pread(fd, buf, REC_READ_CHUNK, *fpos);
+  ssize_t n;
   size_t whole;
 
-  if (n <= 0)
-    return 0;
+  do
+    n = pread(fd, buf, REC_READ_CHUNK, *fpos);
+  while (n < 0 && errno == EINTR);
+  if (n < 0) {
+    tvherror(LS_WEBRTC, "whep: recording %s: read error at byte %"PRId64": %s",
+             r->r_uuid, *fpos, strerror(errno));
+    return -1;
+  }
   whole = (n / 188) * 188;
   if (whole == 0)
     return 0;
@@ -1604,7 +1627,7 @@ rec_reader_thread(void *aux)
   int fd = tvh_open(r->r_path, O_RDONLY, 0);
   int64_t fpos = 0, last_status = 0, last_busy = 0, next_trick = 0, now, due;
   int64_t tpos = 0, trick_last = -1;
-  int at_eof = 0, eof_sent = 0, busy = 1, i;
+  int at_eof = 0, eof_sent = 0, busy = 1, read_err = 0, i;
   int64_t drain_until = 0;
   int64_t cur_t = -1;
   int64_t start_ms = r->r_start_ms;
@@ -1709,11 +1732,12 @@ rec_reader_thread(void *aux)
       if (r->r_cmd_seek == 2)
         t += r->r_pos_ms;
       r->r_cmd_seek = 0;
+      r->r_seeking = 1;
       if (t < 0)
         t = 0;
       {
         /* the final end is only known when the file is complete (scan done or the map trusted all through) */
-        int64_t endm = MAX(r->r_end_ms, rec_coarse_end(r));
+        int64_t endm = rec_end(r);
 
         if ((r->r_scan_done || rec_coarse_end(r)) && t > endm)
           t = endm;
@@ -1723,6 +1747,7 @@ rec_reader_thread(void *aux)
       cur_t = -1;
       at_eof = eof_sent = 0;
       tvh_mutex_lock(&r->r_mutex);
+      r->r_seeking = 0;
       continue;
     }
 
@@ -1769,7 +1794,7 @@ rec_reader_thread(void *aux)
         } else {
           /* beyond the scanned index (just opened): locate directly in the file by the coarse map,
              like a seek; the end is known by the map or the finished scan only */
-          int64_t endm = MAX(r->r_end_ms, rec_coarse_end(r));
+          int64_t endm = rec_end(r);
           int known_end = r->r_scan_done || rec_coarse_end(r) > 0;
           int64_t tq = tpos;
 
@@ -1843,8 +1868,12 @@ trick_wait:
         tvh_mutex_unlock(&r->r_mutex);
         more = rec_read_chunk(r, fd, &fpos, buf);
         tvh_mutex_lock(&r->r_mutex);
-        if (more)
+        if (more > 0)
           continue;
+        if (more < 0) {
+          read_err = 1;
+          break;
+        }
         /* end of the file: in progress? */
         if (now - last_busy > 1000000 || !busy) {
           last_busy = now;
@@ -1871,6 +1900,10 @@ trick_wait:
           tvh_mutex_unlock(&r->r_mutex);
           more = rec_read_chunk(r, fd, &fpos, buf);
           tvh_mutex_lock(&r->r_mutex);
+          if (more < 0) {
+            read_err = 1;
+            break;
+          }
           if (!more) {
             at_eof = 1;
             drain_until = 0;
@@ -1913,6 +1946,9 @@ trick_wait:
     }
   }
   tvh_mutex_unlock(&r->r_mutex);
+  /* the rest of the recording cannot be read: a terminal error, not the end */
+  if (read_err && r->r_run)
+    rec_deliver_msg(r, streaming_msg_create_code(SMT_NOSTART, SM_CODE_NO_INPUT));
 out:
   if (fd >= 0)
     close(fd);
@@ -1936,6 +1972,7 @@ whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *chain,
   r->r_parser = parser_create(chain, &r->r_sub);
   r->r_start_ms = start_ms;
   r->r_cmd_seek = 0;
+  r->r_seeking = 0;
   r->r_cmd_speed = INT_MIN;
   r->r_speed = 100;
   r->r_trick = 0;
@@ -1978,7 +2015,9 @@ whep_rec_cmd_busy(whep_rec_t *r, int seek)
   int busy;
 
   tvh_mutex_lock(&r->r_mutex);
-  busy = seek ? r->r_cmd_seek != 0 : r->r_cmd_speed != INT_MIN;
+  /* a seek is answered when the reader is through with it, which can take longer than the reply
+     timeout of the session: until then a new one could get the answer of the old one */
+  busy = seek ? r->r_cmd_seek != 0 || r->r_seeking : r->r_cmd_speed != INT_MIN;
   tvh_mutex_unlock(&r->r_mutex);
   return busy;
 }

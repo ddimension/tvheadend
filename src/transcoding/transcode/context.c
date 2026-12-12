@@ -21,6 +21,7 @@
 #include "internals.h"
 
 #include <libavutil/opt.h>
+#include <libavutil/avstring.h>
 #include "../codec/vainfo.h"
 
 
@@ -261,6 +262,35 @@ tvh_context_setup(TVHContext *self, const AVCodec *iavcodec, const AVCodec *oavc
 
 // open
 
+/*
+ * libx264 / libx265 (WHEP: a conversion the client needs to show the video): the bitrate asked for,
+ * with a VBV limit like that of the VAAPI encoders. Appended to the profile's params, the limit
+ * replaces the one there (the last value of a key counts). A profile in constant quality (crf, no
+ * bitrate) keeps its rate control.
+ */
+static void
+_context_bitrate_override_sw(TVHContext *self, TVHTranscoder *tc, const char *name, AVDictionary **opts)
+{
+    const char *key = NULL;
+    int kbps = __atomic_load_n(&tc->video_kbps, __ATOMIC_RELAXED);
+    AVDictionaryEntry *e;
+    char vbv[64], *v;
+
+    if (!strcmp(name, "libx264"))
+        key = "x264-params";
+    else if (!strcmp(name, "libx265"))
+        key = "x265-params";
+    if (key == NULL || kbps <= 0 || av_dict_get(*opts, "b", NULL, 0) == NULL)
+        return;
+    av_dict_set_int(opts, "b", (int64_t)kbps * 1000, 0);
+    snprintf(vbv, sizeof(vbv), "vbv-maxrate=%d:vbv-bufsize=%d", kbps * 16 / 10, kbps * 6 / 10);
+    e = av_dict_get(*opts, key, NULL, 0);
+    v = e && e->value[0] ? av_asprintf("%s:%s", e->value, vbv) : av_strdup(vbv);
+    if (v)
+        av_dict_set(opts, key, v, AV_DICT_DONT_STRDUP_VAL);
+    tvh_context_log(self, LOG_INFO, "%d kbit/s (requested by the client's bandwidth estimate)", kbps);
+}
+
 /* the rate control the transcoder asks for (transcoder_set_rc()) replaces the one of the codec profile */
 static void
 _context_bitrate_override(TVHContext *self, AVDictionary **opts)
@@ -278,9 +308,14 @@ _context_bitrate_override(TVHContext *self, AVDictionary **opts)
             av_dict_set_int(opts, "b", (int64_t)kbps * 1000, 0);
         return;
     }
-    /* video: VAAPI only, adaptive (WHEP) sessions never use a software encoder */
-    if (!strstr(name, "vaapi") || !__atomic_load_n(&tc->rc_auto, __ATOMIC_RELAXED))
+    if (!__atomic_load_n(&tc->rc_auto, __ATOMIC_RELAXED))
         return;
+    /* video: a software encoder only takes the bitrate (WHEP uses one for conversions, never for the
+       bandwidth alone) */
+    if (!strstr(name, "vaapi")) {
+        _context_bitrate_override_sw(self, tc, name, opts);
+        return;
+    }
     kbps = __atomic_load_n(&tc->video_kbps, __ATOMIC_RELAXED);
     qp = __atomic_load_n(&tc->video_qp, __ATOMIC_RELAXED);
     h = __atomic_load_n(&tc->video_h, __ATOMIC_RELAXED);

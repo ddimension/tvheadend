@@ -48,7 +48,8 @@ transcoder_request_keyframe(streaming_target_t *st);
  *  video_qp:   constant QP for the devices without bitrate control (VAAPI CQP, 0: the encoder's start value)
  *  video_h:    height of the video (0: the profile's own); the width follows the aspect ratio
  * Calling it also makes VAAPI encoders choose their rate control mode for the device (VBR > CBR >
- * QVBR > CQP, full or low power encoder, see vaapi_rc.h) instead of the codec profile's. */
+ * QVBR > CQP, full or low power encoder, see vaapi_rc.h) instead of the codec profile's; libx264 and
+ * libx265 take video_kbps (with a VBV limit) when their profile has a bitrate. */
 void
 transcoder_set_rc(streaming_target_t *st, int video_kbps, int audio_kbps, int video_qp, int video_h);
 
