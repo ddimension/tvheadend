@@ -111,21 +111,37 @@ whip_has_rtpmap(const whip_line_t *ln, int first, int last, int pt)
   return 0;
 }
 
+/* the port of the m= line (m=<media> <port> ...) is 0 */
+static int
+whip_mline_port0(const whip_line_t *l)
+{
+  size_t i = 0;
+
+  while (i < l->n && l->p[i] != ' ')
+    i++;
+  return i + 2 <= l->n && l->p[i + 1] == '0' &&
+         (i + 2 == l->n || l->p[i + 2] == ' ' || l->p[i + 2] == '/');
+}
+
 /*
  * the publisher sends in this section: not a=inactive / a=recvonly (sdir: the
- * session level default). Port 0 is no criterion: a=bundle-only sections have it.
+ * session level default), and not disabled (port 0 without a=bundle-only).
  */
 static int
 whip_sec_sends(const whip_line_t *ln, int first, int last, int sdir)
 {
-  int i, send = sdir;
+  int i, send = sdir, bonly = 0;
 
   for (i = first + 1; i <= last; i++) {
     if (whip_line_is(&ln[i], "a=inactive") || whip_line_is(&ln[i], "a=recvonly"))
       send = 0;
     else if (whip_line_is(&ln[i], "a=sendonly") || whip_line_is(&ln[i], "a=sendrecv"))
       send = 1;
+    else if (whip_line_is(&ln[i], "a=bundle-only"))
+      bonly = 1;
   }
+  if (whip_mline_port0(&ln[first]) && !bonly)
+    send = 0;
   return send;
 }
 

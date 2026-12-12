@@ -1236,6 +1236,7 @@ typedef struct whep_sub {
   int                  su_listed;          /* in the prepare list */
   int                  su_redo;            /* prepare it again (B frames found, now transcoded) */
   int64_t              su_expire;          /* zap-back: release at this time (0 = never) */
+  int                  su_back;            /* zap-back: displaced by the latest tune (whep_zap_back) */
   streaming_start_t   *su_ss;              /* last start message */
   int                  su_vidx;            /* cached video component, -1 if none */
   int                  su_aidx;            /* cached audio component (Opus), -1 if none */
@@ -2712,11 +2713,14 @@ whep_ts_away(whep_session_t *ws)
 }
 
 /* ws_mutex held: no bandwidth replacement either while a timeshift request waits for its answer
-   (a pause on its way would be lost with the old subscription) */
+   (a pause on its way would be lost with the old subscription) or while the timeshift buffer
+   holds history (the replacement starts a buffer of its own: the viewer could not rewind) */
 static int
 whep_bwe_away(whep_session_t *ws)
 {
-  return ws->ws_npend > 0 || whep_ts_away(ws);
+  return ws->ws_npend > 0 || whep_ts_away(ws) ||
+         (ws->ws_ts && ws->ws_ts_start != PTS_UNSET && ws->ws_ts_end != PTS_UNSET &&
+          ws->ws_ts_end - ws->ws_ts_start > 4000);
 }
 
 static void
@@ -3014,19 +3018,27 @@ whep_audio_rank(int sct)
   }
 }
 
+/* the audio stream the client chose (ws_aindex) when uuid is the playing source, else -1 */
+static int
+whep_aindex_for(const whep_session_t *ws, const char *uuid)
+{
+  return ws->ws_cur && !strcmp(ws->ws_chuuid, uuid) ? ws->ws_aindex : -1;
+}
+
 /*
- * Score of an audio stream: the stream the client chose (audio command),
- * the language (client's, then the configured ones), the type (normal before
- * clean/hearing/visually impaired), a codec the offer carries natively, the
- * codec quality (E-AC-3 > AC-3 > AAC > MP2), the channel count.
+ * Score of an audio stream: the stream the client chose (aindex, the audio
+ * command; -1 none), the language (client's, then the configured ones), the
+ * type (normal before clean/hearing/visually impaired), a codec the offer
+ * carries natively, the codec quality (E-AC-3 > AC-3 > AAC > MP2), the
+ * channel count.
  */
 static int64_t
 whep_audio_score(const whep_session_t *ws, int sct, const char *lang, int atype,
-                 int channels, int index)
+                 int channels, int index, int aindex)
 {
   int64_t sc = 0;
 
-  if (ws->ws_aindex >= 0 && index == ws->ws_aindex)
+  if (aindex >= 0 && index == aindex)
     sc += (int64_t)1 << 40;
   sc += (int64_t)whep_lang_rank(ws, lang) << 24;
   if (atype == 0)
@@ -3046,8 +3058,10 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
   service_t *t;
   elementary_stream_t *es;
   int64_t sc, bsc = -1;
-  int type = SCT_NONE;
+  int type = SCT_NONE, aindex;
+  char chuuid[UUID_HEX_SIZE];
 
+  aindex = whep_aindex_for(ws, idnode_uuid_as_str(&ch->ch_id, chuuid));
   LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
     t = (service_t *)ilm->ilm_in1;
     if (!t->s_enabled)
@@ -3055,7 +3069,7 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
     TAILQ_FOREACH(es, &t->s_components.set_all, es_link)
       if (SCT_ISAUDIO(es->es_type) && !es->es_receiver_mix) {
         sc = whep_audio_score(ws, es->es_type, es->es_lang, es->es_audio_type,
-                              es->es_channels, es->es_index);
+                              es->es_channels, es->es_index, aindex);
         if (sc > bsc) {
           bsc = sc;
           type = es->es_type;
@@ -3067,22 +3081,29 @@ whep_best_audio_type(const whep_session_t *ws, channel_t *ch)
   return type;
 }
 
-/* the codecs of the audio streams of all enabled services of the channel, SCT_MASK() bits */
+/*
+ * The codecs of the audio streams of all enabled services of the channel, SCT_MASK() bits;
+ * 0 when one of them has none (the scheduler may run that one: whep_start() checks).
+ */
 static uint32_t
 whep_audio_types(channel_t *ch)
 {
   idnode_list_mapping_t *ilm;
   service_t *t;
   elementary_stream_t *es;
-  uint32_t mask = 0;
+  uint32_t mask = 0, m;
 
   LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
     t = (service_t *)ilm->ilm_in1;
     if (!t->s_enabled)
       continue;
+    m = 0;
     TAILQ_FOREACH(es, &t->s_components.set_all, es_link)
       if (SCT_ISAUDIO(es->es_type) && !es->es_receiver_mix && es->es_type <= SCT_LAST)
-        mask |= SCT_MASK(es->es_type);
+        m |= SCT_MASK(es->es_type);
+    if (m == 0)
+      return 0;
+    mask |= m;
   }
   return mask;
 }
@@ -3122,7 +3143,7 @@ whep_audio_pick2(const whep_session_t *ws, const streaming_start_t *ss, int *kin
       continue;
     k = whep_akind_for(ws, ssc->es_type);
     score = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
-                             ssc->es_channels, ssc->es_index);
+                             ssc->es_channels, ssc->es_index, ws->ws_aindex);
     if (n < sizeof(cand) - 80)
       n += snprintf(cand + n, sizeof(cand) - n, "%s#%d %s %s %s %dch%s", n ? ", " : "",
                     ssc->es_index, streaming_component_type2txt(ssc->es_type),
@@ -3169,7 +3190,7 @@ whep_audio_select_best(const whep_session_t *ws, const whep_sub_t *su, const str
     if (ssc->ssc_disabled || !SCT_ISAUDIO(ssc->es_type) || ssc->es_receiver_mix)
       continue;
     sc = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
-                          ssc->es_channels, ssc->es_index);
+                          ssc->es_channels, ssc->es_index, ws->ws_aindex);
     if (su) {
       out = ssc->es_type <= SCT_LAST && (su->su_aconv & SCT_MASK(ssc->es_type)) ? su->su_aout : ssc->es_type;
       if (whep_akind_for(ws, out) >= 0)
@@ -3288,7 +3309,7 @@ whep_audio_list(const whep_session_t *ws, const streaming_start_t *ss,
       continue;
     {
       int64_t score = whep_audio_score(ws, ssc->es_type, ssc->es_lang, ssc->es_audio_type,
-                                       ssc->es_channels, ssc->es_index);
+                                       ssc->es_channels, ssc->es_index, ws->ws_aindex);
       for (j = n; j > 0 && sc[j - 1] < score; j--) {
         if (j < max) {
           out[j] = out[j - 1];
@@ -5487,10 +5508,11 @@ whep_profile_audio_reaches(whep_session_t *ws, profile_t *pro, uint32_t src_audi
  * (a conversion for the bandwidth only may pass the video through), as is one that converts the
  * video to a codec other than that of the session, one without audio for a source with audio,
  * or one through which none of the source audio codecs (src_audios: SCT_MASK() bits of all
- * services or of the recording) reaches a codec of the offer. Which of them such a fallback
- * delivers depends on the service the scheduler runs, the track limit of the profile and the
- * stream selection: whep_start() checks the streams that actually arrive and fails the
- * subscription the same way ("profile not allowed") when none of them is in a codec of the offer.
+ * services or of the recording, 0: not known) reaches a codec of the offer. Which of them such
+ * a fallback delivers depends on the service the scheduler runs, the track limit of the profile
+ * and the stream selection: whep_start() checks the streams that actually arrive and fails the
+ * subscription the same way ("profile not allowed") when none of them is in a codec of the
+ * offer, and the channel that tune displaced plays on (whep_zap_back()).
  */
 static profile_t *
 whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_audio,
@@ -5515,7 +5537,7 @@ whep_profile_allowed(whep_session_t *ws, const char *pname, int vtc, int src_aud
   }
   if (src_audio != SCT_NONE && ws->ws_have_audio_pt &&
       (whep_profile_no_audio(pro) ||
-       !whep_profile_audio_reaches(ws, pro, src_audios | SCT_MASK(src_audio)))) {
+       (src_audios && !whep_profile_audio_reaches(ws, pro, src_audios | SCT_MASK(src_audio))))) {
     whep_profile_refused(ws, profile_get_name(pro), pname, "audio");
     return NULL;
   }
@@ -5683,7 +5705,7 @@ whep_rec_src_video(whep_rec_t *rec)
 }
 
 static int
-whep_rec_src_audio(const whep_session_t *ws, whep_rec_t *rec)
+whep_rec_src_audio(const whep_session_t *ws, whep_rec_t *rec, const char *uuid)
 {
   const streaming_start_t *ss = whep_rec_ss(rec);
   int i, type = SCT_NONE;
@@ -5694,7 +5716,8 @@ whep_rec_src_audio(const whep_session_t *ws, whep_rec_t *rec)
 
     if (!SCT_ISAUDIO(c->es_type) || c->es_receiver_mix)
       continue;
-    sc = whep_audio_score(ws, c->es_type, c->es_lang, c->es_audio_type, c->es_channels, c->es_index);
+    sc = whep_audio_score(ws, c->es_type, c->es_lang, c->es_audio_type, c->es_channels, c->es_index,
+                          whep_aindex_for(ws, uuid));
     if (sc > bsc) {
       bsc = sc;
       type = c->es_type;
@@ -5865,7 +5888,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   strlcpy(uuid, htsmsg_get_str(ri, "uuid") ?: "", sizeof(uuid));
   strlcpy(title, htsmsg_get_str(ri, "title") ?: "", sizeof(title));
   htsmsg_destroy(ri);
-  src_audio = whep_rec_src_audio(ws, rec);
+  src_audio = whep_rec_src_audio(ws, rec, uuid);
   src_video = whep_rec_src_video(rec);
   pname = whep_pick_profile(ws, uuid, src_audio, src_video, explicit_pro, switch_tc,
                             &transcode, &vtc, &bdet, &mode, &vmode);
@@ -6068,7 +6091,7 @@ whep_prep_due(whep_session_t *ws, int64_t now)
 static void
 whep_demote_cur(whep_session_t *ws, const char *newch, int keep)
 {
-  whep_sub_t *su;
+  whep_sub_t *su, *s;
   int64_t now = getmonoclock();
   int shifted;
 
@@ -6079,6 +6102,8 @@ whep_demote_cur(whep_session_t *ws, const char *newch, int keep)
   ws->ws_cur = NULL;
   ws->ws_sub_failed = 0;
   ws->ws_nosub_since = now;
+  TAILQ_FOREACH(s, &ws->ws_preps, su_link)   /* only the channel this tune displaces is restored */
+    s->su_back = 0;
   ws->ws_video.es_index = -1;
   ws->ws_mp2t.es_index = -1;
   whep_audio_unassign(ws);
@@ -6086,6 +6111,7 @@ whep_demote_cur(whep_session_t *ws, const char *newch, int keep)
       !whep_prep_find(ws, su->su_chuuid, su->su_profile)) {
     su->su_expire = now + WHEP_ZAPBACK_TIME;
     su->su_listed = 0;
+    su->su_back = 1;
     whep_sub_gop_clear(su);       /* refilled from the next keyframe on */
     TAILQ_INSERT_TAIL(&ws->ws_preps, su, su_link);
     tvh_mutex_unlock(&ws->ws_mutex);
@@ -6475,7 +6501,7 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
     whep_bwe_event(ws, est, now);
   if (mode == 0 || !age_ok || ws->ws_bwe_req || ws->ws_cur == NULL || ws->ws_cur->su_rec ||
       ws->ws_closing || ws->ws_ctl_busy || ws->ws_standby || ws->ws_next ||
-      whep_bwe_away(ws))            /* a replacement would drop the timeshift position */
+      whep_bwe_away(ws))            /* a replacement would drop the timeshift position or history */
     return;
 
 #if ENABLE_LIBAV
@@ -8240,6 +8266,8 @@ whep_ctl_timeshift(whep_session_t *ws, htsmsg_t *m, int64_t id, const char *type
   if (err == NULL && (su == NULL || (su->su_rec == NULL &&
                                      (su->su_sub == NULL || whep_prch_timeshift(&su->su_prch) == NULL))))
     err = ws->ws_ts_on ? "no timeshift in this tune" : "timeshift is off";
+  if (err == NULL && su->su_rec == NULL && su->su_sub->ths_service == NULL)
+    err = "not started";      /* subscription_set_speed/skip() would drop the request */
   if (err == NULL && su->su_rec && whep_rec_cmd_busy(su->su_rec, !isspeed, speed))
     err = "busy";             /* the reader takes one command of a kind at a time */
   if (err == NULL) {
@@ -8498,7 +8526,7 @@ whep_bwe_keep(whep_session_t *ws, int sw)
     whep_bwe_keep_locked(ws, ws->ws_cur);
   tvh_mutex_unlock(&ws->ws_mutex);
   if (away)
-    tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth change dropped: the viewer left live playback",
+    tvhinfo(LS_WEBRTC, "whep: session %s: bandwidth change dropped: off live or timeshift history",
             ws->ws_id);
   return away;
 }
@@ -8568,7 +8596,7 @@ whep_next_finish(whep_session_t *ws)
   if (next == NULL || ws->ws_closing || old == NULL || away) {
     tvh_mutex_unlock(&ws->ws_mutex);
     if (away)
-      tvhinfo(LS_WEBRTC, "whep: session %s: make before break dropped: the viewer left live playback",
+      tvhinfo(LS_WEBRTC, "whep: session %s: make before break dropped: off live or timeshift history",
               ws->ws_id);
     if (next)
       whep_next_drop(ws);
@@ -8610,8 +8638,9 @@ whep_next_finish(whep_session_t *ws)
 
 /*
  * The channel the session tuned to failed at its start (the access-rights fallback delivers
- * no audio of the offer, see whep_start()): the channel before plays on when its zap-back
- * subscription still runs. global_lock held.
+ * no audio of the offer, see whep_start()): the channel that tune displaced plays on when its
+ * zap-back subscription still runs. A tune which displaced none (after a stop) restores
+ * nothing. global_lock held.
  */
 static void
 whep_zap_back(whep_session_t *ws)
@@ -8622,9 +8651,8 @@ whep_zap_back(whep_session_t *ws)
 
   tvh_mutex_lock(&ws->ws_mutex);
   su = NULL;
-  TAILQ_FOREACH(s, &ws->ws_preps, su_link)      /* the latest one: the channel just left */
-    if (!s->su_listed && s->su_expire > now && !s->su_failed && s->su_ss &&
-        (su == NULL || s->su_expire > su->su_expire))
+  TAILQ_FOREACH(s, &ws->ws_preps, su_link)      /* the channel the failed tune displaced */
+    if (s->su_back && !s->su_listed && s->su_expire > now && !s->su_failed && s->su_ss)
       su = s;
   if (su && ws->ws_cur == NULL && ws->ws_standby == NULL && !ws->ws_closing) {
     TAILQ_REMOVE(&ws->ws_preps, su, su_link);

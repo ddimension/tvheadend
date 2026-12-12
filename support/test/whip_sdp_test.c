@@ -111,6 +111,28 @@ main(void)
     free(out);
   }
 
+  /* a disabled video section (port 0) is not ingested, a bundle-only one (port 0 as well) is */
+  {
+    static const char *const v[2] = { "", "a=bundle-only\r\n" };
+    char err[160] = "", mid0[32], offer[512];
+    whip_stream_info_t info;
+    char *out;
+    int o;
+
+    for (o = 0; o < 2; o++) {
+      snprintf(offer, sizeof(offer), "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n"
+               "a=sendonly\r\na=rtpmap:111 opus/48000/2\r\nm=video 0 UDP/TLS/RTP/SAVPF 97\r\n"
+               "a=mid:1\r\n%sa=sendonly\r\na=rtpmap:97 H264/90000\r\n", v[o]);
+      out = whip_sdp_filter(offer, &info, mid0, sizeof(mid0), err, sizeof(err));
+      CHECK(out != NULL);
+      if (out) {
+        CHECK(info.acodec == WHIP_A_OPUS);
+        CHECK(info.vcodec == (o ? WHIP_V_H264 : WHIP_V_NONE));
+      }
+      free(out);
+    }
+  }
+
   /* a sending and an inactive H.264 section (either order): both answered, the sending one ingested */
   {
     static const char *const v[2] = {

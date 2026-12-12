@@ -235,6 +235,60 @@ whip_has_params(int vcodec, const uint8_t *d, size_t n)
   return 0;
 }
 
+/*
+ * The parameter set NAL units of the access unit into out (Annex B, 4 byte start codes), its
+ * length; 0 when they do not fit or the set is not complete (H.264 SPS and PPS, H.265 VPS, SPS
+ * and PPS).
+ */
+static size_t
+whip_params_take(int vcodec, const uint8_t *d, size_t n, uint8_t *out, size_t cap)
+{
+  size_t i = 0, st, en, len = 0;
+  unsigned seen = 0;
+  int t, h264 = vcodec == WHIP_V_H264;
+
+  while (i + 3 <= n) {
+    if (d[i] || d[i + 1] || d[i + 2] != 1) {
+      i++;
+      continue;
+    }
+    st = i + 3;
+    for (en = st; en + 3 <= n && (d[en] || d[en + 1] || d[en + 2] != 1); en++)
+      ;
+    if (en + 3 > n)
+      en = n;
+    i = en;
+    while (en > st && d[en - 1] == 0)      /* trailing zeros, the first byte of a 4 byte start code */
+      en--;
+    if (en <= st)
+      continue;
+    t = h264 ? (d[st] & 0x1f) : ((d[st] >> 1) & 0x3f);
+    if (h264 ? (t != 7 && t != 8) : (t < 32 || t > 34))
+      continue;
+    if (en - st + 4 > cap - len)
+      return 0;
+    memcpy(out + len, "\0\0\0\1", 4);
+    memcpy(out + len + 4, d + st, en - st);
+    len += en - st + 4;
+    seen |= 1U << (h264 ? t - 7 : t - 32);
+  }
+  return seen == (h264 ? 3U : 7U) ? len : 0;
+}
+
+/* whip_mutex held: the publisher (or a POST replacing a stale one) is live, no other may take over */
+static int
+whip_session_busy(whip_session_t *o)
+{
+  int busy;
+
+  tvh_mutex_lock(&o->ws_mutex);
+  busy = o->ws_negotiating || (!o->ws_closing && !o->ws_disconnected &&
+         (o->ws_connected ? getmonoclock() - o->ws_last_media < WHIP_REPLACE_TO
+                          : getmonoclock() - o->ws_created < WHIP_CONNECT_TIMEOUT));
+  tvh_mutex_unlock(&o->ws_mutex);
+  return busy;
+}
+
 /* libdatachannel callbacks --------------------------------------------- */
 
 static void
@@ -321,9 +375,18 @@ whip_cb_frame(int tr, const char *data, int size, const rtcFrameInfo *fi, void *
       }
       e->we_got_key = 1;
     }
-    if (key && ws->ws_info.vparam_len &&
-        !whip_has_params(ws->ws_info.vcodec, (const uint8_t *)data, size)) {
-      /* parameter sets of the SDP only (RFC 6184 8.4, RFC 7798 7.2.2): the mux needs them in band */
+    if (whip_has_params(ws->ws_info.vcodec, (const uint8_t *)data, size)) {
+      /* in band (an update may reuse an ID): the latest complete set replaces those of the SDP,
+         a partial one ends the replay */
+      uint8_t ps[WHIP_VPARAM_MAX];
+      size_t pl = whip_params_take(ws->ws_info.vcodec, (const uint8_t *)data, size, ps, sizeof(ps));
+
+      if (pl)
+        memcpy(ws->ws_info.vparam, ps, pl);
+      ws->ws_info.vparam_len = pl;
+    } else if (key && ws->ws_info.vparam_len) {
+      /* parameter sets out of band only (RFC 6184 8.4, RFC 7798 7.2.2): the mux needs them in band,
+         the latest ones (of the SDP or of the stream) go first */
       size_t pl = ws->ws_info.vparam_len;
       uint8_t *au = malloc(pl + size);
 
@@ -637,11 +700,7 @@ whip_post(http_connection_t *hc, const char *name)
 
     if (o->ws_entry != e)
       continue;
-    tvh_mutex_lock(&o->ws_mutex);
-    busy = o->ws_negotiating || (!o->ws_closing && !o->ws_disconnected &&
-           (o->ws_connected ? getmonoclock() - o->ws_last_media < WHIP_REPLACE_TO
-                            : getmonoclock() - o->ws_created < WHIP_CONNECT_TIMEOUT));
-    tvh_mutex_unlock(&o->ws_mutex);
+    busy = whip_session_busy(o);
     if (busy) {                 /* the publisher, or a POST which replaces a stale one */
       refuse = HTTP_STATUS_CONFLICT;
       tvhwarn(LS_WEBRTC, "whip: '%s' from %s: already published (409)", name, hc->hc_peer_ipstr);
@@ -757,6 +816,13 @@ whip_post(http_connection_t *hc, const char *name)
     TAILQ_FOREACH(old, &whip_sessions, ws_link)
       if (old != ws && old->ws_entry == e && strcmp(old->ws_id, oldid) == 0)
         break;
+  if (old && whip_session_busy(old)) {
+    /* it resumed while the answer was gathered: it stays, this one is refused */
+    tvh_mutex_unlock(&whip_mutex);
+    tvhwarn(LS_WEBRTC, "whip: '%s' from %s: the publisher resumed (409)", name, hc->hc_peer_ipstr);
+    rc = HTTP_STATUS_CONFLICT;
+    goto fail;
+  }
   if (old) {
     TAILQ_REMOVE(&whip_sessions, old, ws_link);
     whip_session_unpublish(old);                 /* the consumer sees stop() before start() */
