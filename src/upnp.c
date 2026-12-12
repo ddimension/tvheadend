@@ -24,6 +24,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 
 #if defined(PLATFORM_FREEBSD) || ENABLE_ANDROID
 #include <sys/types.h>
@@ -49,6 +51,149 @@ TAILQ_HEAD(upnp_data_queue_write, upnp_data);
 static struct upnp_active_services upnp_services;
 static struct upnp_data_queue_write upnp_data_write;
 static struct sockaddr_storage upnp_ipv4_multicast;
+
+/*
+ * Network interfaces used for SSDP multicast (--upnp_iface).
+ * When none are given, the kernel picks the interface (default route).
+ */
+#define UPNP_IFACE_MAX 8
+
+typedef struct upnp_iface {
+  char          *name;
+  int            ifindex;
+#if defined(PLATFORM_DARWIN)
+  struct in_addr addr;
+#endif
+} upnp_iface_t;
+
+static upnp_iface_t upnp_ifaces[UPNP_IFACE_MAX];
+static int          upnp_ifaces_num;
+
+/*
+ *
+ */
+static void
+upnp_iface_add(const char *name)
+{
+  int i;
+
+  if (name == NULL || *name == '\0')
+    return;
+  for (i = 0; i < upnp_ifaces_num; i++)
+    if (strcmp(upnp_ifaces[i].name, name) == 0)
+      return;
+  if (upnp_ifaces_num >= UPNP_IFACE_MAX) {
+    tvherror(LS_UPNP, "too many interfaces, ignoring '%s'", name);
+    return;
+  }
+  upnp_ifaces[upnp_ifaces_num++].name = tvh_strdup(name);
+}
+
+/*
+ * Resolve the configured interface names, drop the unknown ones.
+ */
+static void
+upnp_ifaces_resolve(int fd)
+{
+  upnp_iface_t *ifc;
+  int i, j;
+#if defined(PLATFORM_DARWIN)
+  struct ifreq ifreq;
+#endif
+
+  for (i = j = 0; i < upnp_ifaces_num; i++) {
+    ifc = &upnp_ifaces[i];
+    ifc->ifindex = if_nametoindex(ifc->name);
+    if (ifc->ifindex <= 0) {
+      tvherror(LS_UPNP, "unknown interface '%s', ignored", ifc->name);
+      free(ifc->name);
+      continue;
+    }
+#if defined(PLATFORM_DARWIN)
+    memset(&ifreq, 0, sizeof(ifreq));
+    strlcpy(ifreq.ifr_name, ifc->name, IFNAMSIZ);
+    if (ioctl(fd, SIOCGIFADDR, &ifreq) < 0) {
+      tvherror(LS_UPNP, "no IPv4 address on interface '%s', ignored", ifc->name);
+      free(ifc->name);
+      continue;
+    }
+    ifc->addr = ((struct sockaddr_in *)&ifreq.ifr_addr)->sin_addr;
+#endif
+    upnp_ifaces[j++] = *ifc;
+  }
+  upnp_ifaces_num = j;
+#if !defined(PLATFORM_DARWIN)
+  (void)fd;
+#endif
+}
+
+/*
+ * Join the SSDP group on an interface.
+ */
+static int
+upnp_iface_join(int fd, upnp_iface_t *ifc)
+{
+#if !defined(PLATFORM_DARWIN)
+  struct ip_mreqn m;
+  memset(&m, 0, sizeof(m));
+  m.imr_multiaddr = IP_AS_V4(&upnp_ipv4_multicast, addr);
+  m.imr_ifindex   = ifc->ifindex;
+#else
+  struct ip_mreq m;
+  memset(&m, 0, sizeof(m));
+  m.imr_multiaddr = IP_AS_V4(&upnp_ipv4_multicast, addr);
+  m.imr_interface = ifc->addr;
+#endif
+  return setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof(m));
+}
+
+/*
+ * Select the outgoing interface for multicast datagrams.
+ */
+static int
+upnp_iface_select(int fd, upnp_iface_t *ifc)
+{
+#if !defined(PLATFORM_DARWIN)
+  struct ip_mreqn m;
+  memset(&m, 0, sizeof(m));
+  m.imr_ifindex = ifc->ifindex;
+#else
+  struct in_addr m = ifc->addr;
+#endif
+  return setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof(m));
+}
+
+/*
+ * Send one queued datagram. Multicast datagrams go out on every
+ * configured interface; everything else is left to the routing table.
+ */
+static void
+upnp_write(udp_connection_t *conn, upnp_data_t *data)
+{
+  struct sockaddr_storage *dst = &data->storage;
+  size_t len;
+  char *buf;
+  int i;
+
+  if (upnp_ifaces_num == 0 || dst->ss_family != AF_INET ||
+      !IN_MULTICAST(ntohl(IP_AS_V4(dst, addr).s_addr))) {
+    udp_write_queue(conn, &data->queue, dst);
+    return;
+  }
+
+  len = data->queue.hq_size;
+  buf = tvh_malloc(len + 1);
+  len = htsbuf_read(&data->queue, buf, len);
+  for (i = 0; i < upnp_ifaces_num; i++) {
+    if (upnp_iface_select(conn->fd, &upnp_ifaces[i])) {
+      tvhwarn(LS_UPNP, "%s - cannot select interface %s [%s]",
+              conn->name, upnp_ifaces[i].name, strerror(errno));
+      continue;
+    }
+    udp_write(conn, buf, len, dst);
+  }
+  free(buf);
+}
 
 /*
  *
@@ -126,13 +271,39 @@ upnp_thread( void *aux )
   struct sockaddr_storage ip;
   socklen_t iplen;
   size_t size;
-  int r, delay_ms;
+  int r, delay_ms, i;
 
+  if (upnp_ifaces_num > 0) {
+    r = socket(AF_INET, SOCK_DGRAM, 0);
+    upnp_ifaces_resolve(r);
+    if (r >= 0)
+      close(r);
+    if (upnp_ifaces_num == 0)
+      tvherror(LS_UPNP, "no usable interface given, using the default route");
+  }
+
+  /* udp_bind() joins the group on the first interface (or the default) */
   multicast = udp_bind(LS_UPNP, "upnp_thread_multicast",
                        "239.255.255.250", 1900, NULL,
-                       NULL, 32*1024, 32*1024, 0);
+                       upnp_ifaces_num > 0 ? upnp_ifaces[0].name : NULL,
+                       32*1024, 32*1024, 0);
   if (multicast == NULL || multicast == UDP_FATAL_ERROR)
     goto error;
+  for (i = 1; i < upnp_ifaces_num; i++)
+    if (upnp_iface_join(multicast->fd, &upnp_ifaces[i]))
+      tvhwarn(LS_UPNP, "%s - cannot join 239.255.255.250 on %s [%s]",
+              multicast->name, upnp_ifaces[i].name, strerror(errno));
+#ifdef IP_MULTICAST_ALL
+  if (upnp_ifaces_num > 0) {
+    /* only the groups joined on this socket, not those of other sockets */
+    r = 0;
+    if (setsockopt(multicast->fd, IPPROTO_IP, IP_MULTICAST_ALL, &r, sizeof(r)))
+      tvhwarn(LS_UPNP, "%s - cannot clear IP_MULTICAST_ALL [%s]",
+              multicast->name, strerror(errno));
+  }
+#endif
+  for (i = 0; i < upnp_ifaces_num; i++)
+    tvhinfo(LS_UPNP, "SSDP on interface %s", upnp_ifaces[i].name);
   unicast = udp_bind(LS_UPNP, "upnp_thread_unicast", bindaddr, 0, NULL,
                      NULL, 32*1024, 32*1024, 0);
   if (unicast == NULL || unicast == UDP_FATAL_ERROR)
@@ -185,8 +356,7 @@ upnp_thread( void *aux )
       if (data == NULL)
         break;
       upnp_dump_data(data);
-      udp_write_queue(data->from_multicast ? multicast : unicast,
-                      &data->queue, &data->storage);
+      upnp_write(data->from_multicast ? multicast : unicast, data);
       htsbuf_queue_flush(&data->queue);
       free(data);
       delay_ms = 0;
@@ -204,7 +374,7 @@ upnp_thread( void *aux )
       break;
     tvh_safe_usleep((long)data->delay_ms * 1000);
     upnp_dump_data(data);
-    udp_write_queue(unicast, &data->queue, &data->storage);
+    upnp_write(unicast, data);
     htsbuf_queue_flush(&data->queue);
     free(data);
   }
@@ -221,9 +391,18 @@ error:
  *  Fire up UPnP server
  */
 void
-upnp_server_init(const char *bindaddr)
+upnp_server_init(const char *bindaddr, str_list_t *ifaces)
 {
-  int r;
+  int r, i;
+  char *s, *tok, *saveptr;
+
+  upnp_ifaces_num = 0;
+  for (i = 0; ifaces && i < ifaces->num; i++) {
+    s = tvh_strdupa(ifaces->str[i]);
+    for (tok = strtok_r(s, ", ", &saveptr); tok;
+         tok = strtok_r(NULL, ", ", &saveptr))
+      upnp_iface_add(tok);
+  }
 
   memset(&upnp_ipv4_multicast, 0, sizeof(upnp_ipv4_multicast));
   upnp_ipv4_multicast.ss_family       = AF_INET;
@@ -254,4 +433,6 @@ upnp_server_done(void)
     htsbuf_queue_flush(&data->queue);
     free(data);
   }
+  while (upnp_ifaces_num > 0)
+    free(upnp_ifaces[--upnp_ifaces_num].name);
 }

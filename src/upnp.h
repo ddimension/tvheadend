@@ -42,7 +42,7 @@ void upnp_service_destroy(upnp_service_t *service);
 void upnp_send(htsbuf_queue_t *q, struct sockaddr_storage *storage,
                int delay_ms, int from_multicast);
 
-void upnp_server_init(const char *bindaddr);
+void upnp_server_init(const char *bindaddr, str_list_t *ifaces);
 void upnp_server_done(void);
 
 #endif /* UPNP_H_ */
