@@ -1950,6 +1950,7 @@ config_boot
   config.tsfix_correct_discontinuities = 1;
   config.webrtc_max_sessions_per_user = 8;
   config.webrtc_whip_max_publishers = 16;
+  config.webrtc_realtime_start = 1;
   config.descrambler_buffer = 9000;
   config.epg_compress = 1;
   config.epg_cut_window = 5*60;
@@ -2995,6 +2996,7 @@ const idclass_t config_class = {
                    "overrides it per session."),
       .off    = offsetof(config_t, webrtc_realtime_start),
       .opts   = PO_EXPERT,
+      .def.i  = 1,
       .group  = 5
     },
     {
