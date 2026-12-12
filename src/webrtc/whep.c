@@ -143,7 +143,12 @@
 #define WHEP_BCACHE_SIZE         64
 #define WHEP_BCACHE_TTL          sec2mono(24 * 3600)
 #define WHEP_PLI_MIN_INTERVAL    ms2mono(500)
-#define WHEP_MAX_EQ_DELAY        ms2mono(300)  /* A/V lag equalization limit */
+#define WHEP_MAX_EQ_DELAY        ms2mono(300)  /* A/V lag equalization limit (passed through) */
+#define WHEP_PACE_MAX            ms2mono(120)  /* largest arrival burst which is paced out */
+#define WHEP_GATE_MAX            ms2mono(3000) /* the first track waits this long for the other (lag unknown until then) */
+#define WHEP_MAX_EQ_DELAY_TC     ms2mono(4000) /* the same for transcoded sessions: the tracks arrive
+                                                * seconds apart (DVB sends the video up to ~2 s before the audio,
+                                                * the encoders add their own delays) */
 #define WHEP_PREP_WEIGHT         25            /* prepared subscriptions: below normal viewers (100) and recordings (>=100) */
 #define WHEP_PREP_MAX            2             /* channels of the prepare list */
 #define WHEP_PREP_TOTAL          3             /* prepare list + the zap-back subscription */
@@ -1027,6 +1032,7 @@ typedef struct whep_track {
   unsigned epoch_frames;  /* frames sent in the current epoch */
   int64_t  lag;           /* estimated arrival lag behind the timeline (us) */
   int      lag_valid;
+  int64_t  jit;           /* arrival burstiness above the lag (us, decaying peak), smoothed out by pacing */
   int      an_valid;      /* RTCP SR anchor set (see whep_anchor()) */
   uint32_t an_off, an_clock;
   int64_t  an_lat;
@@ -1152,8 +1158,9 @@ typedef struct whep_session {
   int64_t              ws_tl_base;
   int64_t              ws_tl_last;        /* highest timeline value sent */
   int64_t              ws_mono0;          /* monotonic time of timeline 0 */
-  int64_t              ws_lat;            /* common presentation latency of both tracks (us) */
+  int64_t              ws_lat;            /* passed through: common presentation latency of both tracks (us) */
   int                  ws_lat_valid;
+  int64_t              ws_gate;           /* mono time of the first packet held until the other track has arrived (0: none) */
   uint8_t             *ws_vheader;        /* SPS/PPS from stream start */
   size_t               ws_vheader_len;
 
@@ -1741,6 +1748,7 @@ whep_rebase(whep_session_t *ws, int64_t headroom)
     }
   }
   ws->ws_lat_valid = 0;
+  ws->ws_gate = 0;
   /* timeline event: from the timeline position "from_tl" (90 kHz) on, the timeline is
    * pts0 + ... : source time (90 kHz) = pts0 + timeline * rate/100 * dir (see the WHEP doc) */
   {
@@ -1766,7 +1774,10 @@ whep_track_ts(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t *tl)
 
 /*
  * RTCP sender reports of both tracks describe ONE mapping timeline <-> wall
- * clock: the timeline position tl is presented at ws_mono0 + tl + latency,
+ * clock: the timeline position tl is presented at ws_mono0 + tl (a constant
+ * common latency changes nothing for the receiver's lip sync; a mapping which
+ * follows the measured lags would jump while the lags settle after the start
+ * and the receiver's SR history would be wrong for tens of seconds),
  * independent of when the packets of the track are actually sent
  * (libdatachannel would stamp the SR with the last sent packet, which is
  * wrong as soon as the tracks are sent at different offsets from the
@@ -1776,9 +1787,11 @@ whep_track_ts(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t *tl)
 static void
 whep_anchor(whep_session_t *ws, whep_track_t *t)
 {
-  int64_t tl = ws->ws_tl_base, lat = ws->ws_lat_valid ? ws->ws_lat : 0;
+  int64_t tl = ws->ws_tl_base, lat;
+  int tc = ws->ws_transcode || ws->ws_vtc;
   uint32_t rtp;
 
+  lat = tc ? 0 : ws->ws_lat_valid ? ws->ws_lat : 0;
   if (ws->ws_noanchor)
     return;
   if (t->an_valid && t->an_off == t->rtp_off && t->an_clock == t->clock && t->an_lat == lat)
@@ -1786,6 +1799,9 @@ whep_anchor(whep_session_t *ws, whep_track_t *t)
   rtp = t->rtp_off + (uint32_t)(tl * (int64_t)t->clock / 90000);
   if (rtcSetTrackSrAnchor(t->tr, rtp, ws->ws_mono0 + tl * 100 / 9 + lat, t->clock) < 0)
     return;
+  tvhtrace(LS_WEBRTC, "whep: session %s: SR anchor %s rtp %u ntp(mono) %"PRId64" us clock %d lat %"PRId64" us (now %"PRId64")",
+           ws->ws_id, t == &ws->ws_video ? "video" : "audio", rtp,
+           ws->ws_mono0 + tl * 100 / 9 + lat, t->clock, lat, getmonoclock());
   t->an_valid = 1;
   t->an_off = t->rtp_off;
   t->an_clock = t->clock;
@@ -1933,6 +1949,23 @@ whep_send_or_hold(whep_session_t *ws, whep_track_t *t, int64_t pts, int64_t tl,
     whep_send_now(ws, t, pts, tl, ts, off, data, len);
 }
 
+/* the lag of the other track is known now: set the due times of the packets held for it */
+static void
+whep_regate(whep_session_t *ws, whep_track_t *g, whep_track_t *o)
+{
+  whep_pend_t *pp;
+  int64_t due, prev = 0;
+
+  ws->ws_gate = 0;
+  for (pp = g->q_head; pp; pp = pp->pp_next) {
+    due = ws->ws_mono0 + pp->pp_tl * 100 / 9 + MAX(g->lag + g->jit, o->lag + o->jit);
+    due = MAX(MAX(due, prev), ws->ws_hold_until);
+    pp->pp_due = prev = due;
+  }
+  if (prev)
+    g->q_due_last = prev;
+}
+
 /*
  * Audio and video are sent with the same RTP time <-> wall clock relation
  * (libdatachannel stamps the RTCP sender reports with the time of sending),
@@ -1947,6 +1980,7 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
   whep_track_t *o = t == &ws->ws_video ? whep_audio_ref(ws) : &ws->ws_video;
   int64_t now = getmonoclock(), tl, sample, delay = 0;
   uint32_t ts = whep_track_ts(ws, t, pts, &tl);
+  int tc = ws->ws_transcode || ws->ws_vtc;
 
   /*
    * Segment defined by the video: from_tl is the timeline position of its first
@@ -1967,13 +2001,26 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
   if (!t->lag_valid) {
     t->lag = sample;
     t->lag_valid = 1;
+    t->jit = 0;
   } else if (sample < t->lag) {
     t->lag = sample;
   } else {
     t->lag += (sample - t->lag) / 64;
   }
-  /* common presentation latency of the SRs: the larger of the two lags (> 20 ms hysteresis) */
-  {
+  /*
+   * The transcoders deliver in bursts (audio 100 ms at once). The packets
+   * are paced to their timeline position + lag + the recent burst size
+   * instead of being sent in the burst: the receiver sees an even stream and
+   * keeps its jitter buffer (and, through A/V sync, the other track's) small.
+   */
+  if (!tc)
+    t->jit = 0;
+  else if (sample - t->lag > t->jit)
+    t->jit = MIN(sample - t->lag, WHEP_PACE_MAX);
+  else
+    t->jit -= t->jit / 128;
+  /* passed through: the common presentation latency of the SRs is the larger of the two lags (> 20 ms hysteresis) */
+  if (!tc) {
     int64_t lat = (o->tr >= 0 && o->es_index >= 0 && o->lag_valid &&
                    now - o->last_arrival < 1000000) ? MAX(t->lag, o->lag) : t->lag;
     if (!ws->ws_lat_valid || llabs(lat - ws->ws_lat) > 20000) {
@@ -1981,11 +2028,27 @@ whep_send(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
       ws->ws_lat_valid = 1;
     }
   }
+  /*
+   * The first track waits for the first packet of the other one (up to 3 s):
+   * sending it at once and delaying it by seconds when the other track shows up
+   * would stall the picture, and the receiver would take the A/V sync from
+   * the wrong start.
+   */
+  if (tc && !ws->ws_noeq && o->tr >= 0 && o->es_index >= 0) {
+    if (!o->lag_valid && (ws->ws_gate == 0 || now - ws->ws_gate < WHEP_GATE_MAX)) {
+      if (ws->ws_gate == 0)
+        ws->ws_gate = now;
+      whep_enqueue(ws, t, ws->ws_gate + WHEP_GATE_MAX, pts, tl, ts, off, data, len);
+      return;
+    }
+    if (ws->ws_gate && o->q_head && t->lag_valid && o->lag_valid)
+      whep_regate(ws, o, t);
+  }
   /* both tracks are sent at timeline time + the larger of the two lags */
   if (!ws->ws_noeq && o->tr >= 0 && o->es_index >= 0 && o->lag_valid &&
       now - o->last_arrival < 1000000)
-    delay = MIN(MAX(ws->ws_mono0 + tl * 100 / 9 + MAX(t->lag, o->lag) - now, 0),
-                WHEP_MAX_EQ_DELAY);
+    delay = MIN(MAX(ws->ws_mono0 + tl * 100 / 9 + MAX(t->lag + t->jit, o->lag + o->jit) - now, 0),
+                tc ? WHEP_MAX_EQ_DELAY_TC : WHEP_MAX_EQ_DELAY);
 
   if (ws->ws_hold_until > now)
     delay = MAX(delay, ws->ws_hold_until - now);
