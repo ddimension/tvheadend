@@ -2195,8 +2195,11 @@ rec_reader_thread(void *aux)
     /* speed command; other than pause and play only once the output of the profile is known
      * (without video the sound runs the clock, at normal speed only) */
     if (r->r_cmd_speed != INT_MIN &&
-        (r->r_sent_start || r->r_cmd_speed == 0 || r->r_cmd_speed == 100)) {
-      int ns = r->r_cmd_speed, os = r->r_speed, trick;
+        (r->r_sent_start || r->r_cmd_speed % WHEP_REC_SPEED_AUTO == 0 ||
+         r->r_cmd_speed % WHEP_REC_SPEED_AUTO == 100)) {
+      /* WHEP_REC_SPEED_AUTO + speed: a command of the session's own, its answer is marked as well */
+      int own = r->r_cmd_speed >= WHEP_REC_SPEED_AUTO / 2 ? WHEP_REC_SPEED_AUTO : 0;
+      int ns = r->r_cmd_speed - own, os = r->r_speed, trick;
       int64_t cur;
 
       r->r_cmd_speed = INT_MIN;
@@ -2224,7 +2227,7 @@ rec_reader_thread(void *aux)
           }
         }
         tvh_mutex_unlock(&r->r_mutex);
-        rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, ns));
+        rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, ns + own));
         if (trick && !was_trick) {
           tvh_mutex_lock(&r->r_mutex);
           tvh_mutex_unlock(&r->r_mutex);
@@ -2241,7 +2244,7 @@ rec_reader_thread(void *aux)
         tvh_mutex_lock(&r->r_mutex);
       } else {
         tvh_mutex_unlock(&r->r_mutex);
-        rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, ns));
+        rec_deliver_msg(r, streaming_msg_create_code(SMT_SPEED, ns + own));
         tvh_mutex_lock(&r->r_mutex);
       }
       continue;

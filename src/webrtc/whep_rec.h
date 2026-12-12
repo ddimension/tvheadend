@@ -77,7 +77,8 @@ int whep_rec_run(whep_rec_t *r, streaming_target_t *out, streaming_target_t *cha
  * answers no command: WHEP_REC_SPEED_AUTO + speed (speeds are far below WHEP_REC_SPEED_AUTO / 2) */
 #define WHEP_REC_SPEED_AUTO 0x10000000
 
-/* commands (any thread); the answers are stream messages (SMT_SPEED, SMT_SKIP) */
+/* commands (any thread); the answers are stream messages (SMT_SPEED, SMT_SKIP); a speed of
+ * WHEP_REC_SPEED_AUTO + speed is answered as a change of the reader's own */
 void whep_rec_set_speed(whep_rec_t *r, int speed);
 void whep_rec_seek(whep_rec_t *r, int rel, int64_t ms);
 /* a speed (seek 0) or seek (seek 1) command is waiting for the reader (a seek also while the reader

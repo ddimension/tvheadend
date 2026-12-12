@@ -1434,7 +1434,7 @@ typedef struct whep_session {
   whep_acodec_t        ws_ac[WA_NUM];     /* audio formats of the offer */
   int                  ws_xkind;          /* audio format to transcode to (WA_*), -1 none */
   char                 ws_alang[4];       /* preferred audio language ("" none) */
-  int                  ws_aindex;         /* audio stream chosen by the client in this epoch, -1 none */
+  int                  ws_aindex;         /* audio stream chosen by the client for this source, -1 none */
   char                 ws_pbuf[64];       /* name of a stream profile (whep_pick_profile) */
   char                *ws_tune_pro;       /* profile of the client's last channel tune, NULL automatic; global_lock */
   int                  ws_tune_ts;        /* its timeshift: 1 on, -1 off, 0 the session option; global_lock */
@@ -5432,7 +5432,6 @@ whep_activate_locked(whep_session_t *ws, whep_sub_t *su)
   ws->ws_pli_last = 0;
   ws->ws_src_audio = su->su_src_audio;
   ws->ws_transcode = su->su_transcode;
-  ws->ws_aindex = -1;
   whep_pend_fail(ws, "stream changed");
   ws->ws_ts = whep_prch_timeshift(&su->su_prch) != NULL || su->su_rec != NULL;
   ws->ws_speed = ws->ws_rate = 100;
@@ -5454,6 +5453,7 @@ whep_activate_locked(whep_session_t *ws, whep_sub_t *su)
   ws->ws_bdet_aus = ws->ws_bdet_i = 0;
   strlcpy(ws->ws_profile, su->su_profile, sizeof(ws->ws_profile));
   if (strcmp(ws->ws_chuuid, su->su_chuuid)) {
+    ws->ws_aindex = -1;           /* a new bitrate or profile of the same source keeps the chosen audio */
     ws->ws_idr_off = 0;
     ws->ws_idr_conv0 = h264_idr_converted(ws->ws_idr);
   }
@@ -6051,7 +6051,6 @@ whep_rec_switch_tc(whep_session_t *ws)
   tvh_mutex_lock(&global_lock);
   tvh_mutex_lock(&ws->ws_mutex);
   old = ws->ws_cur;
-  paused = ws->ws_speed == 0;
   tvh_mutex_unlock(&ws->ws_mutex);
   if (old == NULL || old->su_rec == NULL) {
     tvh_mutex_unlock(&global_lock);
@@ -6062,6 +6061,7 @@ whep_rec_switch_tc(whep_session_t *ws)
   pos = whep_rec_pos(rec);
   old->su_rec = NULL;             /* kept for the new subscription */
   tvh_mutex_lock(&ws->ws_mutex);
+  paused = ws->ws_speed == 0;     /* the stopped reader confirms nothing more */
   whep_dc_event_stop(ws, "codec-change", "switching to video transcoding");
   tvh_mutex_unlock(&ws->ws_mutex);
   if (whep_do_rec(ws, rec, NULL, 1, pos, &error)) {
@@ -6075,7 +6075,7 @@ whep_rec_switch_tc(whep_session_t *ws)
     if (stale)
       whep_unsubscribe(ws);
   } else if (paused) {
-    whep_rec_set_speed(rec, 0);   /* a confirmed pause stays */
+    whep_rec_set_speed(rec, WHEP_REC_SPEED_AUTO + 0);   /* the confirmed pause stays (no reply) */
   }
   tvh_mutex_unlock(&global_lock);
 }
