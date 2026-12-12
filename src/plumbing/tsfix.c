@@ -51,7 +51,7 @@ typedef struct tfstream {
 
   int64_t tfs_last_dts_in;
   int64_t tfs_disc_last;      /* last corrected input DTS (not reset by error packets) */
-  int64_t tfs_last_in_time;   /* mclk() of the last packet with a DTS */
+  int64_t tfs_last_in_time;   /* mclk() of the last packet with a DTS (due time if late) */
   int64_t tfs_disc_in;        /* last corrected input DTS while dropping the overlap */
   int64_t tfs_disc_adj;       /* timeline correction added to the input timestamps */
   int64_t tfs_last_step;      /* last regular DTS step */
@@ -888,7 +888,11 @@ tsfix_discontinuity(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     /* The video parser delivers the last frame before a data gap only when
      * data resumes. It must not restart the elapsed time, or the next frame
      * looks like a splice (only for a regular step, not a jump). */
-    if (regular && !tfs->tfs_disc_late && elapsed - step > TSFIX_DISC_FWD) {
+    if (regular && elapsed - step > TSFIX_DISC_FWD &&
+        (!tfs->tfs_disc_late || step > TSFIX_DISC_FWD)) {
+      /* late again after a further gap: it is due its step after the last */
+      if (tfs->tfs_disc_late)
+        tfs->tfs_last_in_time += step * 100 / 9;
       tfs->tfs_disc_late = 1;
     } else {
       tfs->tfs_disc_late = 0;
