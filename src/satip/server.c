@@ -24,7 +24,6 @@
 #include "input/mpegts/iptv/iptv_private.h"
 #include "webui/webui.h"
 #include "satip/server.h"
-#include "tcp_tls.h"
 
 #define UPNP_MAX_AGE 1800
 
@@ -992,13 +991,6 @@ static void satip_server_init_common(const char *prefix, int announce)
 
   if (satip_server_rtsp_port <= 0)
     return;
-
-  if (tls_plain_disabled()) {
-    /* SAT>IP clients fetch desc.xml and the playlist over plain HTTP */
-    tvhwarn(LS_SATIPS, "SAT>IP server disabled: it needs the plain HTTP port, "
-                       "which is closed in TLS only mode");
-    return;
-  }
 
   if (http_server_ip == NULL) {
     if (tcp_server_onall(http_server) && satip_server_bindaddr == NULL) {

@@ -50,8 +50,6 @@ int  tls_usable(void);                       /* a certificate is loaded */
 int  tls_hsts_enabled(void);
 int  tls_listen_port(int cli, int cfg);      /* effective TLS port or 0 */
 int  tls_plain_disabled(void);               /* TLS only mode in effect */
-int  tls_web_port(const char **scheme);      /* web UI port + scheme to announce */
-int  tls_htsp_port(void);                    /* HTSP port to announce or 0 */
 
 /* Per-connection operations; handshake runs in the caller's thread */
 int  tls_accept(int fd, int http, int timeout_ms);

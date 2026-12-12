@@ -24,7 +24,6 @@
 #include "config.h"
 #include "http.h"
 #include "tcp.h"
-#include "tcp_tls.h"
 #include "udp_stream.h"
 #include "webui.h"
 #include "htsmsg_json.h"
@@ -2093,14 +2092,11 @@ hdhomerun_server_discover(http_connection_t *hc, const char *remain, void *opaqu
     return http_noaccess_code(hc);
 
   char http_ip[128];
-  const char *web_scheme;
-  int web_port;
   htsbuf_queue_t *hq = &hc->hc_reply;
   const char *server_name = hdhomerun_get_server_name();
   const uint32_t deviceid = hdhomerun_get_deviceid();
 
   tcp_get_url_host_from_ip(hc->hc_self, http_ip, sizeof(http_ip));
-  web_port = tls_web_port(&web_scheme);
 
   // The contents below for the discovery message are based on jkaberg/tvhProxy 
   htsmsg_t *msg = htsmsg_create_map();
@@ -2114,9 +2110,9 @@ hdhomerun_server_discover(http_connection_t *hc, const char *remain, void *opaqu
   htsmsg_add_str(msg, "Manufacturer", "Tvheadend");
   // Random string, but has to be fixed length.
   htsmsg_add_str(msg, "DeviceAuth", "3xw5UaJXhVShHEBoy76FuYQi");
-  htsmsg_add_str_printf(msg, "BaseURL", "%s://%s:%u", web_scheme, http_ip, web_port);
+  htsmsg_add_str_printf(msg, "BaseURL", "http://%s:%u", http_ip, tvheadend_webui_port);
   htsmsg_add_str_printf(msg, "DeviceID", "%08X", deviceid);
-  htsmsg_add_str_printf(msg, "LineupURL", "%s://%s:%u/lineup.json", web_scheme, http_ip, web_port);
+  htsmsg_add_str_printf(msg, "LineupURL", "http://%s:%u/lineup.json", http_ip, tvheadend_webui_port);
 
   // If user has not explicitly set a count then we use a default.
   // The actual number of tuners is unknown since we allow multiplex
@@ -2152,8 +2148,6 @@ hdhomerun_server_lineup(http_connection_t *hc, const char *remain, void *opaque)
   char buf1[128], chnum[32], ubuf[UUID_HEX_SIZE];
   char url[1024];
   char http_ip[128];
-  const char *web_scheme;
-  int web_port;
   // We use the UI flags to determine if we should include channel
   // numbers/sources in the name.  This can help distinguish channels
   // when you have multiple different sources of the same channel such
@@ -2164,7 +2158,6 @@ hdhomerun_server_lineup(http_connection_t *hc, const char *remain, void *opaque)
   int is_first = 1;
 
   tcp_get_url_host_from_ip(hc->hc_self, http_ip, sizeof(http_ip));
-  web_port = tls_web_port(&web_scheme);
   blank = tvh_gettext_lang(perm->aa_lang_ui, channel_blank_name);
   htsbuf_append_str(hq, "[");
   tvh_mutex_lock(&global_lock);
@@ -2181,10 +2174,9 @@ hdhomerun_server_lineup(http_connection_t *hc, const char *remain, void *opaque)
     chnum_str = channel_get_number_as_str(ch, chnum, sizeof(chnum));
     htsbuf_append_and_escape_jsonstr(hq, chnum_str ? chnum_str : "0");
     htsbuf_append_str(hq, ", \"URL\" : ");
-    sprintf(url, "%s://%s:%u/stream/channel/%s?profile=pass%s%s",
-            web_scheme,
+    sprintf(url, "http://%s:%u/stream/channel/%s?profile=pass%s%s",
             http_ip,
-            web_port,
+            tvheadend_webui_port,
             channel_get_uuid(ch, ubuf),
             use_auth? "&auth=" : "",
             use_auth ? perm->aa_auth : "");
@@ -2254,8 +2246,6 @@ hdhomerun_server_device_xml(http_connection_t *hc, const char *remain, void *opa
   char server_name_escaped[128];
   char model_name_escaped[128];
   char http_ip[128];
-  const char *web_scheme;
-  int web_port;
   htsbuf_queue_t *hq = &hc->hc_reply;
   const uint32_t deviceid = hdhomerun_get_deviceid();
 
@@ -2264,13 +2254,12 @@ hdhomerun_server_device_xml(http_connection_t *hc, const char *remain, void *opa
 
   // The contents below for the discovery message are based on jkaberg/tvhProxy 
   tcp_get_url_host_from_ip(hc->hc_self, http_ip, sizeof(http_ip));
-  web_port = tls_web_port(&web_scheme);
   htsbuf_qprintf(hq, "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">"
                  "<specVersion>"
                  "<major>1</major>"
                  "<minor>0</minor>"
                  "</specVersion>"
-                 "<URLBase>%s://%s:%u</URLBase>"
+                 "<URLBase>http://%s:%u</URLBase>"
                  "<device>"
                  "<deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>"
                  "<friendlyName>%s</friendlyName>"
@@ -2282,7 +2271,7 @@ hdhomerun_server_device_xml(http_connection_t *hc, const char *remain, void *opa
                  "<UDN>uuid:%8.8x-745e-5d9a-8903-4a02327a7e09</UDN>"
                  "</device>"
                  "</root>",
-                 web_scheme, http_ip, web_port,
+                 http_ip, tvheadend_webui_port,
                  server_name_escaped,
                  // We'll use the same for model name and number to
                  // avoid too much user configuration.  Some clients
