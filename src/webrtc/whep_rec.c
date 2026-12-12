@@ -149,6 +149,7 @@ struct whep_rec {
   int                   r_speed;      /* percent, 0 paused, < 0 reverse */
   int                   r_trick;      /* keyframe stepping */
   int                   r_have_key;   /* the segment has its first keyframe */
+  int                   r_out_novideo; /* the profile drops the video: the sound runs the clock */
   int64_t               r_key_dts;
   int64_t               r_kd0;        /* dts of the first keyframe of the segment */
   int64_t               r_key_wall;
@@ -1120,6 +1121,25 @@ rec_segment_reset(whep_rec_t *r)
   r->r_raw_first = PTS_UNSET;
 }
 
+/* r_mutex held: the play clock follows the video (else the sound) */
+static int
+rec_vclock(const whep_rec_t *r)
+{
+  return r->r_idx_video && !r->r_out_novideo;
+}
+
+/* the output of the profile chain has a video stream */
+static int
+rec_start_has_video(const streaming_start_t *ss)
+{
+  int i;
+
+  for (i = 0; i < ss->ss_num_components; i++)
+    if (SCT_ISVIDEO(ss->ss_components[i].es_type))
+      return 1;
+  return 0;
+}
+
 static void
 rec_sink_input(void *opaque, streaming_message_t *sm)
 {
@@ -1130,11 +1150,14 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
 
   switch (sm->sm_type) {
   case SMT_START: {
-    int first;
+    int first, novideo = !rec_start_has_video(sm->sm_data);
 
     tvh_mutex_lock(&r->r_mutex);
     first = !r->r_sent_start;
     r->r_sent_start = 1;
+    if (novideo && r->r_idx_video && !r->r_out_novideo)
+      tvhinfo(LS_WEBRTC, "whep: recording %s: the profile has no video, the sound runs the clock", r->r_uuid);
+    r->r_out_novideo = novideo;
     tvh_mutex_unlock(&r->r_mutex);
     if (first && r->r_out)
       streaming_target_deliver(r->r_out, sm);       /* the start of the stream */
@@ -1192,7 +1215,7 @@ rec_sink_input(void *opaque, streaming_message_t *sm)
       tvh_mutex_unlock(&r->r_mutex);
       streaming_msg_free(sm);                       /* before the first keyframe */
       return;
-    } else if (!video && !r->r_idx_video) {
+    } else if (!video && !rec_vclock(r)) {
       r->r_have_key = 1;
       r->r_key_dts = pkt->pkt_dts;
       r->r_key_wall = getmonoclock();
@@ -1315,6 +1338,7 @@ rec_release(whep_rec_t *r, int64_t now)
   th_pkt_t *p, *n;
   streaming_message_t *sm;
   int64_t due, off;
+  int vclk;
 
   if (!r->r_have_key || (r->r_speed == 0 && !r->r_trick))
     return 0;
@@ -1329,7 +1353,7 @@ rec_release(whep_rec_t *r, int64_t now)
   }
   while ((ri = TAILQ_FIRST(&r->r_q)) != NULL) {
     /* audio from before the first picture (DVB mux: the audio is ahead of the video by the video lead) */
-    while (ri && !r->r_trick && !ri->ri_video && ri->ri_dts < r->r_kd0 && r->r_idx_video) {
+    while (ri && !r->r_trick && !ri->ri_video && ri->ri_dts < r->r_kd0 && rec_vclock(r)) {
       rec_item_t *next = TAILQ_NEXT(ri, ri_link);
 
       TAILQ_REMOVE(&r->r_q, ri, ri_link);
@@ -1344,6 +1368,7 @@ rec_release(whep_rec_t *r, int64_t now)
       return due;
     TAILQ_REMOVE(&r->r_q, ri, ri_link);
     off = r->r_off;
+    vclk = rec_vclock(r);
     tvh_mutex_unlock(&r->r_mutex);
     p = ri->ri_sm->sm_data;
     n = pkt_copy_shallow(p);
@@ -1353,7 +1378,7 @@ rec_release(whep_rec_t *r, int64_t now)
       n->pkt_dts += off;
     sm = streaming_msg_create_pkt(n);
     pkt_ref_dec(n);
-    if (ri->ri_video || (!r->r_idx_video && !ri->ri_anc)) {
+    if (ri->ri_video || (!vclk && !ri->ri_anc)) {
       int64_t t = (n->pkt_pts != PTS_UNSET ? n->pkt_pts : n->pkt_dts) / 90;
       tvh_mutex_lock(&r->r_mutex);
       r->r_pos_ms = t;
@@ -1608,7 +1633,7 @@ rec_reader_thread(void *aux)
 
       r->r_cmd_speed = INT_MIN;
       trick = ns < 0 || ns > 400;
-      if (trick && (!r->r_sync_chain || !r->r_idx_video)) {
+      if (trick && (!r->r_sync_chain || !rec_vclock(r))) {
         /* the transcoder chain cannot be reset for every picture: no reverse and no keyframe play */
         if (ns < 0)
           ns = os;
@@ -1616,7 +1641,7 @@ rec_reader_thread(void *aux)
           ns = 400;
         trick = 0;
       }
-      if (!r->r_idx_video && ns != 0 && ns != 100)
+      if (!rec_vclock(r) && ns != 0 && ns != 100)
         ns = os;              /* the sound is only played at normal speed: pause and resume only */
       if (ns != os) {
         int was_trick = r->r_trick;
@@ -1778,7 +1803,7 @@ trick_wait:
 
     /* normal play: read ahead of the play clock */
     if (r->r_speed != 0 && !at_eof) {
-      int64_t ahead, qmax = r->r_idx_video ? r->r_q_vmax : r->r_q_amax;
+      int64_t ahead, qmax = rec_vclock(r) ? r->r_q_vmax : r->r_q_amax;
       int more;
 
       if (!r->r_have_key)

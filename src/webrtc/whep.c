@@ -1146,6 +1146,7 @@ typedef struct whep_sub {
   int                  su_vtc;
   int                  su_vcodec;          /* codec of the video this subscription delivers */
   int                  su_bdet;            /* detect B frames when activated */
+  int                  su_explicit;        /* the profile is the client's choice */
   int                  su_bwe_tc, su_bwe_atc, su_bwe_vkbps, su_bwe_qp, su_bwe_h;  /* the ws_bwe_* it was made with */
   descramble_info_t    su_di;              /* last SMT_DESCRAMBLE_INFO of this subscription */
   int                  su_di_set;
@@ -4980,6 +4981,7 @@ whep_sub_create(whep_session_t *ws, channel_t *ch, const char *pname,
   su->su_vtc = vtc;
   su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec;  /* a transcoder delivers the codec of the session */
   su->su_bdet = bdet;
+  su->su_explicit = ws->ws_pick_explicit;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
 
   profile_chain_init(&su->su_prch, pro, ch, 1);
@@ -5249,6 +5251,7 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   su->su_vtc = vtc;
   su->su_vcodec = ws->ws_pick_mpv ? SCT_MPEG2VIDEO : ws->ws_pick_vcodec;
   su->su_bdet = bdet;
+  su->su_explicit = ws->ws_pick_explicit;
   su->su_rec = rec;
   streaming_target_init(&su->su_input, &whep_input_ops, su, 0);
   {
@@ -5855,9 +5858,9 @@ whep_bwe_tick(whep_session_t *ws, int64_t now)
   }
 
 #if ENABLE_LIBAV
-  /* video: passthrough <-> transcoding */
-  if (mode == 2 && ws->ws_have_video_pt && vref > 0 && ws->ws_vcodec == SCT_H264 && whep_encoder_ok(ws) &&
-      ws->ws_video.es_index >= 0) {
+  /* video: passthrough <-> transcoding; a profile chosen by the client decides that itself */
+  if (mode == 2 && !ws->ws_cur->su_explicit && ws->ws_have_video_pt && vref > 0 && ws->ws_vcodec == SCT_H264 &&
+      whep_encoder_ok(ws) && ws->ws_video.es_index >= 0) {
     if (!ws->ws_vtc && !ws->ws_bwe_tc) {
       if (est >= vref * 11 / 10)
         ws->ws_bwe_low = 0;
@@ -7776,6 +7779,18 @@ whep_next_due(whep_session_t *ws, int64_t now)
   return whep_next_due_locked(ws, now);
 }
 
+/*
+ * global_lock held: the profile of a replacement. The bandwidth keeps the profile the client
+ * asked for (the estimate sets its rate control, see whep_sub_create()); a switch to video
+ * transcoding (B frames, a source codec the client cannot decode, a VAAPI encoder that does not
+ * work) has no picture from that profile: the automatic choice.
+ */
+static const char *
+whep_replace_pro(whep_session_t *ws, int sw)
+{
+  return sw ? NULL : ws->ws_tune_pro;
+}
+
 /* global_lock held: the old way, the active subscription is replaced after a stop */
 static void
 whep_switch_hard(whep_session_t *ws, int sw)
@@ -7791,7 +7806,7 @@ whep_switch_hard(whep_session_t *ws, int sw)
   ws->ws_force_new = 1;
   tvh_mutex_unlock(&ws->ws_mutex);
   ch = ws->ws_cur ? channel_find_by_uuid(ws->ws_chuuid) : NULL;
-  if (!ch || whep_do_tune(ws, ch, NULL, sw, 0, 0, &prepared, &error)) {
+  if (!ch || whep_do_tune(ws, ch, whep_replace_pro(ws, sw), sw, 0, 0, &prepared, &error)) {
     if (ch) {
       tvh_mutex_lock(&ws->ws_mutex);
       whep_dc_event_stop(ws, "error", "unable to switch to video transcoding");
@@ -7823,7 +7838,8 @@ whep_next_start(whep_session_t *ws, int sw)
   idnode_uuid_as_str(&ch->ch_id, chuuid);
   src_audio = whep_best_audio_type(ws, ch);
   src_video = whep_source_video(ch);
-  pname = whep_pick_profile(ws, chuuid, src_audio, src_video, NULL, sw, &transcode, &vtc, &bdet, &mode, &vmode);
+  pname = whep_pick_profile(ws, chuuid, src_audio, src_video, whep_replace_pro(ws, sw), sw,
+                            &transcode, &vtc, &bdet, &mode, &vmode);
   tvhinfo(LS_WEBRTC, "whep: session %s: channel '%s': source audio %s video %s, %s, %s, profile '%s' (make before break)",
           ws->ws_id, channel_get_name(ch, channel_blank_name),
           src_audio == SCT_NONE ? "unknown" : streaming_component_type2txt(src_audio),
@@ -8394,6 +8410,22 @@ whep_channel_post(http_connection_t *hc, const char *remain, void *opaque)
   return whep_post(hc, remain, NULL);
 }
 
+/* global_lock held: the files of a recording (several when it was restarted without a clone) */
+static int
+whep_dvr_file_count(dvr_entry_t *de)
+{
+  htsmsg_field_t *f;
+  htsmsg_t *m;
+  int n = 0;
+
+  if (de->de_files == NULL)
+    return 0;
+  HTSMSG_FOREACH(f, de->de_files)
+    if ((m = htsmsg_field_get_map(f)) != NULL && htsmsg_get_str(m, "filename") != NULL)
+      n++;
+  return n;
+}
+
 /*
  * POST /whep/recording/<dvr entry id|uuid>: the access is the one of the HTSP
  * file access (or the web interface dvrfile): recorder rights and the
@@ -8443,6 +8475,13 @@ whep_recording_post(http_connection_t *hc, const char *remain, void *opaque)
   if (fn == NULL) {
     tvh_mutex_unlock(&global_lock);
     return HTTP_STATUS_NOT_FOUND;
+  }
+  if (whep_dvr_file_count(de) > 1) {
+    /* restarted into another file (no clone): the reader plays one file, the last one only */
+    tvhwarn(LS_WEBRTC, "whep: recording '%s': it has several files, which is not supported",
+            lang_str_get(de->de_title, NULL) ?: "");
+    tvh_mutex_unlock(&global_lock);
+    return HTTP_STATUS_UNSUPPORTED;
   }
   path = tvh_strdupa(fn);
   idnode_uuid_as_str(&de->de_id, uuid);
