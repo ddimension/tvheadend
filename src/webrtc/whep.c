@@ -1203,6 +1203,7 @@ typedef struct whep_session {
   int                  ws_playout_max;    /* playout-delay maximum of the video (ms) */
   int                  ws_noanchor;       /* test: SRs of libdatachannel (last sent packet) */
   int                  ws_noeq;           /* test: no A/V delay equalization */
+  int                  ws_seg_first_log;  /* trace the first video unit of the segment */
   int                  ws_noahold;        /* test: no wait for the audio of the cached GOP */
   int                  ws_early;          /* early start (globalheaders): first video + first audio only */
   int                  ws_audio_first;    /* audio may start before the first video keyframe */
@@ -2295,6 +2296,7 @@ whep_segment(whep_session_t *ws, int reset_key)
 {
   ws->ws_have_base = 0;
   ws->ws_seg_video = ws->ws_video.es_index >= 0;
+  ws->ws_seg_first_log = 1;
   if (reset_key) {
     ws->ws_video_key = 0;
     ws->ws_vdelay_set = 0;
@@ -2363,6 +2365,19 @@ whep_send_burst(whep_session_t *ws, whep_track_t *t, int64_t pts, int32_t off,
   t->last_arrival = getmonoclock();
   whep_send_or_hold(ws, t, pts, tl, ts, off, data, len);
 }
+
+/*
+ * Trick play (reverse, and forward above 4x) is decode free: the timeshift reader (or the recording
+ * reader) delivers key frames only, one per step, paced by the speed, and each one restarts the
+ * decoder (see ws_trick). Every key frame of the media time passed is sent, so the picture rate
+ * is the key frame rate times the speed: speed / GOP duration pictures per second (GOP 2 s: 1 at
+ * 2x, 2 at 4x, 4 at 8x, 8 at 16x; GOP 0.5 s: 8 at 4x). Measured on a 2 s GOP stream with B frames:
+ * -4x 2.0/s, -8x 4.0/s, +8x 4.0/s (the first picture after the change within 1 s). More pictures
+ * need decoding (P/B frames depend on the whole chain back to the key frame), which would be
+ * transcoding and is not done. Up to 4x forward all frames are sent and the player runs at speed.
+ * The first video unit of every segment after a seek, "live" or a speed change is a key frame
+ * (traced: "first video unit after the segment change").
+ */
 
 /* the speed the timeshift reader plays at (it answers each request, and tells of its own changes) */
 static void
@@ -3712,6 +3727,12 @@ start_video:
         data = buf;
     }
 send_video:
+    if (ws->ws_seg_first_log) {
+      ws->ws_seg_first_log = 0;
+      tvhtrace(LS_WEBRTC, "whep: session %s: first video unit after the segment change: type %d%s%s",
+               ws->ws_id, pkt->v.pkt_frametype, idr ? " (rewritten to IDR)" : "",
+               ws->ws_video_key ? "" : " (no key yet!)");
+    }
     /*
      * RTP time in decoding order (browsers drop frames with older
      * timestamps), shifted so that the first frame keeps its PTS: B frame
