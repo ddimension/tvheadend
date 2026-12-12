@@ -3290,7 +3290,9 @@ whep_xcode_audio_select(void *opaque, const streaming_start_t *ss)
   /* recording: a seek rebuilds the chain, it must deliver the audio streams of the first start */
   if (su->su_rec && su->su_asel)
     return su->su_asel - 1;
+  tvh_mutex_lock(&su->su_ws->ws_mutex);   /* hello / audio change the preference */
   i = whep_audio_select_best(su->su_ws, su, ss);
+  tvh_mutex_unlock(&su->su_ws->ws_mutex);
   if (su->su_rec)
     su->su_asel = i + 1;
   return i;
@@ -3303,11 +3305,15 @@ whep_xcode_audio_select(void *opaque, const streaming_start_t *ss)
 static int
 whep_early_audio_select(void *opaque, const streaming_start_t *ss)
 {
+  whep_session_t *ws = opaque;
   const streaming_start_component_t *ssc;
-  int kind;
+  int kind, i;
 
-  ssc = whep_audio_pick(opaque, ss, &kind);
-  return ssc ? ssc->es_index : whep_audio_select_best(opaque, NULL, ss);
+  tvh_mutex_lock(&ws->ws_mutex);
+  ssc = whep_audio_pick(ws, ss, &kind);
+  i = ssc ? ssc->es_index : whep_audio_select_best(ws, NULL, ss);
+  tvh_mutex_unlock(&ws->ws_mutex);
+  return i;
 }
 
 /* the audio of the start event / the audio event as JSON */
@@ -5579,6 +5585,8 @@ whep_profile_audio_reaches(whep_session_t *ws, profile_t *pro, uint32_t src_audi
 {
   int t, conv;
 
+  if (whep_profile_drops(pro, "pro_acodec"))
+    return 0;
   for (t = 0; t <= SCT_LAST; t++) {
     if (!(src_audios & SCT_MASK(t)))
       continue;
@@ -5587,6 +5595,20 @@ whep_profile_audio_reaches(whep_session_t *ws, profile_t *pro, uint32_t src_audi
       return 1;
   }
   return 0;
+}
+
+/* the source video (src_video) reaches the client through the profile in a codec it negotiated */
+static int
+whep_profile_video_reaches(whep_session_t *ws, profile_t *pro, int src_video)
+{
+  int t = src_video;
+
+  if (whep_profile_drops(pro, "pro_vcodec"))
+    return 0;
+  if (whep_profile_converts(pro, "pro_vcodec", "src_vcodec", src_video))
+    t = whep_profile_out(pro, "pro_vcodec");
+  return (t == SCT_MPEG2VIDEO && ws->ws_have_mpv) || (t == SCT_H264 && ws->ws_vpt264 > 0) ||
+         (t == SCT_HEVC && ws->ws_vpt265 > 0);
 }
 
 /*
@@ -6029,9 +6051,10 @@ whep_do_rec(whep_session_t *ws, whep_rec_t *rec, const char *explicit_pro, int s
   pro = whep_profile_allowed(ws, pname, vtc, src_audio, whep_ss_audio_types(ss));
   if (pro == NULL)
     return -1;
-  /* a recording without video of which no audio codec reaches the offer would play nothing */
-  if (src_video == SCT_NONE && !whep_profile_audio_reaches(ws, pro, whep_ss_audio_types(ss))) {
-    tvhwarn(LS_WEBRTC, "whep: session %s: recording '%s': no audio codec of the offer, profile '%s'",
+  /* a recording of which neither the audio nor the video reaches a codec of the offer plays nothing */
+  if (!whep_profile_audio_reaches(ws, pro, whep_ss_audio_types(ss)) &&
+      (src_video == SCT_NONE || !whep_profile_video_reaches(ws, pro, src_video))) {
+    tvhwarn(LS_WEBRTC, "whep: session %s: recording '%s': no codec of the offer, profile '%s'",
             ws->ws_id, title, profile_get_name(pro));
     return -4;
   }
@@ -6128,20 +6151,14 @@ whep_rec_switch_tc(whep_session_t *ws)
 static uint32_t whep_ts_period(void);
 
 /*
- * Timeshift period of a prepared subscription. With an on-demand timeshift
- * the buffer is only written after the first pause, so the prepared
- * subscription gets the timeshift chain right away and a pause after the
- * promotion needs no new subscription (no media gap). With a continuous
- * timeshift every prepared channel would be recorded: none there.
+ * Timeshift period of a prepared subscription: a buffer when the session wants
+ * timeshift, so a pause after the promotion works like after a normal tune (with
+ * an on-demand timeshift it is only written after the first pause).
  */
 static uint32_t
 whep_prep_ts_period(whep_session_t *ws)
 {
-#if ENABLE_TIMESHIFT
-  if (ws->ws_ts_on && timeshift_conf.ondemand)
-    return whep_ts_period();
-#endif
-  return 0;
+  return ws->ws_ts_on ? whep_ts_period() : 0;
 }
 
 static whep_sub_t *
@@ -8015,9 +8032,9 @@ whep_tune_set(whep_session_t *ws, const char *pro, int want_ts)
  * channel is activated instead of subscribing anew (*prepared = 1). With
  * standby the new subscription waits for the connection (its media is
  * cached meanwhile). want_ts: 0 the subscription gets a timeshift buffer if
- * the server has timeshift enabled and the session wants it, but a prepared
- * subscription (it has none) is used if there is one; 1 a timeshift buffer
- * is required, no prepared subscription; -1 none. global_lock must be held.
+ * the server has timeshift enabled and the session wants it; 1 a timeshift
+ * buffer is required; -1 none. A prepared subscription is used when its buffer
+ * matches that choice. global_lock must be held.
  * Returns 0 or the whep_sub_create() code; with -1 (profile not allowed) the
  * current subscription is left as it is.
  */
@@ -8053,7 +8070,7 @@ whep_do_tune(whep_session_t *ws, channel_t *ch, const char *explicit_pro,
   fresh = switch_tc || ws->ws_force_new;
   ws->ws_force_new = 0;
   su = (explicit_pro || fresh || standby) ? NULL : whep_prep_find(ws, chuuid, pname);
-  if (su && want_ts > 0 && ts_period && whep_prch_timeshift(&su->su_prch) == NULL)
+  if (su && want_ts >= 0 && ts_period && whep_prch_timeshift(&su->su_prch) == NULL)
     su = NULL;                  /* a timeshift buffer is required: this one has none */
   if (su && want_ts < 0 && whep_prch_timeshift(&su->su_prch))
     su = NULL;                  /* no timeshift wanted: this one has a buffer (on-demand timeshift) */
@@ -8550,11 +8567,11 @@ whep_ctl_message(whep_session_t *ws, const char *text)
           htsmsg_add_str(acc, NULL, cap);
       }
     if (cc) {
-      /* a client which does not announce the timeshift capability gets no buffers; one which does
-         gets one also for the channel the POST tuned without it (subscribed again) */
+      /* the timeshift capability enables the buffers (also for the channel the POST tuned without
+         one: subscribed again); without it the session option (timeshift=1 in the POST) stays */
       tvh_mutex_lock(&global_lock);
       tvh_mutex_lock(&ws->ws_mutex);
-      ws->ws_ts_on = has_ts;
+      ws->ws_ts_on |= has_ts;
       if (has_ts && ws->ws_tune_ts == 0 && ws->ws_cur && !ws->ws_cur->su_rec &&
           whep_prch_timeshift(&ws->ws_cur->su_prch) == NULL)
         ws->ws_retune = 1;
